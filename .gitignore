@@ -31,3 +31,6 @@ Makefile
 !README.md
 /sandbox-test/audio_samples
 .env
+*bin
+*models
+*.log
