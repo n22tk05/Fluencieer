@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fluencieer Side Panel</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="panel-shell">
+    <!-- Prototype Step Switcher (Clean 3-step user flow + Network Lost test) -->
+    <div class="proto-bar">
+      <div class="proto-tabs" id="proto-tabs">
+        <button class="proto-tab active" data-step="prep">1. Chuẩn bị</button>
+        <button class="proto-tab" data-step="listen">2. Nghe</button>
+        <button class="proto-tab" data-step="speak">3. Ngắt &amp; Nói</button>
+      </div>
+      <button class="proto-err-btn" id="toggle-network-btn" title="Mô phỏng mất kết nối mạng">Mất mạng</button>
+    </div>
+
+    <!-- Network Lost Banner (ONLY shown when network/local connection is lost) -->
+    <div class="network-banner hidden" id="network-banner">
+      <div>
+        <strong>Mất kết nối mạng</strong> — Tạm ngưng nhận diện giọng nói trực tuyến; gợi ý cục bộ và phím 1, 2, 3 vẫn hoạt động.
+      </div>
+      <button class="btn-mini" id="retry-network-btn">Thử lại</button>
+    </div>
+
+    <!-- Main 360px Content -->
+    <main class="panel-body" id="panel-body"></main>
+
+    <!-- Minimal Footer with Global Mic Status at Bottom -->
+    <footer class="panel-footer">
+      <div class="footer-left">
+        <span>Chọn nhanh: <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span>
+        <span class="footer-sub" id="footer-hint">Hoặc nói tiếp để tự khớp</span>
+      </div>
+      <button class="mic-modal-pill off" id="global-mic-btn" title="Bấm để bật/tắt trạng thái Micro mô phỏng">
+        <span class="mic-dot"></span>
+        <span id="global-mic-label">Mic: Đang tắt</span>
+      </button>
+    </footer>
+  </div>
+
+  <!-- Global Mic Status Modal Overlay (briefly/clearly highlights Mic ON/OFF transition or state) -->
+  <div class="mic-toast hidden" id="mic-toast">
+    <span class="mic-dot"></span>
+    <span id="mic-toast-text">Micro đang bật</span>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

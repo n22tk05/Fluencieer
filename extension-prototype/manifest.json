@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Fluencieer — UX/UI Prototype",
+  "version": "0.1.0",
+  "description": "Interactive Chrome Side Panel UX/UI prototype for Fluencieer (Google Meet real-time branching teleprompter).",
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://meet.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Mở Fluencieer Side Panel"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "content-meet.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
