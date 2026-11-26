@@ -34,3 +34,5 @@ Makefile
 *bin
 *models
 *.log
+docs
+/plans
