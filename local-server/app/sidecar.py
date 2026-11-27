@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +29,7 @@ import psutil
 
 from app.config import ServerConfig
 from app.diagnostics import DiagnosticsBuffer
+from app.runtime_log import log_event
 
 CREATE_NO_WINDOW = 0x08000000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -201,9 +203,12 @@ class LlamaSidecarManager:
         self,
         config: ServerConfig,
         diagnostics: DiagnosticsBuffer,
+        *,
+        on_state_change: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
         self._diagnostics = diagnostics
+        self._on_state_change = on_state_change
         self._api_key: str = secrets.token_hex(32)
         self._job: Win32JobObject | None = None
         self._proc: subprocess.Popen[bytes] | None = None
@@ -312,6 +317,16 @@ class LlamaSidecarManager:
             rss_mb=rss_mb,
             private_mb=private_mb,
             vram_mb=vram_mb,
+        )
+        log_event(
+            "SIDECAR",
+            "llama-server ready",
+            port=self._config.llama_port,
+            startup_ms=startup_ms,
+            vram_mb=vram_mb,
+            private_mb=private_mb,
+            rss_mb=rss_mb,
+            slot_erase=self._slot_erase_supported,
         )
         if private_mb > self._config.max_host_ram_mb:
             self._diagnostics.record(
@@ -479,6 +494,14 @@ class LlamaSidecarManager:
                 error_code="SLOT_OVERWRITE_FAILED",
                 wipe_ms=elapsed_ms,
             )
+        log_event(
+            "SIDECAR",
+            "KV slots wiped",
+            slots=num_slots,
+            mode="erase" if self._slot_erase_supported else "dummy_overwrite",
+            ok=wipe_ok,
+            wipe_ms=elapsed_ms,
+        )
         return round(elapsed_ms, 2)
 
     async def _dummy_overwrite_slots(self, num_slots: int) -> bool:
@@ -525,14 +548,22 @@ class LlamaSidecarManager:
                         attempt=len(self._restart_timestamps),
                     )
                     exhausted_logged = True
+                    if self._on_state_change is not None:
+                        await self._on_state_change("exhausted")
                 wait_s = max(0.5, 60.0 - (now - self._restart_timestamps[0]))
                 await asyncio.sleep(min(wait_s, 10.0))
                 continue
 
             self._diagnostics.record("SIDECAR_UNHEALTHY", error_code="HEALTH_CHECK_FAILED")
+            log_event("SIDECAR", "watchdog detected unhealthy llama-server; restarting")
+            if self._on_state_change is not None:
+                await self._on_state_change("unhealthy")
             recovered = await self._attempt_recovery()
             if recovered:
                 exhausted_logged = False
+                log_event("SIDECAR", "watchdog recovered llama-server")
+                if self._on_state_change is not None:
+                    await self._on_state_change("recovered")
 
     async def _attempt_recovery(self) -> bool:
         now = time.monotonic()

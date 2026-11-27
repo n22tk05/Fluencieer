@@ -42,12 +42,15 @@ from app.clean_cut import (
 )
 from app.diagnostics import DiagnosticsBuffer
 from app.gloss_trie import GlossTrie
+from app.runtime_log import log_event
 
 FACT_LOCK_THRESHOLD = 0.68
 CONFIDENCE_FLOOR_ABS = 0.05
 CONFIDENCE_FLOOR_REL = 0.15
 DEFAULT_N_PREDICT = 11
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
+# Allow English words, numbers, percentages, currencies, and alphanumeric ticket IDs (UI-104, OAuth2, Q3, $500, 20%)
+_VALID_STARTER_RE = re.compile(r"^[A-Za-z0-9$€£¥%][A-Za-z0-9\-_/.%$]*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +177,7 @@ class BranchEngine:
         self._last_prefilled_hash = hashlib.sha256(prompt.encode("utf-8")).digest()
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         self._diagnostics.record("BG_PREFILL_OK", ttft_ms=elapsed_ms)
+        log_event("INFER/PREFILL", "warmed KV cache", slots=self._num_slots, prefill_ms=elapsed_ms)
         return elapsed_ms
 
     async def cancel_active(self) -> float:
@@ -384,6 +388,18 @@ class BranchEngine:
             ttft_ms=topk_ms,
             decode_ms=decode_ms,
         )
+        max_ov = pairwise_max_overlap([o.en for o in options])
+        log_event(
+            "INFER/BRANCH",
+            "completed",
+            req=request_id,
+            mode=mode_tag,
+            branches=len(options),
+            topk_ms=topk_ms,
+            decode_ms=decode_ms,
+            total_ms=total_ms,
+            overlap=max_ov,
+        )
         return BranchGenerationResult(
             request_id=request_id,
             mode=mode_tag,
@@ -391,7 +407,7 @@ class BranchEngine:
             topk_ms=topk_ms,
             decode_ms=decode_ms,
             total_ms=total_ms,
-            max_overlap=pairwise_max_overlap([o.en for o in options]),
+            max_overlap=max_ov,
         )
 
     async def _get_top_starters(
@@ -439,7 +455,13 @@ class BranchEngine:
         for item in probs:
             tok = str(item.get("token") or item.get("tok_str") or item.get("content") or "")
             cleaned = tok.strip()
-            if len(cleaned) < 2 or contains_cjk(cleaned) or not cleaned.replace("-", "").isalpha():
+            has_digit = any(ch.isdigit() for ch in cleaned)
+            min_len = 1 if has_digit else 2
+            if (
+                len(cleaned) < min_len
+                or contains_cjk(cleaned)
+                or not _VALID_STARTER_RE.fullmatch(cleaned)
+            ):
                 continue
             norm = cleaned.lower()
             if norm in seen:

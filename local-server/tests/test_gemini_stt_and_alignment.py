@@ -222,11 +222,33 @@ def test_off_script_detection_and_snapshot_merge_helpers() -> None:
         ],
         spoken_prefix="I fixed the",
     )
-    # Speaking a completely different word >= 3 chars triggers off_script
-    upd = aligner.process_stt_snapshot("I fixed the database ", is_final=False)
+    # 1 mispronounced word alone must NOT trigger off_script (2-word guard)
+    one_word = aligner.process_stt_snapshot("I fixed the database ", is_final=False)
+    assert one_word.off_script is False
+
+    # 2 consecutive mismatched words trigger off_script cleanly
+    upd = aligner.process_stt_snapshot("I fixed the database migration ", is_final=False)
     assert upd.off_script is True
-    assert upd.off_script_word == "database"
+    assert upd.off_script_word == "migration"
     assert upd.voice_locked_branch_id is None
+
+    # Reversible un-dim (FR-12): if next STT snapshot self-corrects onto a branch word, recover cleanly
+    rec = aligner.process_stt_snapshot("I fixed the checkou", is_final=False)
+    assert rec.off_script is False
+    assert rec.on_script_recovered is True
+
+    # Anchor-Word Voice-Lock: mispronounce word #0 ("and response") but hit "checkout" -> locks branch 1!
+    aligner2 = TranscriptAligner()
+    aligner2.set_offered_branches(
+        [
+            (1, "unresponsive checkout button"),
+            (2, "sticky overlay issue"),
+        ],
+        spoken_prefix="I fixed the",
+    )
+    anchored = aligner2.process_stt_snapshot("I fixed the and response checkout", is_final=False)
+    assert anchored.voice_locked_branch_id == 1
+    assert anchored.voice_locked_text == "unresponsive checkout button"
 
     # Latest-snapshot deduplication & setup schema
     assert _merge_latest_snapshot("we fixed the", "fixed the checkout button") == "we fixed the checkout button"
@@ -392,20 +414,21 @@ def test_short_starter_voice_lock_requires_two_words_or_exact_single() -> None:
     assert u3.voice_locked_branch_id == 1
 
 
-def test_locked_branch_off_script_divergence_and_post_lock_continuation() -> None:
-    # (a) Diverging from a manually locked branch clears lock & signals off_script
+def test_locked_branch_forgiving_mispronunciation_and_continuous_continuation() -> None:
+    # (a) Slight mispronunciation while reading a locked branch keeps the lock intact (zero false off-script)
     aligner = TranscriptAligner()
     aligner.lock_branch_manual(1, "unresponsive checkout button", "I fixed the")
-    div = aligner.process_stt_snapshot("I fixed the database ", is_final=False)
-    assert div.off_script is True
-    assert div.off_script_word == "database"
-    assert aligner.locked_branch_id is None
+    mispronounced = aligner.process_stt_snapshot("I fixed the database ", is_final=False)
+    assert mispronounced.off_script is False
+    assert mispronounced.echo_consumed is True
+    assert aligner.locked_branch_id == 1
+    assert mispronounced.display_script == "I fixed the unresponsive checkout button"
 
-    # (b) Completing locked branch + extra words folds cleanly with echo_consumed=False (no duplicate)
+    # (b) Completing locked branch + speaking extra words preserves full continuous script (no reset/duplicate)
     aligner2 = TranscriptAligner()
     aligner2.lock_branch_manual(1, "checkout button", "I fixed the")
     cont = aligner2.process_stt_snapshot(
-        "I fixed the checkout button and deployed hotfix", is_final=True
+        "I fixed the check out and deployed hotfix", is_final=True
     )
     assert cont.off_script is False
     assert cont.echo_consumed is False

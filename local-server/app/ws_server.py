@@ -28,6 +28,7 @@ from websockets.http11 import Request, Response
 from app.auth import AuthManager
 from app.config import ServerConfig
 from app.diagnostics import DiagnosticsBuffer
+from app.runtime_log import log_event
 
 WS_CLOSE_AUTH_FAILED = 4401
 WS_CLOSE_CLIENT_BUSY = 4409
@@ -105,6 +106,7 @@ class LocalWebSocketServer:
                 error_code="ORIGIN_FORBIDDEN",
                 http_status=int(HTTPStatus.FORBIDDEN),
             )
+            log_event("WS", "rejected unauthorized origin", status=403, origin=origins[0] if origins else "missing")
             return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden origin\n")
         return None
 
@@ -206,6 +208,7 @@ class LocalWebSocketServer:
                     self._connecting_client = None
             disconnect_ms = (time.perf_counter() - t0) * 1000.0
             self._diagnostics.record("WS_CLIENT_DISCONNECTED", wipe_ms=disconnect_ms)
+            log_event("WS", "client disconnected", authenticated=authenticated, teardown_ms=disconnect_ms)
 
     async def _authenticate_first_frame(self, ws: ServerConnection) -> bool:
         try:
@@ -265,6 +268,7 @@ class LocalWebSocketServer:
                 )
             )
             self._diagnostics.record("WS_AUTH_PAIR_OK")
+            log_event("WS", "client authenticated via 6-char pairing code")
             return True
 
         if msg_type == "auth.token":
@@ -283,6 +287,7 @@ class LocalWebSocketServer:
                 )
             )
             self._diagnostics.record("WS_AUTH_TOKEN_OK")
+            log_event("WS", "client re-authenticated via 256-bit session token")
             return True
 
         await self._reject_auth(ws, "AUTH_UNKNOWN_TYPE")

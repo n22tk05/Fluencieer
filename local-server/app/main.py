@@ -21,6 +21,7 @@ from app.diagnostics import DiagnosticsBuffer
 from app.downloader import AssetDownloader
 from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent
 from app.gloss_trie import GlossTrie
+from app.runtime_log import log_event
 from app.sidecar import LlamaSidecarManager
 from app.vocab_extractor import extract_context_from_notes
 from app.ws_server import ClientEnvelope, LocalWebSocketServer
@@ -73,6 +74,9 @@ class FluencieerLocalServer:
         self._stop_event = asyncio.Event()
         self._pause_task: asyncio.Task[None] | None = None
         self._pause_gen_seq: int = 0
+        self._audio_frames_window = 0
+        self._audio_bytes_window = 0
+        self._audio_log_ts = time.monotonic()
 
     async def _cancel_pause_task(self) -> float:
         """Cancel any background WS pause-trigger task + active branch engine work."""
@@ -125,9 +129,17 @@ class FluencieerLocalServer:
         self.context.set_active_user_utterance(upd.display_script)
         self._schedule_prefill_if_sidecar_ready(upd.display_script)
 
-        # On Voice-Lock, send ONLY voice.lock (not stt.delta) so UI never duplicates locked text
+        # On Voice-Lock, send voice.lock + immediately chain follow-up branches based on the locked script
         if upd.voice_locked_branch_id is not None and upd.voice_locked_text is not None:
             await self._cancel_pause_task()
+            next_req_id = self._launch_chained_branch_gen(upd.display_script)
+            log_event(
+                "STREAM/STT",
+                "voice.lock matched -> chaining next branches",
+                epoch=upd.turn_epoch,
+                branch_id=upd.voice_locked_branch_id,
+                next_req=next_req_id,
+            )
             await self.ws_server.send_json(
                 {
                     "type": "voice.lock",
@@ -135,11 +147,21 @@ class FluencieerLocalServer:
                         "turn_epoch": upd.turn_epoch,
                         "branch_id": upd.voice_locked_branch_id,
                         "text": upd.voice_locked_text,
+                        "next_request_id": next_req_id,
                     },
                 }
             )
             return
 
+        log_event(
+            "STREAM/STT",
+            "stt.delta",
+            epoch=upd.turn_epoch,
+            final=ev.is_final,
+            first_interim=ev.is_first_interim,
+            echo_consumed=upd.echo_consumed,
+            chars=len(upd.display_script),
+        )
         await self.ws_server.send_json(
             {
                 "type": "stt.delta",
@@ -153,8 +175,25 @@ class FluencieerLocalServer:
             }
         )
 
-        if upd.off_script:
+        if upd.on_script_recovered:
+            log_event("STREAM/STT", "on.script recovered (reversible un-dim)", epoch=upd.turn_epoch)
+            await self.ws_server.send_json(
+                {
+                    "type": "on.script",
+                    "payload": {
+                        "turn_epoch": upd.turn_epoch,
+                        "text": upd.display_script,
+                    },
+                }
+            )
+        elif upd.off_script:
             await self._cancel_pause_task()
+            log_event(
+                "STREAM/STT",
+                "off.script detected",
+                epoch=upd.turn_epoch,
+                word=upd.off_script_word or "",
+            )
             await self.ws_server.send_json(
                 {
                     "type": "off.script",
@@ -181,6 +220,25 @@ class FluencieerLocalServer:
         if not self._stt_started_for_session:
             self._launch_stt_start_background()
         await self.stt.send_pcm_chunk(pcm_bytes)
+
+        # Throttled 1s streaming telemetry log so live PCM16 ingress is visible without flooding stdout
+        self._audio_frames_window += 1
+        self._audio_bytes_window += len(pcm_bytes)
+        now = time.monotonic()
+        elapsed = now - self._audio_log_ts
+        if elapsed >= 1.0:
+            kb_s = (self._audio_bytes_window / 1024.0) / elapsed
+            log_event(
+                "STREAM/AUDIO",
+                "PCM16 ingress",
+                frames=self._audio_frames_window,
+                kb_per_s=kb_s,
+                stt_connected=self.stt.is_connected,
+                stt_degraded=self.stt.is_degraded,
+            )
+            self._audio_frames_window = 0
+            self._audio_bytes_window = 0
+            self._audio_log_ts = now
 
     async def _on_sidecar_state_change(self, state: str) -> None:
         """Reset prefill hash on sidecar recovery and notify Extension for Degraded Mode (§5.5)."""
@@ -316,6 +374,7 @@ class FluencieerLocalServer:
             await self._cancel_pause_task()
             request_id = str(payload.get("request_id") or f"req-{envelope.seq or 0}")
             spoken = str(payload.get("spoken_prefix") or "")
+            log_event("INFER/BRANCH", "pause.trigger received", req=request_id, prefix_chars=len(spoken))
             self.context.set_active_user_utterance(spoken)
             prompt = self.context.build_completion_prompt(spoken)
             gen_seq = self._pause_gen_seq
@@ -340,9 +399,17 @@ class FluencieerLocalServer:
             if isinstance(branch_id_raw, int) and locked_text:
                 self.aligner.lock_branch_manual(branch_id_raw, locked_text, spoken)
             combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
+            next_req_id: str | None = None
             if combined:
                 self.context.set_active_user_utterance(combined)
-                self._schedule_prefill_if_sidecar_ready(combined)
+                next_req_id = self._launch_chained_branch_gen(combined)
+            log_event(
+                "INFER/BRANCH",
+                "branch.lock -> chaining next branches",
+                branch_id=branch_id_raw,
+                abort_ms=abort_ms,
+                next_req=next_req_id,
+            )
             await self.ws_server.send_json(
                 {
                     "type": "branch.locked",
@@ -350,6 +417,7 @@ class FluencieerLocalServer:
                     "payload": {
                         "branch_id": branch_id_raw,
                         "abort_ms": abort_ms,
+                        "next_request_id": next_req_id,
                     },
                 }
             )
@@ -378,6 +446,27 @@ class FluencieerLocalServer:
             raise
         return self.auth.generate_pairing_code()
 
+    def _launch_chained_branch_gen(self, combined_script: str) -> str | None:
+        """Immediately launch follow-up branch generation after a branch is locked (key or voice)."""
+        if self.sidecar.pid is None or not combined_script.strip():
+            return None
+        self._pause_gen_seq += 1
+        gen_seq = self._pause_gen_seq
+        request_id = f"chain-{int(time.time() * 1000)}-{gen_seq}"
+        prompt = self.context.build_completion_prompt(combined_script)
+        self._pause_task = asyncio.create_task(
+            self._run_pause_task(
+                gen_seq=gen_seq,
+                seq=None,
+                request_id=request_id,
+                prompt=prompt,
+                spoken=combined_script,
+                chained=True,
+            ),
+            name=f"ws-chain-{request_id}",
+        )
+        return request_id
+
     async def _run_pause_task(
         self,
         *,
@@ -386,10 +475,24 @@ class FluencieerLocalServer:
         request_id: str,
         prompt: str,
         spoken: str,
+        chained: bool = False,
     ) -> None:
+        t_start = time.perf_counter()
+        first_partial_logged = False
+
         async def _relay_partial(req_id: str, branch_id: int, text: str) -> None:
+            nonlocal first_partial_logged
             if gen_seq != self._pause_gen_seq:
                 return
+            if not first_partial_logged:
+                first_partial_logged = True
+                log_event(
+                    "INFER/BRANCH",
+                    "first SSE partial",
+                    req=req_id,
+                    branch_id=branch_id,
+                    first_partial_ms=(time.perf_counter() - t_start) * 1000.0,
+                )
             await self.ws_server.send_json(
                 {
                     "type": "branch.partial",
@@ -412,12 +515,15 @@ class FluencieerLocalServer:
                 self.aligner.set_offered_branches(
                     [(b.id, b.en) for b in result.branches],
                     spoken,
+                    preserve_lock=chained,
                 )
+                payload_dict = result.to_dict()
+                payload_dict["chained"] = chained
                 await self.ws_server.send_json(
                     {
                         "type": "branch.result",
                         "seq": seq,
-                        "payload": result.to_dict(),
+                        "payload": payload_dict,
                     }
                 )
         except asyncio.CancelledError:

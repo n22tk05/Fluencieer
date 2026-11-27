@@ -32,6 +32,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app.diagnostics import DiagnosticsBuffer
+from app.runtime_log import log_event
 
 GEMINI_LIVE_WS_URI = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -216,6 +217,7 @@ class GeminiLiveSttProxy:
             await self._set_degraded(True, "STT_API_KEY_MISSING")
             return False
 
+        t0 = time.perf_counter()
         try:
             ws, recv_task = await self._open_configured_socket(api_key)
         except InvalidStatus as exc:
@@ -236,6 +238,14 @@ class GeminiLiveSttProxy:
             self._primary_recv_task = recv_task
             self._last_swap_ts = time.monotonic()
 
+        connect_ms = (time.perf_counter() - t0) * 1000.0
+        log_event(
+            "STREAM/STT",
+            "Gemini Live WSS connected",
+            model=self._model,
+            vocab=len(self._vocabulary),
+            connect_ms=connect_ms,
+        )
         await self._set_degraded(False, "STT_CONNECTED")
         self._arm_rotation_timer()
         # Flush any bounded early PCM frames buffered while socket was connecting
@@ -324,10 +334,12 @@ class GeminiLiveSttProxy:
                 await self._set_degraded(True, "STT_API_KEY_MISSING")
                 return False
 
+            t0 = time.perf_counter()
             try:
                 standby_ws, standby_recv = await self._open_configured_socket(api_key)
             except Exception:
                 self._diagnostics.record("STT_ROTATION_FAILED", error_code="STANDBY_OPEN_FAILED")
+                log_event("STREAM/STT", "standby rotation failed", reason=reason)
                 if reason == "SCHEDULED_ROTATION" and self._running and self._primary_ws is not None:
                     self._arm_rotation_timer(delay_s=min(15.0, self._rotation_interval_s))
                 return False
@@ -343,9 +355,17 @@ class GeminiLiveSttProxy:
                 self._last_swap_ts = time.monotonic()
                 self._rotations_count += 1
 
+            swap_ms = (time.perf_counter() - t0) * 1000.0
             self._diagnostics.record(
                 "STT_SOCKET_ROTATED",
                 ws_rotations=self._rotations_count,
+            )
+            log_event(
+                "STREAM/STT",
+                "Make-Before-Break socket rotated",
+                reason=reason,
+                rotation=self._rotations_count,
+                swap_ms=swap_ms,
             )
             # Drain old socket briefly in background after audioStreamEnd so trailing syllables arrive
             asyncio.create_task(
@@ -589,7 +609,9 @@ class GeminiLiveSttProxy:
         self._degraded = degraded
         if degraded:
             self._diagnostics.record("STT_DEGRADED_MODE", error_code=reason_code)
+            log_event("STREAM/STT", "entered Degraded Mode", code=reason_code)
         elif changed:
             self._diagnostics.record("STT_RECOVERED")
+            log_event("STREAM/STT", "recovered from Degraded Mode", code=reason_code)
         if changed and self._on_degraded_change is not None:
             await self._on_degraded_change(degraded, reason_code)

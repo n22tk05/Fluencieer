@@ -197,19 +197,20 @@ class ContextManager:
         return self.evict_if_needed()
 
     def evict_if_needed(self) -> int:
-        """Block-evict oldest ~512 tokens during turn-end cool-down when window exceeds soft limit.
+        """Block-evict oldest ~512 tokens during turn-end cool-down once window exceeds hard limit (2048).
 
+        Keeps window growing smoothly up to 2048 before evicting ~512 tokens down to ~1536 (FR-9).
         Returns number of evicted turns.
         """
-        total = self.window_tokens
-        if total <= self._window_soft_limit:
+        if self.window_tokens <= self._window_hard_limit:
             return 0
 
         evicted_tokens = 0
         evicted_turns = 0
         # Keep at least the 2 most recent turns for immediate conversational coherence
         while len(self._turns) > 2 and (
-            evicted_tokens < self._evict_block_tokens or self.window_tokens > self._window_hard_limit
+            evicted_tokens < self._evict_block_tokens
+            or self.window_tokens > self._window_hard_limit
         ):
             oldest = self._turns.pop(0)
             evicted_tokens += oldest.token_count

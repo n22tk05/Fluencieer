@@ -90,6 +90,32 @@ def get_gloss_dict_path() -> Path:
     return Path(__file__).resolve().parents[1] / "assets" / "en_vi_gloss_core.json"
 
 
+def load_local_dotenv() -> Path | None:
+    """Load key=value pairs from `local-server/.env` without overriding existing shell env vars."""
+    if getattr(sys, "frozen", False):
+        candidates = [Path(sys.executable).resolve().parent / ".env", get_app_data_dir() / ".env"]
+    else:
+        server_dir = Path(__file__).resolve().parents[1]
+        candidates = [server_dir / ".env", server_dir.parent / ".env"]
+
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+        return env_path
+    return None
+
+
 def _parse_optional_int(raw: str | None) -> int | None:
     if raw is None or not raw.strip():
         return None
@@ -119,9 +145,9 @@ class ServerConfig:
     manifest_path: Path = field(default_factory=get_manifest_path)
     gloss_dict_path: Path = field(default_factory=get_gloss_dict_path)
 
-    # llama.cpp GPU runtime tuning (RTX 3050 4GB verified defaults)
+    # llama.cpp GPU runtime tuning (RTX 3050 4GB verified defaults; 6144 unified KV = ~2048/slot)
     llama_n_gpu_layers: int = 99
-    llama_ctx_size: int = 3072
+    llama_ctx_size: int = 6144
     llama_parallel_slots: int = 3
     llama_ubatch_size: int = 64
     llama_batch_size: int = 512
@@ -166,7 +192,8 @@ class ServerConfig:
 
     @classmethod
     def from_env(cls) -> "ServerConfig":
-        """Construct configuration from environment variables with safe defaults."""
+        """Construct configuration from local-server/.env + environment variables."""
+        load_local_dotenv()
         ext_id = os.environ.get("FLUENCIEER_EXTENSION_ID", DEFAULT_EXTENSION_ID).strip()
         extra_origins_raw = os.environ.get("FLUENCIEER_ALLOWED_ORIGINS", "").strip()
         origins: list[str] = [f"chrome-extension://{ext_id}"]

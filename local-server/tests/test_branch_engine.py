@@ -161,6 +161,8 @@ async def test_ws_phase2_context_vocab_and_session_end_wipe() -> None:
             ctx_ack = json.loads(await ws.recv())
             assert ctx_ack["type"] == "context.ack"
             assert ctx_ack["payload"]["vocab_count"] >= 3
+            assert isinstance(ctx_ack["payload"]["vocab"], list)
+            assert len(ctx_ack["payload"]["vocab"]) == ctx_ack["payload"]["vocab_count"]
 
             await ws.send(json.dumps({"type": "session.end", "seq": 2, "payload": {}}))
             wiped = json.loads(await ws.recv())

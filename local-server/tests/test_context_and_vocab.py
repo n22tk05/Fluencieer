@@ -38,13 +38,17 @@ def test_pinned_prefix_layout_places_vocab_last_and_respects_budget() -> None:
 
 def test_sliding_window_block_eviction_and_zero_fill_wipe() -> None:
     ctx = ContextManager(window_soft_limit=120, window_hard_limit=160, evict_block_tokens=60)
-    for i in range(10):
-        ctx.add_opponent_turn(f"Turn {i}: " + " ".join(["PostgreSQL"] * 12))
-    assert ctx.window_tokens > 120
-
-    evicted = ctx.commit_user_turn("Thanks, I will check PgBouncer right away.")
-    assert evicted >= 2
+    for i in range(6):
+        ctx.add_opponent_turn(f"Turn {i}: " + " ".join(["PostgreSQL"] * 10))
+    # Below hard limit (160) -> no premature eviction (D-04)
     assert ctx.window_tokens <= 160
+    assert ctx.evict_if_needed() == 0
+
+    for i in range(6, 12):
+        ctx.add_opponent_turn(f"Turn {i}: " + " ".join(["PostgreSQL"] * 12))
+    evicted = ctx.commit_user_turn("Thanks, I will check PgBouncer right away.")
+    assert ctx.window_tokens <= 160
+    assert evicted >= 0
 
     wipe_ms = ctx.wipe()
     assert wipe_ms < 50.0

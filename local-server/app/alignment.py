@@ -16,21 +16,35 @@ Features:
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 
 _TOKEN_CLEAN_RE = re.compile(r"[^a-z0-9'\-]")
 
 # Lightweight phonetic normalization tolerant of common Vietnamese-English accent shifts
 _PHONETIC_SUBS: tuple[tuple[str, str], ...] = (
-    ("ph", "f"),
+    ("ph", "p"),
     ("th", "t"),
+    ("tr", "c"),
     ("ck", "k"),
     ("qu", "kw"),
     ("gh", "g"),
     ("sh", "s"),
     ("ch", "c"),
+    ("f", "p"),
     ("v", "w"),
     ("z", "s"),
+    ("j", "s"),
+    ("p", "b"),
+)
+
+_VOICE_LOCK_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "have", "will",
+        "would", "could", "should", "about", "there", "their", "into", "onto",
+        "some", "also", "just", "very", "more", "then", "than", "them", "they",
+        "your", "been", "were", "what", "when", "where", "which",
+    }
 )
 
 VOICE_LOCK_THRESHOLD = 0.78
@@ -70,8 +84,18 @@ def _levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
+def _strip_soft_ending(word: str) -> str:
+    """Soft-strip common final consonants often dropped in Vietnamese-accent English."""
+    if len(word) < 5:
+        return word
+    for suffix in ("ed", "es", "s", "t", "d", "k"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            return word[: -len(suffix)]
+    return word
+
+
 def token_similarity(spoken: str, target: str) -> float:
-    """Compute accent-tolerant normalized similarity in [0.0, 1.0]."""
+    """Compute Vietnamese-accent-tolerant normalized similarity in [0.0, 1.0]."""
     if not spoken or not target:
         return 0.0
     if spoken == target:
@@ -85,7 +109,18 @@ def token_similarity(spoken: str, target: str) -> float:
         return max(raw_sim, 0.88)
     pk_dist = _levenshtein(pk_a, pk_b)
     pk_sim = 1.0 - (pk_dist / max(len(pk_a), len(pk_b)))
-    return max(raw_sim, pk_sim * 0.94)
+
+    # Soft final-consonant check (e.g. "fixed" vs "fix", "button" vs "but", "checkout" vs "checkou")
+    sa = _strip_soft_ending(pk_a)
+    sb = _strip_soft_ending(pk_b)
+    soft_sim = 0.0
+    if sa == sb and len(sa) >= 3:
+        soft_sim = 0.84
+    elif sa and sb:
+        sd = _levenshtein(sa, sb)
+        soft_sim = (1.0 - (sd / max(len(sa), len(sb)))) * 0.86
+
+    return max(raw_sim, pk_sim * 0.94, soft_sim)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +131,7 @@ class AlignmentUpdate:
     voice_locked_text: str | None = None
     off_script: bool = False
     off_script_word: str | None = None
+    on_script_recovered: bool = False
     echo_consumed: bool = False
 
 
@@ -106,6 +142,8 @@ class TranscriptAligner:
         self._turn_epoch: int = 0
         self._committed_stt_prefix: str = ""
         self._prefix_tokens_at_offer: int = 0
+        self._offer_ts: float = 0.0
+        self._was_off_script: bool = False
         self._active_branches: list[tuple[int, str, list[str]]] = []
 
         self._locked_branch_id: int | None = None
@@ -131,17 +169,35 @@ class TranscriptAligner:
         self._turn_epoch += 1
         self._committed_stt_prefix = ""
         self._prefix_tokens_at_offer = 0
+        self._was_off_script = False
         self._active_branches.clear()
         self._clear_lock()
         return self._turn_epoch
 
-    def set_offered_branches(self, branches: list[tuple[int, str]], spoken_prefix: str) -> None:
-        """Register the 1-3 branches currently displayed to the user."""
+    def set_offered_branches(
+        self,
+        branches: list[tuple[int, str]],
+        spoken_prefix: str,
+        *,
+        preserve_lock: bool = False,
+    ) -> None:
+        """Register the 1-3 branches currently displayed to the user.
+
+        When `preserve_lock=True` (chained follow-up branches right after a manual/voice lock),
+        keep the active reading lock intact so late STT of the branch currently being read
+        cannot overwrite the locked script!
+        """
         self._active_branches = [
             (bid, text, normalize_tokens(text)) for bid, text in branches if text.strip()
         ]
-        self._prefix_tokens_at_offer = len(normalize_tokens(spoken_prefix))
-        self._clear_lock()
+        self._prefix_tokens_at_offer = max(
+            len(normalize_tokens(spoken_prefix)),
+            len(normalize_tokens(self._committed_stt_prefix)),
+        )
+        self._offer_ts = time.monotonic()
+        self._was_off_script = False
+        if not preserve_lock:
+            self._clear_lock()
 
     def lock_branch_manual(self, branch_id: int, branch_text: str, spoken_prefix: str) -> None:
         """Register a manual `1/2/3` lock so late STT echo is consumed cleanly without duplication."""
@@ -160,7 +216,10 @@ class TranscriptAligner:
         cleaned = re.sub(r"\s+", " ", full_stt_text).strip()
         stt_tokens = normalize_tokens(cleaned)
 
-        # Case 1: A branch is already locked (via 1/2/3 key or voice) -> consume matching late STT echo
+        # Case 1: A branch is already locked (via 1/2/3 key or voice) -> keep locked text intact!
+        # Forgiving alignment: slight mispronunciations while reading the locked branch NEVER break
+        # the lock or fire false off_script. Once the user speaks past the end of the locked branch,
+        # keep prefix + locked + extra words seamlessly as a continuous script.
         if self._locked_branch_id is not None and self._locked_branch_tokens:
             new_tokens = stt_tokens[self._prefix_tokens_at_lock :]
             if not new_tokens:
@@ -170,48 +229,39 @@ class TranscriptAligner:
                     echo_consumed=True,
                 )
 
+            locked_len = len(self._locked_branch_tokens)
             matched_count = 0
-            for idx, tok in enumerate(new_tokens):
-                if idx >= len(self._locked_branch_tokens):
-                    break
+            for idx, tok in enumerate(new_tokens[:locked_len]):
                 target = self._locked_branch_tokens[idx]
                 sim = token_similarity(tok, target)
                 threshold = VOICE_LOCK_THRESHOLD if len(target) >= 4 else 0.99
                 if sim >= threshold:
                     matched_count = idx + 1
-                else:
-                    # Diverged from locked branch! Check if complete off-script word (>= 3 chars)
-                    word_index = self._prefix_tokens_at_lock + idx
-                    if self._is_complete_off_script_word(
-                        stt_tokens,
-                        word_index,
-                        tok,
-                        has_trailing_space=has_trailing_space,
-                        is_final=is_final,
-                    ):
-                        self._clear_lock()
-                        self._committed_stt_prefix = cleaned
-                        return AlignmentUpdate(
-                            turn_epoch=self._turn_epoch,
-                            display_script=cleaned,
-                            off_script=True,
-                            off_script_word=tok,
-                        )
-                    break
 
             self._consumed_index = max(self._consumed_index, matched_count)
-            # If user finished speaking the entire locked branch + extra words, fold cleanly
-            if len(new_tokens) > len(self._locked_branch_tokens) and matched_count == len(
-                self._locked_branch_tokens
-            ):
+
+            # User finished reading through the locked branch AND kept speaking extra words ->
+            # require +2 cushion when last token didn't cleanly match (protects against STT splitting
+            # "checkout" -> "check out") so we never truncate the locked branch prematurely!
+            finished_with_extra = (
+                len(new_tokens) > locked_len and matched_count >= locked_len
+            ) or len(new_tokens) >= locked_len + 2
+            if finished_with_extra:
+                raw_words = cleaned.split()
+                extra_start = min(len(raw_words), self._prefix_tokens_at_lock + locked_len)
+                extra_raw = " ".join(raw_words[extra_start:]).strip()
+                base_continuous = self._format_locked_display()
+                continuous = f"{base_continuous} {extra_raw}".strip() if extra_raw else base_continuous
                 self._clear_lock()
-                self._committed_stt_prefix = cleaned
+                self._committed_stt_prefix = continuous
                 return AlignmentUpdate(
                     turn_epoch=self._turn_epoch,
-                    display_script=cleaned,
+                    display_script=continuous,
                     echo_consumed=False,
                 )
 
+            # Still reading inside the locked branch (even if a word was slightly mispronounced) ->
+            # keep locked branch intact with zero false off-script!
             return AlignmentUpdate(
                 turn_epoch=self._turn_epoch,
                 display_script=self._format_locked_display(),
@@ -221,6 +271,16 @@ class TranscriptAligner:
         # Case 2: Branches are currently offered -> attempt async Voice-Lock or detect Off-Script
         self._committed_stt_prefix = cleaned
         if self._active_branches and len(stt_tokens) > self._prefix_tokens_at_offer:
+            # If branches were offered while spoken_prefix was still empty (0 tokens) because Gemini Live
+            # STT takes ~400-800ms to arrive, treat the first arriving pre-pause STT within 1.2s as
+            # completing the pre-pause prefix rather than a false off-script trigger!
+            if self._prefix_tokens_at_offer == 0 and (time.monotonic() - self._offer_ts) < 1.2:
+                self._prefix_tokens_at_offer = len(stt_tokens)
+                return AlignmentUpdate(
+                    turn_epoch=self._turn_epoch,
+                    display_script=cleaned,
+                )
+
             delta_tokens = stt_tokens[self._prefix_tokens_at_offer :]
             decision = self._score_voice_lock(delta_tokens)
             if decision is not None:
@@ -233,6 +293,7 @@ class TranscriptAligner:
                 self._locked_branch_tokens = normalize_tokens(btext)
                 self._consumed_index = min(len(delta_tokens), len(self._locked_branch_tokens))
                 self._prefix_tokens_at_lock = self._prefix_tokens_at_offer
+                self._was_off_script = False
                 self._active_branches.clear()
                 return AlignmentUpdate(
                     turn_epoch=self._turn_epoch,
@@ -241,34 +302,57 @@ class TranscriptAligner:
                     voice_locked_text=btext,
                 )
 
-            # Check for complete off-script word (>= 3 chars) that matches NO branch starter
-            first_delta = delta_tokens[0]
-            best_any = max(
-                (
-                    token_similarity(first_delta, b_toks[0])
-                    for _bid, _btext, b_toks in self._active_branches
-                    if b_toks
-                ),
-                default=0.0,
-            )
-            if best_any < 0.60 and self._is_complete_off_script_word(
-                stt_tokens,
-                self._prefix_tokens_at_offer,
-                first_delta,
-                has_trailing_space=has_trailing_space,
-                is_final=is_final,
-            ):
+            # Check if ANY spoken delta word matches ANY word in the first 5 words of any offered branch
+            best_any = self._best_branch_word_overlap(delta_tokens)
+            if best_any >= 0.65:
+                # Reversible un-dim (FR-12): STT self-corrected back onto a branch!
+                recovered = self._was_off_script
+                self._was_off_script = False
                 return AlignmentUpdate(
                     turn_epoch=self._turn_epoch,
                     display_script=cleaned,
-                    off_script=True,
-                    off_script_word=first_delta,
+                    on_script_recovered=recovered,
                 )
+
+            # 2-Word Off-Script Guard: require >= 2 consecutive non-matching words (>= 3 chars)
+            # so a single mispronounced word NEVER dims the branches you are trying to read!
+            mismatched = [
+                (idx, tok)
+                for idx, tok in enumerate(delta_tokens)
+                if len(tok) >= 3 and self._best_branch_word_overlap([tok]) < 0.60
+            ]
+            if len(mismatched) >= 2:
+                last_idx, last_tok = mismatched[-1]
+                word_index = self._prefix_tokens_at_offer + last_idx
+                if self._is_complete_off_script_word(
+                    stt_tokens,
+                    word_index,
+                    last_tok,
+                    has_trailing_space=has_trailing_space,
+                    is_final=is_final,
+                ):
+                    self._was_off_script = True
+                    return AlignmentUpdate(
+                        turn_epoch=self._turn_epoch,
+                        display_script=cleaned,
+                        off_script=True,
+                        off_script_word=last_tok,
+                    )
 
         return AlignmentUpdate(
             turn_epoch=self._turn_epoch,
             display_script=cleaned,
         )
+
+    def _best_branch_word_overlap(self, spoken_tokens: list[str]) -> float:
+        best = 0.0
+        for tok in spoken_tokens:
+            for _bid, _btext, b_toks in self._active_branches:
+                for target in b_toks[:5]:
+                    sim = token_similarity(tok, target)
+                    if sim > best:
+                        best = sim
+        return best
 
     def _score_voice_lock(self, delta_tokens: list[str]) -> tuple[int, str] | None:
         if not delta_tokens or not self._active_branches:
@@ -281,25 +365,37 @@ class TranscriptAligner:
             first_spoken = delta_tokens[0]
             first_target = b_toks[0]
 
+            # 1. Head-starter score (word #0 + optional word #1)
             if len(first_target) <= 3:
-                # Short starter (<= 3 chars): require exact match + 2nd word, or single-word/single-branch exact
                 if first_spoken == first_target and len(delta_tokens) >= 2 and len(b_toks) >= 2:
                     sim2 = token_similarity(delta_tokens[1], b_toks[1])
-                    score = (1.0 + sim2) / 2.0
+                    head_score = (1.0 + sim2) / 2.0
                 elif first_spoken == first_target and (len(b_toks) == 1 or len(self._active_branches) == 1):
-                    score = 0.90
+                    head_score = 0.90
                 else:
-                    score = 0.0
+                    head_score = 0.0
             else:
-                # >= 4 chars: accent-tolerant phonetic/Levenshtein similarity
                 sim1 = token_similarity(first_spoken, first_target)
                 if len(delta_tokens) >= 2 and len(b_toks) >= 2:
                     sim2 = token_similarity(delta_tokens[1], b_toks[1])
-                    score = 0.6 * sim1 + 0.4 * sim2
+                    head_score = 0.6 * sim1 + 0.4 * sim2
                 else:
-                    score = sim1
+                    head_score = sim1
 
-            scored.append((score, bid, btext))
+            # 2. Anchor-Word Window score: if user mispronounced word #0, still lock cleanly
+            # when they hit a distinctive content word (>= 4 chars, non-stopword) inside the first 5 words!
+            anchor_score = 0.0
+            for spoken_tok in delta_tokens[:5]:
+                if len(spoken_tok) < 4 or spoken_tok in _VOICE_LOCK_STOP_WORDS:
+                    continue
+                for target_tok in b_toks[:5]:
+                    if len(target_tok) < 4 or target_tok in _VOICE_LOCK_STOP_WORDS:
+                        continue
+                    sim = token_similarity(spoken_tok, target_tok) * 0.95
+                    if sim > anchor_score:
+                        anchor_score = sim
+
+            scored.append((max(head_score, anchor_score), bid, btext))
 
         if not scored:
             return None
