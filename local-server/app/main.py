@@ -1,0 +1,461 @@
+"""Fluencieer Local Server async runtime coordinator and CLI entrypoint."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import signal
+import sys
+import time
+from typing import Any, Sequence
+
+from websockets.asyncio.server import ServerConnection
+
+from app.auth import AuthManager
+from app.branch_engine import BranchEngine
+from app.config import ServerConfig
+from app.context_manager import ContextManager
+from app.diagnostics import DiagnosticsBuffer
+from app.downloader import AssetDownloader
+from app.gloss_trie import GlossTrie
+from app.sidecar import LlamaSidecarManager
+from app.vocab_extractor import extract_context_from_notes
+from app.ws_server import ClientEnvelope, LocalWebSocketServer
+
+
+class FluencieerLocalServer:
+    """Coordinates Sidecar, Loopback WS Server, ContextManager, GlossTrie, and BranchEngine."""
+
+    def __init__(self, config: ServerConfig | None = None) -> None:
+        self.config = config or ServerConfig.from_env()
+        self.diagnostics = DiagnosticsBuffer()
+        self.auth = AuthManager(
+            self.config.allowed_origins,
+            pairing_ttl_seconds=self.config.pairing_ttl_seconds,
+            max_attempts=self.config.pairing_max_attempts,
+        )
+        self.sidecar = LlamaSidecarManager(self.config, self.diagnostics)
+        self.context = ContextManager()
+        self.gloss_trie = (
+            GlossTrie.from_json_file(self.config.gloss_dict_path)
+            if self.config.gloss_dict_path.is_file()
+            else GlossTrie()
+        )
+        self.branch_engine = BranchEngine(
+            client_provider=lambda: self.sidecar.client,
+            gloss_trie=self.gloss_trie,
+            diagnostics=self.diagnostics,
+            num_slots=self.config.llama_parallel_slots,
+        )
+        self.ws_server = LocalWebSocketServer(
+            self.config,
+            self.auth,
+            self.diagnostics,
+            on_json_message=self._handle_ws_json,
+            on_disconnect=self._on_client_disconnect,
+        )
+        self._stop_event = asyncio.Event()
+        self._pause_task: asyncio.Task[None] | None = None
+        self._pause_gen_seq: int = 0
+
+    async def _cancel_pause_task(self) -> float:
+        """Cancel any background WS pause-trigger task + active branch engine work."""
+        self._pause_gen_seq += 1
+        task = self._pause_task
+        self._pause_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        return await self.branch_engine.cancel_active()
+
+    async def _teardown_session(self) -> float:
+        """FR-15 zero-retention teardown (< 1s): cancel inference, zero-fill RAM, wipe KV slots."""
+        t0 = time.perf_counter()
+        await self._cancel_pause_task()
+        self.branch_engine.reset_state()
+        self.context.wipe()
+        self.gloss_trie.clear_overlay()
+        await self.sidecar.wipe_all_slots()
+        return round((time.perf_counter() - t0) * 1000.0, 2)
+
+    async def _on_client_disconnect(self) -> None:
+        """FR-15 teardown hook triggered immediately on WS disconnect."""
+        await self._teardown_session()
+
+    def _schedule_prefill_if_sidecar_ready(self, spoken_prefix: str | None = None) -> None:
+        if self.sidecar.pid is None:
+            return
+        prompt = self.context.build_completion_prompt(spoken_prefix)
+        self.branch_engine.schedule_background_prefill(prompt)
+
+    async def _handle_ws_json(self, envelope: ClientEnvelope, _ws: ServerConnection) -> None:
+        payload: dict[str, Any] = envelope.payload
+        msg_type = envelope.type
+
+        if msg_type == "context.set":
+            notes = str(payload.get("notes") or "")
+            summary = str(payload.get("summary") or "")
+            vocab = payload.get("vocab")
+            overlay = payload.get("gloss_overlay")
+
+            if notes and (not summary or vocab is None):
+                extracted = extract_context_from_notes(notes)
+                if not summary:
+                    summary = extracted.summary
+                if vocab is None:
+                    vocab = extracted.vocab
+
+            if "summary" in payload or notes:
+                summary_tokens = self.context.set_summary(summary)
+            else:
+                summary_tokens = 0
+            kept_vocab = self.context.set_vocab(list(vocab)) if isinstance(vocab, list) else self.context.vocab_terms
+            if isinstance(overlay, dict):
+                self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
+
+            self._schedule_prefill_if_sidecar_ready("")
+            await self.ws_server.send_json(
+                {
+                    "type": "context.ack",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "summary_tokens": summary_tokens,
+                        "vocab_count": len(kept_vocab),
+                        "context_version": self.context.version,
+                    },
+                }
+            )
+            return
+
+        if msg_type == "vocab.update":
+            vocab = payload.get("vocab")
+            overlay = payload.get("gloss_overlay")
+            kept_vocab = self.context.set_vocab(list(vocab)) if isinstance(vocab, list) else self.context.vocab_terms
+            if isinstance(overlay, dict):
+                self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
+            self._schedule_prefill_if_sidecar_ready()
+            await self.ws_server.send_json(
+                {
+                    "type": "vocab.ack",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "vocab_count": len(kept_vocab),
+                        "context_version": self.context.version,
+                    },
+                }
+            )
+            return
+
+        if msg_type == "turn.opponent":
+            text = str(payload.get("text") or "")
+            self.context.add_opponent_turn(text)
+            self._schedule_prefill_if_sidecar_ready("")
+            return
+
+        if msg_type == "turn.user_delta":
+            # Barge-in: cancel any in-flight pause-trigger generation immediately
+            await self._cancel_pause_task()
+            spoken = str(payload.get("spoken_prefix") or "")
+            self.context.set_active_user_utterance(spoken)
+            self._schedule_prefill_if_sidecar_ready(spoken)
+            return
+
+        if msg_type == "turn.end":
+            await self._cancel_pause_task()
+            final_text = payload.get("final_text")
+            evicted = self.context.commit_user_turn(
+                str(final_text) if final_text is not None else None
+            )
+            self._schedule_prefill_if_sidecar_ready("")
+            await self.ws_server.send_json(
+                {
+                    "type": "turn.ack",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "evicted_turns": evicted,
+                        "window_tokens": self.context.window_tokens,
+                    },
+                }
+            )
+            return
+
+        if msg_type == "pause.trigger":
+            # Non-blocking dispatch so branch.lock / barge-in / session.end can preempt immediately
+            await self._cancel_pause_task()
+            request_id = str(payload.get("request_id") or f"req-{envelope.seq or 0}")
+            spoken = str(payload.get("spoken_prefix") or "")
+            self.context.set_active_user_utterance(spoken)
+            prompt = self.context.build_completion_prompt(spoken)
+            gen_seq = self._pause_gen_seq
+
+            self._pause_task = asyncio.create_task(
+                self._run_pause_task(
+                    gen_seq=gen_seq,
+                    seq=envelope.seq,
+                    request_id=request_id,
+                    prompt=prompt,
+                    spoken=spoken,
+                ),
+                name=f"ws-pause-{request_id}",
+            )
+            return
+
+        if msg_type == "branch.lock":
+            abort_ms = await self._cancel_pause_task()
+            locked_text = str(payload.get("text") or "").strip()
+            spoken = str(payload.get("spoken_prefix") or "").strip()
+            combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
+            if combined:
+                self.context.set_active_user_utterance(combined)
+                self._schedule_prefill_if_sidecar_ready(combined)
+            await self.ws_server.send_json(
+                {
+                    "type": "branch.locked",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "branch_id": payload.get("branch_id"),
+                        "abort_ms": abort_ms,
+                    },
+                }
+            )
+            return
+
+        if msg_type == "session.end":
+            wipe_ms = await self._teardown_session()
+            await self.ws_server.send_json(
+                {
+                    "type": "session.wiped",
+                    "seq": envelope.seq,
+                    "payload": {"wipe_ms": wipe_ms},
+                }
+            )
+            return
+
+    async def start(self, *, enable_sidecar: bool = True) -> str:
+        """Start sidecar (optional) and loopback WS server; return fresh 6-char pairing code."""
+        if enable_sidecar:
+            await self.sidecar.start(start_watchdog=True)
+        try:
+            await self.ws_server.start()
+        except Exception:
+            if enable_sidecar:
+                await self.sidecar.stop()
+            raise
+        return self.auth.generate_pairing_code()
+
+    async def _run_pause_task(
+        self,
+        *,
+        gen_seq: int,
+        seq: int | None,
+        request_id: str,
+        prompt: str,
+        spoken: str,
+    ) -> None:
+        async def _relay_partial(req_id: str, branch_id: int, text: str) -> None:
+            if gen_seq != self._pause_gen_seq:
+                return
+            await self.ws_server.send_json(
+                {
+                    "type": "branch.partial",
+                    "payload": {
+                        "request_id": req_id,
+                        "branch_id": branch_id,
+                        "en": text,
+                    },
+                }
+            )
+
+        try:
+            result = await self.branch_engine.generate_branches(
+                request_id=request_id,
+                prompt=prompt,
+                spoken_prefix=spoken,
+                on_partial=_relay_partial,
+            )
+            if not result.cancelled and gen_seq == self._pause_gen_seq:
+                await self.ws_server.send_json(
+                    {
+                        "type": "branch.result",
+                        "seq": seq,
+                        "payload": result.to_dict(),
+                    }
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.diagnostics.record("BRANCH_GEN_FAILED", error_code="ENGINE_RUNTIME_ERROR")
+            if gen_seq == self._pause_gen_seq:
+                await self.ws_server.send_json(
+                    {
+                        "type": "branch.error",
+                        "seq": seq,
+                        "payload": {
+                            "request_id": request_id,
+                            "code": "ENGINE_RUNTIME_ERROR",
+                        },
+                    }
+                )
+
+    async def stop(self) -> None:
+        await self._cancel_pause_task()
+        self.branch_engine.reset_state()
+        self.context.wipe()
+        await self.ws_server.stop()
+        await self.sidecar.stop()
+
+    async def run_forever(self, *, enable_sidecar: bool = True) -> None:
+        code = await self.start(enable_sidecar=enable_sidecar)
+        print(
+            f"[Fluencieer] WS listening on ws://{self.config.ws_host}:{self.ws_server.bound_port} "
+            f"| Pairing code: {code}",
+            flush=True,
+        )
+        await self._stop_event.wait()
+        await self.stop()
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+
+async def _run_warm_branch_benchmark(config: ServerConfig) -> int:
+    """Warm 3-slot RTX 3050 benchmark verifying Phase 2 latency & quality guard."""
+    import socket
+
+    # Pick an ephemeral free loopback port so benchmark never collides with a running server on 8081
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        config.llama_port = int(sock.getsockname()[1])
+
+    app = FluencieerLocalServer(config)
+    await app.sidecar.start(start_watchdog=False)
+    try:
+        app.context.set_summary(
+            "Sprint standup. Ticket UI-104: fixed unresponsive checkout button on Safari by removing sticky overlay."
+        )
+        app.context.set_vocab(["UI-104", "Safari", "checkout button", "sticky overlay", "CSS"])
+        app.context.add_opponent_turn("Awesome. Can you give us a quick update on ticket UI-104?")
+
+        spoken = "Sure, for UI-104 I fixed the "
+        prompt = app.context.build_completion_prompt(spoken)
+        prefill_ms = await app.branch_engine.prefill_all_slots(prompt)
+
+        totals: list[float] = []
+        last_result = None
+        for idx in range(5):
+            res = await app.branch_engine.generate_branches(
+                request_id=f"bench-{idx}",
+                prompt=prompt,
+                spoken_prefix=spoken,
+            )
+            totals.append(res.total_ms)
+            last_result = res
+
+        totals_sorted = sorted(totals)
+        p50 = totals_sorted[len(totals_sorted) // 2]
+        p95 = totals_sorted[-1]
+        print(
+            json.dumps(
+                {
+                    "bg_prefill_ms": prefill_ms,
+                    "runs_ms": totals,
+                    "p50_ms": p50,
+                    "p95_ms": p95,
+                    "last_mode": last_result.mode if last_result else None,
+                    "branches": [b.to_dict() for b in last_result.branches] if last_result else [],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    finally:
+        await app.stop()
+
+
+async def _async_main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fluencieer Local Server")
+    parser.add_argument("--no-sidecar", action="store_true", help="Start WS server without llama-server")
+    parser.add_argument("--check-assets", action="store_true", help="Report asset resolution & exit")
+    parser.add_argument("--print-config", action="store_true", help="Print resolved config & exit")
+    parser.add_argument(
+        "--probe-code",
+        metavar="CODE",
+        help="Connect to running local WS server with 6-char pairing code, test ping + diagnostics, and exit",
+    )
+    parser.add_argument(
+        "--benchmark-branch",
+        action="store_true",
+        help="Run a warm 3-slot Phase 2 branch latency benchmark against local llama-server and exit",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    config = ServerConfig.from_env()
+    if args.probe_code:
+        import websockets
+
+        url = f"ws://{config.ws_host}:{config.ws_port}"
+        origin = config.allowed_origins[0]
+        async with websockets.connect(url, origin=origin) as ws:
+            await ws.send(json.dumps({"type": "auth.pair", "code": args.probe_code}))
+            print("AUTH:", await ws.recv())
+            await ws.send(json.dumps({"type": "ping", "seq": 1}))
+            print("PING:", await ws.recv())
+            await ws.send(json.dumps({"type": "diagnostics.summary", "seq": 2}))
+            print("DIAG:", await ws.recv())
+        return 0
+
+    if args.benchmark_branch:
+        return await _run_warm_branch_benchmark(config)
+
+    if args.print_config:
+        print(
+            json.dumps(
+                {
+                    "ws_url": f"ws://{config.ws_host}:{config.ws_port}",
+                    "llama_url": config.llama_base_url,
+                    "bin_dir": str(config.bin_dir),
+                    "model_dir": str(config.model_dir),
+                    "llama_server_exists": config.llama_server_path.is_file(),
+                    "qwen_model_exists": config.qwen_model_path.is_file(),
+                    "envit5_dir_exists": config.envit5_model_dir.is_dir(),
+                    "gloss_dict_exists": config.gloss_dict_path.is_file(),
+                    "allowed_origins": list(config.allowed_origins),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.check_assets:
+        diag = DiagnosticsBuffer()
+        dl = AssetDownloader(config, diag)
+        missing = [spec.id for spec in dl.missing_assets()]
+        print(json.dumps({"missing_assets": missing, "ready": len(missing) == 0}, indent=2))
+        return 0 if not missing else 2
+
+    app = FluencieerLocalServer(config)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, app.request_stop)
+        except NotImplementedError:
+            signal.signal(sig, lambda *_a: loop.call_soon_threadsafe(app.request_stop))
+
+    await app.run_forever(enable_sidecar=not args.no_sidecar)
+    return 0
+
+
+def cli_main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return asyncio.run(_async_main(argv))
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main())

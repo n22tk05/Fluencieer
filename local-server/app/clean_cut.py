@@ -1,0 +1,217 @@
+"""5-layer Branch Quality Guard & Anti-Dangling Clean-Cut (< 1ms per branch, FR-7).
+
+Ported and hardened from the RTX 3050 verified `test_10_branch_quality_suite.py`
+(20/20 Context Recall, 20/20 Anti-Trap, 38/38 speakable branches) plus Phase 2
+cosmetic guards (unmatched open parenthesis strip, expanded `DANGLING_ENDINGS`,
+and CJK/non-Latin leak filter).
+"""
+
+from __future__ import annotations
+
+import re
+
+WEAK_STARTERS: frozenset[str] = frozenset(
+    {"the", "a", "an", "also", "just", "really", "very", "so", "and", "but", "or"}
+)
+
+DANGLING_ENDINGS: frozenset[str] = frozenset(
+    {
+        "and", "or", "but", "so", "for", "in", "on", "of", "to", "the", "a", "an",
+        "our", "my", "your", "their", "this", "that", "these", "those", "which", "who",
+        "with", "by", "at", "as", "from", "into", "about", "some", "all", "both",
+        "is", "are", "was", "were", "be", "been", "being", "will", "can", "could", "would", "should",
+        "have", "has", "had", "do", "does", "did",
+        "ensure", "ensuring", "allow", "allowing", "adjusting", "causing", "prepare",
+        "update", "send", "support", "consider", "considering", "provide", "providing",
+        "include", "including", "require", "requiring", "check", "verify", "confirm",
+        "enjoyed", "sticky", "left", "outdoor", "lower", "final", "new", "other", "more",
+    }
+)
+
+CLAUSE_BREAK_WORDS: frozenset[str] = frozenset(
+    {
+        "and", "but", "so", "which", "while", "because", "although",
+        "ensuring", "allowing", "causing", "by",
+    }
+)
+
+CLAUSE_BREAK_VERBS: frozenset[str] = frozenset(
+    {
+        "ensure", "allow", "prepare", "update", "document", "confirm",
+        "verify", "make", "keep", "consider", "provide",
+    }
+)
+
+NEGATION_STARTERS: frozenset[str] = frozenset(
+    {"no", "zero", "nobody", "neither", "none", "not", "without"}
+)
+
+STOP_WORDS: frozenset[str] = WEAK_STARTERS | DANGLING_ENDINGS | {"we", "i", "it"}
+
+_CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
+_UNMATCHED_OPEN_PAREN_TAIL_RE = re.compile(r"\s*\([^)]*$")
+
+
+def contains_cjk(text: str) -> bool:
+    """Return True if text contains any CJK/Kana/Hangul characters (0% leak guard)."""
+    return bool(_CJK_RE.search(text))
+
+
+def strip_unmatched_parens(text: str) -> str:
+    """Remove trailing unmatched open parenthesis fragments like `(pg-eu-02`."""
+    if "(" in text and text.count("(") > text.count(")"):
+        text = _UNMATCHED_OPEN_PAREN_TAIL_RE.sub("", text).strip()
+    if ")" in text and text.count(")") > text.count("("):
+        text = text.replace(")", "").strip()
+    return text
+
+
+def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
+    """Anti-Dangling Clean-Cut (< 1ms):
+
+    1. Reject CJK leaks and collapse whitespace.
+    2. Strip unmatched open parenthesis tails like `(pg-eu-02`.
+    3. Split at first hard sentence punctuation (`. ; ? !`) or comma after >= 3 words.
+    4. If generation hit `n_predict` limit without natural stop, drop final partial token.
+    5. Cut before secondary clause-break connectors (`and/but/ensuring/by...`) once >= 4 words exist.
+    6. Cap at 8 words and strip trailing dangling endings.
+    """
+    text = re.sub(r"\s+", " ", raw_text).strip()
+    if not text or contains_cjk(text):
+        return ""
+
+    text = strip_unmatched_parens(text)
+    if not text:
+        return ""
+
+    m_hard = re.search(r"[.;?!]", text)
+    if m_hard:
+        before = text[: m_hard.start()].strip()
+        if len(before.split()) >= 2:
+            text = before
+
+    if "," in text:
+        first_clause = text.split(",", 1)[0].strip()
+        if len(first_clause.split()) >= 3 and not re.search(r",\s*not\s+\d", text, re.IGNORECASE):
+            text = first_clause
+
+    text = text.rstrip(",;:-")
+    words = text.split()
+    if not words:
+        return ""
+
+    if hit_length_limit and len(words) > 3:
+        words.pop()
+
+    for idx in range(3, min(len(words), 9)):
+        w_low = words[idx].strip(".,!?").lower()
+        nxt_low = words[idx + 1].strip(".,!?").lower() if idx + 1 < len(words) else ""
+        if w_low == "and" and nxt_low in CLAUSE_BREAK_VERBS:
+            words = words[:idx]
+            break
+        if idx >= 4 and w_low == "to" and nxt_low in CLAUSE_BREAK_VERBS:
+            words = words[:idx]
+            break
+        if idx >= 4 and w_low in CLAUSE_BREAK_WORDS:
+            words = words[:idx]
+            break
+
+    if len(words) > 8:
+        words = words[:8]
+
+    while len(words) > 2 and words[-1].strip(".,!?").lower() in DANGLING_ENDINGS:
+        words.pop()
+    if len(words) == 2 and words[-1].strip(".,!?").lower() in DANGLING_ENDINGS:
+        words.pop()
+
+    result = " ".join(words).rstrip(",;:-").strip()
+    return strip_unmatched_parens(result)
+
+
+def has_word_repeat_bug(phrase: str) -> bool:
+    """Detect awkward content-word repeats like 'plan the rollback plan'."""
+    words = [w.strip(".,!?;:\"'").lower() for w in phrase.split()]
+    content = [w for w in words if len(w) >= 4 and w not in STOP_WORDS]
+    return len(content) != len(set(content))
+
+
+def content_word_set(phrase: str) -> set[str]:
+    words = [w.strip(".,!?;:\"'").lower() for w in phrase.split()]
+    return {w for w in words if len(w) >= 3 and w not in STOP_WORDS}
+
+
+def pairwise_max_overlap(branches: list[str]) -> float:
+    sets = [content_word_set(b) for b in branches]
+    max_ov = 0.0
+    for i in range(len(sets)):
+        for j in range(i + 1, len(sets)):
+            if not sets[i] or not sets[j]:
+                continue
+            inter = len(sets[i] & sets[j])
+            denom = min(len(sets[i]), len(sets[j]))
+            max_ov = max(max_ov, inter / denom)
+    return round(max_ov, 2)
+
+
+def is_speakable(phrase: str, *, allow_single_fact: bool = False) -> tuple[bool, str]:
+    words = phrase.split()
+    if len(words) < 1:
+        return False, "empty"
+    if contains_cjk(phrase):
+        return False, "cjk_leak"
+    if len(words) < 2 and not allow_single_fact:
+        return False, "too_short"
+    last = words[-1].strip(".,!?").lower()
+    if last in DANGLING_ENDINGS:
+        return False, f"dangling_end:{last}"
+    if "-" in last and len(last.split("-")[-1]) <= 2 and not last.split("-")[-1].isdigit():
+        return False, f"truncated_hyphen:{last}"
+    if has_word_repeat_bug(phrase):
+        return False, "word_repeat"
+    return True, "ok"
+
+
+def needs_explicit_negation(spoken: str) -> bool:
+    """Detect endings like 'zero data loss and' where affirmative starters risk meaning inversion."""
+    low = spoken.lower().strip()
+    return bool(re.search(r"\b(zero|no)\s+[a-z0-9\-]+(?:\s+[a-z0-9\-]+)?\s+and$", low))
+
+
+def is_grammar_clash(spoken: str, starter_norm: str, prob: float) -> bool:
+    """Block awkward low-prob preposition clashes like 'root cause was | on'."""
+    last_w = spoken.strip().split()[-1].strip(".,!?;:").lower() if spoken.strip() else ""
+    if last_w in {"was", "is", "are", "were"} and starter_norm in {"on", "in", "at", "by", "with"} and prob < 0.25:
+        return True
+    return False
+
+
+def _norm_no_articles(phrase: str) -> str:
+    toks = [w.strip(".,!?;:").lower() for w in phrase.split()]
+    return " ".join(w for w in toks if w not in {"the", "a", "an"})
+
+
+def dedup_article_stripped(branches: list[str]) -> list[str]:
+    """Remove exact, article-stripped duplicate, or strict-prefix branches."""
+    deduped: list[str] = []
+    deduped_norms: list[str] = []
+    for branch in branches:
+        nb = _norm_no_articles(branch)
+        if not nb:
+            continue
+        merged = False
+        for idx_d, nd in enumerate(deduped_norms):
+            if nb == nd:
+                if len(branch.split()) < len(deduped[idx_d].split()):
+                    deduped[idx_d] = branch
+                merged = True
+                break
+            if nb.startswith(nd + " ") or nd.startswith(nb + " "):
+                if len(nb) > len(nd):
+                    deduped[idx_d] = branch
+                    deduped_norms[idx_d] = nb
+                merged = True
+                break
+        if not merged:
+            deduped.append(branch)
+            deduped_norms.append(nb)
+    return deduped

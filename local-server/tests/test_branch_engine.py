@@ -1,0 +1,282 @@
+"""Unit & WS integration tests for BranchEngine (parallel Fact-Locking, Confidence Floor, Cancel)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import pytest
+import websockets
+
+from app.branch_engine import BranchEngine
+from app.config import ServerConfig
+from app.diagnostics import DiagnosticsBuffer
+from app.gloss_trie import GlossTrie
+from app.main import FluencieerLocalServer
+
+
+def _sse_body(tokens: list[str], *, stopped_limit: bool = False) -> bytes:
+    lines = []
+    for tok in tokens:
+        lines.append(f"data: {json.dumps({'content': tok, 'stop': False})}\n\n")
+    lines.append(
+        f"data: {json.dumps({'content': '', 'stop': True, 'stopped_limit': stopped_limit})}\n\n"
+    )
+    return "".join(lines).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_branch_engine_parallel_fact_locking_and_3slot_prefill() -> None:
+    prefilled_slots: list[int] = []
+    stream_slots: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("n_predict") == 0:
+            prefilled_slots.append(body["id_slot"])
+            return httpx.Response(200, json={"content": ""})
+        if body.get("n_probs") == 20:
+            # High top1 prob (>= 0.68) triggers parallel Fact-Locking
+            return httpx.Response(
+                200,
+                json={
+                    "content": " ibuprofen",
+                    "completion_probabilities": [
+                        {
+                            "top_logprobs": [
+                                {"token": " ibuprofen", "prob": 0.91},
+                                {"token": " aspirin", "prob": 0.04},
+                            ]
+                        }
+                    ],
+                },
+            )
+        slot_id = body["id_slot"]
+        stream_slots.append(slot_id)
+        if slot_id == 0:
+            return httpx.Response(200, content=_sse_body([" for", " my", " lower", " stomach", " pain."]))
+        return httpx.Response(200, content=_sse_body([" over", " the", " past", " three", " days."]))
+
+    diag = DiagnosticsBuffer()
+    trie = GlossTrie({"ibuprofen": "thuốc giảm đau ibuprofen", "stomach": "bụng / dạ dày"})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8081", transport=httpx.MockTransport(handler)
+    ) as client:
+        engine = BranchEngine(lambda: client, trie, diag, num_slots=3, prefill_debounce_s=0.0)
+        await engine.prefill_all_slots("prompt-prefix")
+        assert sorted(prefilled_slots) == [0, 1, 2]
+
+        partials: list[tuple[str, int, str]] = []
+
+        async def on_partial(req_id: str, branch_id: int, text: str) -> None:
+            partials.append((req_id, branch_id, text))
+
+        res = await engine.generate_branches(
+            request_id="req-fact",
+            prompt="prompt-prefix",
+            spoken_prefix="I've been taking",
+            on_partial=on_partial,
+        )
+
+    assert res.mode.startswith("FACT-LOCKED")
+    assert sorted(stream_slots) == [0, 1]
+    assert len(res.branches) == 2
+    assert res.branches[0].en == "ibuprofen for my lower stomach pain"
+    assert "ibuprofen:" in res.branches[0].gloss
+    assert len(partials) >= 2
+
+
+@pytest.mark.asyncio
+async def test_branch_engine_divergent_confidence_floor_drops_junk() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("n_probs") == 20:
+            return httpx.Response(
+                200,
+                json={
+                    "content": " unresponsive",
+                    "completion_probabilities": [
+                        {
+                            "top_logprobs": [
+                                {"token": " unresponsive", "prob": 0.45},
+                                {"token": " sticky", "prob": 0.30},
+                                {"token": " Mr", "prob": 0.02},  # below 0.05 floor -> dropped
+                            ]
+                        }
+                    ],
+                },
+            )
+        if body["prompt"].endswith(" unresponsive"):
+            return httpx.Response(200, content=_sse_body([" checkout", " button", " on", " Safari."]))
+        return httpx.Response(200, content=_sse_body([" overlay", " blocking", " touch", " events."]))
+
+    diag = DiagnosticsBuffer()
+    trie = GlossTrie({"checkout button": "nút thanh toán", "safari": "trình duyệt Safari"})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8081", transport=httpx.MockTransport(handler)
+    ) as client:
+        engine = BranchEngine(lambda: client, trie, diag, num_slots=3)
+        res = await engine.generate_branches(
+            request_id="req-div",
+            prompt="prompt",
+            spoken_prefix="for UI-104 I fixed the",
+        )
+
+    assert res.mode == "DIVERGENT"
+    assert len(res.branches) == 2
+    assert all("Mr" not in b.en for b in res.branches)
+
+
+@pytest.mark.asyncio
+async def test_ws_phase2_context_vocab_and_session_end_wipe() -> None:
+    cfg = ServerConfig(
+        ws_port=0,
+        extension_id="fluencieertestid0000000000000000",
+    )
+    app = FluencieerLocalServer(cfg)
+    code = await app.start(enable_sidecar=False)
+    url = f"ws://127.0.0.1:{app.ws_server.bound_port}"
+    origin = cfg.allowed_origins[0]
+
+    try:
+        async with websockets.connect(url, origin=origin) as ws:
+            await ws.send(json.dumps({"type": "auth.pair", "code": code}))
+            auth_ok = json.loads(await ws.recv())
+            assert auth_ok["type"] == "auth.ok"
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "context.set",
+                        "seq": 1,
+                        "payload": {
+                            "notes": "Ticket UI-104: fixed Safari checkout button sticky overlay.",
+                        },
+                    }
+                )
+            )
+            ctx_ack = json.loads(await ws.recv())
+            assert ctx_ack["type"] == "context.ack"
+            assert ctx_ack["payload"]["vocab_count"] >= 3
+
+            await ws.send(json.dumps({"type": "session.end", "seq": 2, "payload": {}}))
+            wiped = json.loads(await ws.recv())
+            assert wiped["type"] == "session.wiped"
+            assert wiped["payload"]["wipe_ms"] < 1000.0
+            assert app.context.vocab_terms == []
+            assert app.branch_engine._last_prefilled_hash is None
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_context_prompt_and_branch_engine_have_no_double_space_and_block_cjk_partials() -> None:
+    from app.context_manager import ContextManager
+
+    ctx = ContextManager()
+    ctx.set_summary("Ticket UI-104 fixed Safari checkout button.")
+    ctx.add_opponent_turn("Can you update us on UI-104?")
+    prompt = ctx.build_completion_prompt("Sure, I fixed the ")
+    assert not prompt.endswith(" ")
+
+    seen_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_prompts.append(body["prompt"])
+        if body.get("n_probs") == 20:
+            return httpx.Response(
+                200,
+                json={
+                    "content": " checkout",
+                    "completion_probabilities": [
+                        {
+                            "top_logprobs": [
+                                {"token": " checkout", "prob": 0.80},
+                            ]
+                        }
+                    ],
+                },
+            )
+        if body["id_slot"] == 0:
+            # Slot 0 leaks CJK mid-stream -> must abort and NOT emit CJK partial
+            return httpx.Response(200, content=_sse_body([" button", " 部署", " now"]))
+        return httpx.Response(200, content=_sse_body([" button", " on", " Safari."]))
+
+    partials: list[str] = []
+
+    async def on_partial(_req_id: str, _bid: int, text: str) -> None:
+        partials.append(text)
+
+    diag = DiagnosticsBuffer()
+    trie = GlossTrie({"checkout": "trang thanh toán", "safari": "trình duyệt Safari"})
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8081", transport=httpx.MockTransport(handler)
+    ) as client:
+        engine = BranchEngine(lambda: client, trie, diag, num_slots=2)
+        res = await engine.generate_branches(
+            request_id="req-cjk",
+            prompt=prompt,
+            spoken_prefix="Sure, I fixed the",
+            on_partial=on_partial,
+        )
+
+    assert all("  " not in p.split("<|im_start|>assistant\n")[-1] for p in seen_prompts)
+    assert all("部署" not in p for p in partials)
+    # Slot 1 survives even when slot 0 aborted on CJK leak (H-4 fix)
+    assert len(res.branches) == 1
+    assert res.branches[0].en == "checkout button on Safari"
+
+
+@pytest.mark.asyncio
+async def test_ws_pause_trigger_is_preempted_concurrently_by_branch_lock() -> None:
+    cfg = ServerConfig(
+        ws_port=0,
+        extension_id="fluencieertestid0000000000000000",
+    )
+    app = FluencieerLocalServer(cfg)
+    gate = asyncio.Event()
+
+    async def _slow_generate(**kwargs):
+        await gate.wait()
+        raise AssertionError("Should have been cancelled by branch.lock")
+
+    app.branch_engine.generate_branches = _slow_generate  # type: ignore[method-assign]
+    code = await app.start(enable_sidecar=False)
+    url = f"ws://127.0.0.1:{app.ws_server.bound_port}"
+    origin = cfg.allowed_origins[0]
+
+    try:
+        async with websockets.connect(url, origin=origin) as ws:
+            await ws.send(json.dumps({"type": "auth.pair", "code": code}))
+            assert json.loads(await ws.recv())["type"] == "auth.ok"
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "pause.trigger",
+                        "seq": 10,
+                        "payload": {"request_id": "r-slow", "spoken_prefix": "I fixed the"},
+                    }
+                )
+            )
+            await asyncio.sleep(0.02)
+            # Send branch.lock while pause.trigger is still blocked on gate
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "branch.lock",
+                        "seq": 11,
+                        "payload": {"branch_id": 1, "text": "checkout button"},
+                    }
+                )
+            )
+            reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=1.0))
+            assert reply["type"] == "branch.locked"
+            assert reply["seq"] == 11
+    finally:
+        gate.set()
+        await app.stop()

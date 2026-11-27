@@ -1,0 +1,548 @@
+"""Low-latency async 3-slot Branch Engine (FR-6, FR-7, SM-1 <= 180ms P50 / <= 250ms P95).
+
+Key Phase 2 latency optimizations over `test_10`:
+1. Coalesced 3-slot parallel background prefill (`n_predict=0, cache_prompt=True`) with
+   150ms debounce so all 3 KV slots stay warm before pause-trigger fires.
+2. Persistent `httpx.AsyncClient` keep-alive pool (`max_keepalive_connections=6`).
+3. Parallel Fact-Locking (`top1_prob >= 0.68`): launches slot 0 (`temp=0.15`) and slot 1
+   (`temp=0.40`) concurrently on `prompt + top1_tok` (eliminates serial +155ms chain).
+4. Confidence Floor (`p >= 0.05` and `p >= 0.15 * top1_prob`) returning 1-3 branches.
+5. Streaming SSE with `n_predict=11`, early partial relay (< 150ms first 2-3 words), and
+   instant `aclose()` on clause boundary or `request_id` cancellation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from app.clean_cut import (
+    CLAUSE_BREAK_WORDS,
+    NEGATION_STARTERS,
+    WEAK_STARTERS,
+    clean_cut_branch,
+    contains_cjk,
+    content_word_set,
+    dedup_article_stripped,
+    has_word_repeat_bug,
+    is_grammar_clash,
+    is_speakable,
+    needs_explicit_negation,
+    pairwise_max_overlap,
+    strip_unmatched_parens,
+)
+from app.diagnostics import DiagnosticsBuffer
+from app.gloss_trie import GlossTrie
+
+FACT_LOCK_THRESHOLD = 0.68
+CONFIDENCE_FLOOR_ABS = 0.05
+CONFIDENCE_FLOOR_REL = 0.15
+DEFAULT_N_PREDICT = 11
+STOP_SEQUENCES = ["\n", "<|im_end|>"]
+
+
+@dataclass(frozen=True, slots=True)
+class BranchOption:
+    id: int
+    en: str
+    gloss: str
+    speakable: bool
+    speak_reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "en": self.en,
+            "gloss": self.gloss,
+            "speakable": self.speakable,
+            "speak_reason": self.speak_reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BranchGenerationResult:
+    request_id: str
+    mode: str
+    branches: list[BranchOption]
+    topk_ms: float
+    decode_ms: float
+    total_ms: float
+    max_overlap: float
+    cancelled: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "mode": self.mode,
+            "branches": [b.to_dict() for b in self.branches],
+            "topk_ms": self.topk_ms,
+            "decode_ms": self.decode_ms,
+            "total_ms": self.total_ms,
+            "max_overlap": self.max_overlap,
+            "cancelled": self.cancelled,
+        }
+
+
+PartialBranchCallback = Callable[[str, int, str], Awaitable[None]]
+
+
+class BranchEngine:
+    """Async 3-slot parallel branching engine with 5-layer quality guard and instant cancel."""
+
+    def __init__(
+        self,
+        client_provider: Callable[[], httpx.AsyncClient],
+        gloss_trie: GlossTrie,
+        diagnostics: DiagnosticsBuffer,
+        *,
+        num_slots: int = 3,
+        n_predict: int = DEFAULT_N_PREDICT,
+        prefill_debounce_s: float = 0.15,
+    ) -> None:
+        self._get_client = client_provider
+        self._gloss = gloss_trie
+        self._diagnostics = diagnostics
+        self._num_slots = max(1, num_slots)
+        self._n_predict = max(6, n_predict)
+        self._prefill_debounce_s = prefill_debounce_s
+
+        self._active_gen_task: asyncio.Task[Any] | None = None
+        self._active_request_id: str | None = None
+        self._prefill_task: asyncio.Task[None] | None = None
+        # Store only SHA-256 digest (never plaintext transcript) for FR-15 zero-retention
+        self._last_prefilled_hash: bytes | None = None
+
+    def reset_state(self) -> None:
+        """Clear cached prefill digest on session teardown (`FR-15`)."""
+        self._last_prefilled_hash = None
+
+    def schedule_background_prefill(self, prompt: str) -> None:
+        """Debounced 3-slot parallel `n_predict=0` background prefill to keep KV warm."""
+        if not prompt:
+            return
+        # Never contend with an active hot-path generation on slots 0..2
+        if self._active_gen_task is not None and not self._active_gen_task.done():
+            return
+        digest = hashlib.sha256(prompt.encode("utf-8")).digest()
+        if digest == self._last_prefilled_hash:
+            return
+        if self._prefill_task is not None and not self._prefill_task.done():
+            self._prefill_task.cancel()
+        self._prefill_task = asyncio.create_task(
+            self._debounced_prefill(prompt), name="branch-bg-prefill"
+        )
+
+    async def _debounced_prefill(self, prompt: str) -> None:
+        try:
+            if self._prefill_debounce_s > 0:
+                await asyncio.sleep(self._prefill_debounce_s)
+            await self.prefill_all_slots(prompt)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            self._diagnostics.record("BG_PREFILL_FAILED", error_code="PREFILL_ERROR")
+
+    async def prefill_all_slots(self, prompt: str) -> float:
+        """Warm KV cache across all slots `0..num_slots-1` in parallel (`n_predict=0`)."""
+        t0 = time.perf_counter()
+        client = self._get_client()
+
+        async def _warm_slot(slot_id: int) -> None:
+            resp = await client.post(
+                "/completion",
+                json={
+                    "prompt": prompt,
+                    "n_predict": 0,
+                    "cache_prompt": True,
+                    "id_slot": slot_id,
+                    "stream": False,
+                },
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+
+        await asyncio.gather(*(_warm_slot(sid) for sid in range(self._num_slots)))
+        self._last_prefilled_hash = hashlib.sha256(prompt.encode("utf-8")).digest()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self._diagnostics.record("BG_PREFILL_OK", ttft_ms=elapsed_ms)
+        return elapsed_ms
+
+    async def cancel_active(self) -> float:
+        """Cancel any in-flight generation and background prefill immediately."""
+        t0 = time.perf_counter()
+        cancelled_any = False
+
+        if self._prefill_task is not None and not self._prefill_task.done():
+            self._prefill_task.cancel()
+            try:
+                await self._prefill_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._prefill_task = None
+
+        if self._active_gen_task is not None and not self._active_gen_task.done():
+            cancelled_any = True
+            self._active_gen_task.cancel()
+            try:
+                await self._active_gen_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._active_gen_task = None
+            self._active_request_id = None
+
+        abort_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        if cancelled_any:
+            self._diagnostics.record("BRANCH_GEN_ABORTED", abort_ms=abort_ms)
+        return abort_ms
+
+    async def generate_branches(
+        self,
+        *,
+        request_id: str,
+        prompt: str,
+        spoken_prefix: str = "",
+        on_partial: PartialBranchCallback | None = None,
+    ) -> BranchGenerationResult:
+        """Run the 5-layer parallel branch generator for a pause-trigger event."""
+        # Cancel any prior in-flight generation or background prefill immediately
+        await self.cancel_active()
+
+        task = asyncio.create_task(
+            self._run_generation(
+                request_id=request_id,
+                prompt=prompt,
+                spoken_prefix=spoken_prefix,
+                on_partial=on_partial,
+            ),
+            name=f"branch-gen-{request_id}",
+        )
+        self._active_gen_task = task
+        self._active_request_id = request_id
+        try:
+            return await task
+        except asyncio.CancelledError:
+            return BranchGenerationResult(
+                request_id=request_id,
+                mode="CANCELLED",
+                branches=[],
+                topk_ms=0.0,
+                decode_ms=0.0,
+                total_ms=0.0,
+                max_overlap=0.0,
+                cancelled=True,
+            )
+        finally:
+            if self._active_gen_task is task:
+                self._active_gen_task = None
+                self._active_request_id = None
+
+    async def _run_generation(
+        self,
+        *,
+        request_id: str,
+        prompt: str,
+        spoken_prefix: str,
+        on_partial: PartialBranchCallback | None,
+    ) -> BranchGenerationResult:
+        t0 = time.perf_counter()
+        starters_with_probs, topk_ms = await self._get_top_starters(
+            prompt=prompt,
+            spoken=spoken_prefix,
+            slot_id=0,
+            max_candidates=5,
+        )
+        top1_tok, top1_prob = starters_with_probs[0]
+
+        t_decode0 = time.perf_counter()
+        cleaned_branches: list[str] = []
+        mode_tag = "DIVERGENT"
+
+        if top1_prob >= FACT_LOCK_THRESHOLD:
+            # PARALLEL FACT-LOCKING: launch slot 0 (temp=0.15) and slot 1 (temp=0.40) concurrently
+            mode_tag = f"FACT-LOCKED(p1={int(top1_prob * 100)}%)"
+            coros = [
+                self._stream_completion(
+                    prompt=prompt + top1_tok,
+                    slot_id=0,
+                    temperature=0.15,
+                    prefix_text=top1_tok,
+                    request_id=request_id,
+                    branch_idx=0,
+                    on_partial=on_partial,
+                )
+            ]
+            if self._num_slots >= 2:
+                coros.append(
+                    self._stream_completion(
+                        prompt=prompt + top1_tok,
+                        slot_id=1,
+                        temperature=0.40,
+                        prefix_text=top1_tok,
+                        request_id=request_id,
+                        branch_idx=1,
+                        on_partial=on_partial,
+                    )
+                )
+            raw_results = await asyncio.gather(*coros)
+            for idx, res in enumerate(raw_results):
+                phrase = clean_cut_branch(top1_tok + res["raw_text"], res["hit_limit"])
+                if not phrase:
+                    continue
+                if not cleaned_branches:
+                    cleaned_branches.append(phrase)
+                elif (
+                    phrase.lower() != cleaned_branches[0].lower()
+                    and not has_word_repeat_bug(phrase)
+                ):
+                    cleaned_branches.append(phrase)
+        else:
+            # DIVERGENT MODE with Confidence Floor (1..3 parallel slots)
+            qualified: list[tuple[str, float]] = [starters_with_probs[0]]
+            for tok, prob in starters_with_probs[1:]:
+                if prob >= CONFIDENCE_FLOOR_ABS and prob >= (top1_prob * CONFIDENCE_FLOOR_REL):
+                    qualified.append((tok, prob))
+
+            active = qualified[: min(3, self._num_slots)]
+            temps = (0.20, 0.30, 0.35)
+            raw_results = await asyncio.gather(
+                *(
+                    self._stream_completion(
+                        prompt=prompt + active[idx][0],
+                        slot_id=idx,
+                        temperature=temps[idx],
+                        prefix_text=active[idx][0],
+                        request_id=request_id,
+                        branch_idx=idx,
+                        on_partial=on_partial,
+                    )
+                    for idx in range(len(active))
+                )
+            )
+            for idx, res in enumerate(raw_results):
+                phrase = clean_cut_branch(active[idx][0] + res["raw_text"], res["hit_limit"])
+                if phrase:
+                    cleaned_branches.append(phrase)
+
+            # Pairwise overlap (>65%) or repeat-bug replacement using qualified #4/#5
+            extra_idx = len(active)
+            for i in range(1, len(cleaned_branches)):
+                need_replace = has_word_repeat_bug(cleaned_branches[i])
+                if not need_replace:
+                    si = content_word_set(cleaned_branches[i])
+                    for j in range(i):
+                        sj = content_word_set(cleaned_branches[j])
+                        if si and sj and (len(si & sj) / min(len(si), len(sj))) > 0.65:
+                            need_replace = True
+                            break
+                if need_replace and extra_idx < len(qualified):
+                    alt_tok = qualified[extra_idx][0]
+                    extra_idx += 1
+                    alt_res = await self._stream_completion(
+                        prompt=prompt + alt_tok,
+                        slot_id=min(i, self._num_slots - 1),
+                        temperature=0.35,
+                        prefix_text=alt_tok,
+                        request_id=request_id,
+                        branch_idx=i,
+                        on_partial=on_partial,
+                    )
+                    alt_phrase = clean_cut_branch(alt_tok + alt_res["raw_text"], alt_res["hit_limit"])
+                    if alt_phrase and not has_word_repeat_bug(alt_phrase):
+                        cleaned_branches[i] = alt_phrase
+
+        cleaned_branches = dedup_article_stripped(cleaned_branches)
+        decode_ms = round((time.perf_counter() - t_decode0) * 1000.0, 2)
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        allow_single = mode_tag.startswith("FACT-LOCKED")
+        options: list[BranchOption] = []
+        for phrase in cleaned_branches:
+            ok_sp, sp_reason = is_speakable(phrase, allow_single_fact=allow_single)
+            if not ok_sp:
+                continue
+            options.append(
+                BranchOption(
+                    id=len(options) + 1,
+                    en=phrase,
+                    gloss=self._gloss.lookup(phrase),
+                    speakable=ok_sp,
+                    speak_reason=sp_reason,
+                )
+            )
+
+        self._diagnostics.record(
+            "BRANCH_GEN_OK",
+            ttft_ms=topk_ms,
+            decode_ms=decode_ms,
+        )
+        return BranchGenerationResult(
+            request_id=request_id,
+            mode=mode_tag,
+            branches=options,
+            topk_ms=topk_ms,
+            decode_ms=decode_ms,
+            total_ms=total_ms,
+            max_overlap=pairwise_max_overlap([o.en for o in options]),
+        )
+
+    async def _get_top_starters(
+        self,
+        *,
+        prompt: str,
+        spoken: str,
+        slot_id: int,
+        max_candidates: int,
+    ) -> tuple[list[tuple[str, float]], float]:
+        client = self._get_client()
+        t0 = time.perf_counter()
+        resp = await client.post(
+            "/completion",
+            json={
+                "prompt": prompt,
+                "n_predict": 1,
+                "n_probs": 20,
+                "temperature": 0.2,
+                "stream": False,
+                "cache_prompt": True,
+                "id_slot": slot_id,
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        topk_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        probs: list[dict[str, Any]] = []
+        comp_probs = data.get("completion_probabilities") or data.get("probs") or []
+        if comp_probs and isinstance(comp_probs, list) and isinstance(comp_probs[0], dict):
+            probs = (
+                comp_probs[0].get("top_logprobs")
+                or comp_probs[0].get("top_probs")
+                or comp_probs[0].get("probs")
+                or []
+            )
+
+        need_neg = needs_explicit_negation(spoken)
+        starters: list[tuple[str, float]] = []
+        seen: set[str] = set()
+        weak_count = 0
+
+        for item in probs:
+            tok = str(item.get("token") or item.get("tok_str") or item.get("content") or "")
+            cleaned = tok.strip()
+            if len(cleaned) < 2 or contains_cjk(cleaned) or not cleaned.replace("-", "").isalpha():
+                continue
+            norm = cleaned.lower()
+            if norm in seen:
+                continue
+            if "prob" in item and item["prob"] is not None:
+                p = float(item["prob"])
+            elif "logprob" in item and item["logprob"] is not None:
+                p = math.exp(float(item["logprob"]))
+            else:
+                p = 0.10
+
+            if is_grammar_clash(spoken, norm, p):
+                continue
+            if need_neg and norm not in NEGATION_STARTERS and len(starters) >= 1:
+                continue
+            if norm in WEAK_STARTERS:
+                if weak_count >= 1:
+                    continue
+                weak_count += 1
+
+            seen.add(norm)
+            needs_space = bool(prompt) and not prompt[-1].isspace()
+            formatted_tok = f" {cleaned}" if needs_space else cleaned
+            starters.append((formatted_tok, round(p, 4)))
+            if len(starters) >= max_candidates:
+                break
+
+        if not starters:
+            c0 = str(data.get("content") or "").strip()
+            needs_space = bool(prompt) and not prompt[-1].isspace()
+            prefix_sp = " " if needs_space else ""
+            if len(c0) >= 2 and not contains_cjk(c0):
+                starters.append((f"{prefix_sp}{c0}", 0.50))
+            else:
+                starters.append((f"{prefix_sp}confirm", 0.10))
+
+        return starters, topk_ms
+
+    async def _stream_completion(
+        self,
+        *,
+        prompt: str,
+        slot_id: int,
+        temperature: float,
+        prefix_text: str,
+        request_id: str,
+        branch_idx: int,
+        on_partial: PartialBranchCallback | None,
+    ) -> dict[str, Any]:
+        client = self._get_client()
+        payload = {
+            "prompt": prompt,
+            "n_predict": self._n_predict,
+            "temperature": temperature,
+            "presence_penalty": 0.25 if temperature > 0.2 else 0.0,
+            "stream": True,
+            "cache_prompt": True,
+            "id_slot": slot_id,
+            "stop": STOP_SEQUENCES,
+        }
+
+        tokens: list[str] = []
+        hit_limit = False
+        early_stopped = False
+        last_partial_words = 0
+
+        async with client.stream("POST", "/completion", json=payload, timeout=15.0) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                chunk = json.loads(data_str)
+                piece = chunk.get("content", "")
+                if piece:
+                    if contains_cjk(piece):
+                        tokens.clear()
+                        early_stopped = True
+                        break
+                    tokens.append(piece)
+                    acc = strip_unmatched_parens((prefix_text + "".join(tokens)).strip())
+                    words = acc.split()
+                    if on_partial is not None and len(words) >= 2 and len(words) > last_partial_words:
+                        last_partial_words = len(words)
+                        await on_partial(request_id, branch_idx + 1, acc)
+
+                    if len(words) >= 3 and re.search(r"[.;?!]\s*$", acc):
+                        early_stopped = True
+                        break
+                    if len(words) >= 5:
+                        last_w = words[-1].strip(".,!?").lower()
+                        if last_w in CLAUSE_BREAK_WORDS:
+                            early_stopped = True
+                            break
+
+                if chunk.get("stop"):
+                    hit_limit = bool(chunk.get("stopped_limit", False))
+                    break
+
+        return {
+            "raw_text": "".join(tokens),
+            "hit_limit": hit_limit and not early_stopped,
+            "n_tokens": len(tokens),
+        }

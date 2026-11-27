@@ -1,0 +1,62 @@
+"""Unit tests for GlossTrie (< 5ms, no IPA) and 5-layer clean_cut guards (FR-7)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from app.clean_cut import (
+    clean_cut_branch,
+    contains_cjk,
+    dedup_article_stripped,
+    is_grammar_clash,
+    is_speakable,
+    needs_explicit_negation,
+)
+from app.gloss_trie import GlossTrie
+
+
+def test_gloss_trie_collocations_stemmer_overlay_and_speed() -> None:
+    core_path = Path(__file__).resolve().parents[1] / "assets" / "en_vi_gloss_core.json"
+    trie = GlossTrie.from_json_file(core_path)
+    trie.update_overlay({"canary rollout": "triển khai thử nghiệm từng phần"})
+
+    t0 = time.perf_counter()
+    for _ in range(100):
+        g1 = trie.lookup("adding circuit breakers and idempotency keys")
+        g2 = trie.lookup("starting a canary rollout on dedicated VPC")
+    per_call_ms = ((time.perf_counter() - t0) * 1000.0) / 200.0
+
+    assert per_call_ms < 5.0
+    assert "circuit breaker:" in g1
+    assert "idempotency key:" in g1
+    assert "canary rollout:" in g2
+    assert "dedicated vpc:" in g2
+    # Strictly no IPA slashes
+    assert "/" not in g2.replace("bật/tắt", "")
+
+
+def test_clean_cut_strips_unmatched_parens_dangling_verbs_and_cjk() -> None:
+    # Unmatched open parenthesis cosmetic fix
+    assert clean_cut_branch("failover to replica (pg-eu-02", hit_length_limit=False) == "failover to replica"
+    # Expanded DANGLING_ENDINGS ('consider', 'allow')
+    assert clean_cut_branch("we should review the rollback plan and consider", hit_length_limit=False) == "we should review the rollback plan"
+    assert clean_cut_branch("adjusting the CSS to allow", hit_length_limit=False) == "adjusting the CSS"
+    # CJK leak rejected completely
+    assert contains_cjk("the 部署 plan") is True
+    assert clean_cut_branch("the 部署 plan", hit_length_limit=False) == ""
+
+    ok, reason = is_speakable("unresponsive checkout button")
+    assert ok is True and reason == "ok"
+
+
+def test_article_stripped_dedup_and_grammar_negation_guards() -> None:
+    deduped = dedup_article_stripped(
+        ["the Dedicated VPC", "Dedicated VPC", "adding idempotency", "adding idempotency keys"]
+    )
+    assert deduped == ["Dedicated VPC", "adding idempotency keys"]
+
+    assert is_grammar_clash("The root cause was", "on", 0.12) is True
+    assert is_grammar_clash("The root cause was", "unindexed", 0.40) is False
+    assert needs_explicit_negation("We confirmed zero data loss and") is True
+    assert needs_explicit_negation("We updated the rollout plan and") is False

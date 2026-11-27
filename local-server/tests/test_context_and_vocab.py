@@ -1,0 +1,75 @@
+"""Unit tests for ContextManager (FR-6, FR-9, FR-15) and local vocab_extractor."""
+
+from __future__ import annotations
+
+import time
+
+from app.context_manager import ContextManager, estimate_tokens, truncate_to_tokens
+from app.vocab_extractor import extract_context_from_notes
+
+
+def test_truncate_to_tokens_handles_long_unspaced_token_without_hanging() -> None:
+    huge_url = "https://example.com/" + ("a" * 2000) + " tail"
+    t0 = time.perf_counter()
+    out = truncate_to_tokens(huge_url, 50)
+    assert (time.perf_counter() - t0) < 0.05
+    assert estimate_tokens(out) <= 50
+
+
+def test_pinned_prefix_layout_places_vocab_last_and_respects_budget() -> None:
+    ctx = ContextManager()
+    long_summary = " ".join(f"fact{i}" for i in range(400))
+    summary_tokens = ctx.set_summary(long_summary)
+    assert summary_tokens <= 200
+
+    vocab_before = ctx.set_vocab([f"Term{i}" for i in range(100)])
+    assert 1 <= len(vocab_before) <= 80
+
+    prefix_v1 = ctx.build_pinned_prefix()
+    assert prefix_v1.index("Meeting Notes:") < prefix_v1.index("Key Terms:")
+    assert estimate_tokens(prefix_v1) <= 512
+
+    # Updating vocab preserves system + summary prefix byte-for-byte (KV reuse invariant)
+    prefix_head_before = prefix_v1.split("Key Terms:")[0]
+    ctx.set_vocab(["PgBouncer", "INC-4092", "CircuitBreaker"])
+    prefix_v2 = ctx.build_pinned_prefix()
+    assert prefix_v2.split("Key Terms:")[0] == prefix_head_before
+
+
+def test_sliding_window_block_eviction_and_zero_fill_wipe() -> None:
+    ctx = ContextManager(window_soft_limit=120, window_hard_limit=160, evict_block_tokens=60)
+    for i in range(10):
+        ctx.add_opponent_turn(f"Turn {i}: " + " ".join(["PostgreSQL"] * 12))
+    assert ctx.window_tokens > 120
+
+    evicted = ctx.commit_user_turn("Thanks, I will check PgBouncer right away.")
+    assert evicted >= 2
+    assert ctx.window_tokens <= 160
+
+    wipe_ms = ctx.wipe()
+    assert wipe_ms < 50.0
+    assert ctx.window_tokens == 0
+    assert ctx.vocab_terms == []
+    assert "PostgreSQL" not in ctx.build_completion_prompt("")
+
+
+def test_vocab_extractor_runs_fast_and_extracts_tickets_and_acronyms() -> None:
+    notes = """
+    # Incident INC-4092 Postmortem
+    Root cause: unindexed query on PostgreSQL exhausted PgBouncer connection pool.
+    Action items:
+    - Ticket UI-104: fix Safari checkout button sticky overlay.
+    - Enable CircuitBreaker and idempotency keys before April 2 deployment.
+    - Prepare ISO 27001 pen-test report and Dedicated VPC architecture.
+    """
+    t0 = time.perf_counter()
+    res = extract_context_from_notes(notes)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert elapsed_ms < 200.0
+    vocab_lower = {v.lower() for v in res.vocab}
+    assert "inc-4092" in vocab_lower
+    assert "ui-104" in vocab_lower
+    assert "pgbouncer" in vocab_lower
+    assert "vpc" in vocab_lower
+    assert estimate_tokens(res.summary) <= 200
