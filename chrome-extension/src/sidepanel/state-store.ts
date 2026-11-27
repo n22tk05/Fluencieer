@@ -24,8 +24,11 @@ export interface SidePanelState {
   micGranted: boolean;
   wsStatus: WsConnectionStatus;
   wsStatusMessage: string;
+  sttDegraded: boolean;
+  sttDegradedMessage: string;
   domDrift: boolean;
   meetTabCount: number;
+  turnEpoch: number;
 
   // Context & Vocab
   notesText: string;
@@ -60,8 +63,11 @@ export function createInitialState(): SidePanelState {
     micGranted: false,
     wsStatus: "disconnected",
     wsStatusMessage: "Mở ứng dụng Fluencieer Local Server để lấy mã 6 ký tự.",
+    sttDegraded: false,
+    sttDegradedMessage: "",
     domDrift: false,
     meetTabCount: 0,
+    turnEpoch: 0,
     notesText: "",
     vocabTerms: [],
     opponentSpeaker: "Đối phương",

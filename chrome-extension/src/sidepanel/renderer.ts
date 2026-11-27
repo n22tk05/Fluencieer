@@ -93,20 +93,23 @@ export class SidePanelRenderer {
     this.btnMicPill.dataset["state"] = micLive ? "live" : "off";
     this.micPillLabel.textContent = micLive ? "Đang nghe" : "Mic tắt";
 
-    // 3. Banners (Degraded Mode / DOM Drift)
-    const isDegraded = state.wsStatus === "degraded";
+    // 3. Banners (Degraded Mode for WS / Sidecar / Gemini STT + DOM Drift)
+    const isDegraded = state.wsStatus === "degraded" || state.sttDegraded;
     this.bannerDegraded.classList.toggle("hidden", !isDegraded);
     if (isDegraded) {
-      this.bannerDegradedText.textContent = state.wsStatusMessage;
+      this.bannerDegradedText.textContent =
+        state.wsStatus === "degraded" ? state.wsStatusMessage : state.sttDegradedMessage;
     }
     this.bannerDomDrift.classList.toggle("hidden", !state.domDrift);
 
-    // 4. Setup gates
+    // 4. Setup gates (FR-1: require Meet + CC + Mic + Local Server before entering Live)
     this.gateMeet.dataset["ok"] = String(state.inMeeting);
     this.gateCc.dataset["ok"] = String(state.ccEnabled);
     this.gateMic.dataset["ok"] = String(state.micGranted);
     this.gateServer.dataset["ok"] = String(state.wsStatus === "connected");
-    this.btnStartLive.disabled = state.wsStatus !== "connected";
+    const allGatesReady =
+      state.inMeeting && state.ccEnabled && state.micGranted && state.wsStatus === "connected";
+    this.btnStartLive.disabled = !allGatesReady;
     this.pairStatus.textContent = state.wsStatusMessage;
     this.pairStatus.dataset["status"] = state.wsStatus;
 
@@ -135,12 +138,16 @@ export class SidePanelRenderer {
       return;
     }
 
-    // Script prefix + locked highlight
+    // Script prefix + locked highlight (auto-scroll to newest trailing lines)
     this.scriptPrefix.textContent = state.scriptPrefix;
     const hasLocked = state.lockedText.length > 0;
     this.scriptLocked.classList.toggle("hidden", !hasLocked);
     if (hasLocked) {
       this.scriptLocked.textContent = ` ${state.lockedText}`;
+    }
+    const scriptBox = this.scriptPrefix.parentElement;
+    if (scriptBox) {
+      scriptBox.scrollTop = scriptBox.scrollHeight;
     }
 
     this.branchRail.dataset["dimmed"] = String(state.branchesDimmed);
@@ -185,7 +192,7 @@ export class SidePanelRenderer {
     this.lastVocabSignature = sig;
 
     this.vocabChips.replaceChildren();
-    for (const term of terms.slice(0, 24)) {
+    for (const term of terms.slice(0, 80)) {
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "vocab-chip";

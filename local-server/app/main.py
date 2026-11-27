@@ -12,12 +12,14 @@ from typing import Any, Sequence
 
 from websockets.asyncio.server import ServerConnection
 
+from app.alignment import TranscriptAligner
 from app.auth import AuthManager
 from app.branch_engine import BranchEngine
 from app.config import ServerConfig
 from app.context_manager import ContextManager
 from app.diagnostics import DiagnosticsBuffer
 from app.downloader import AssetDownloader
+from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent
 from app.gloss_trie import GlossTrie
 from app.sidecar import LlamaSidecarManager
 from app.vocab_extractor import extract_context_from_notes
@@ -35,7 +37,11 @@ class FluencieerLocalServer:
             pairing_ttl_seconds=self.config.pairing_ttl_seconds,
             max_attempts=self.config.pairing_max_attempts,
         )
-        self.sidecar = LlamaSidecarManager(self.config, self.diagnostics)
+        self.sidecar = LlamaSidecarManager(
+            self.config,
+            self.diagnostics,
+            on_state_change=self._on_sidecar_state_change,
+        )
         self.context = ContextManager()
         self.gloss_trie = (
             GlossTrie.from_json_file(self.config.gloss_dict_path)
@@ -48,11 +54,20 @@ class FluencieerLocalServer:
             diagnostics=self.diagnostics,
             num_slots=self.config.llama_parallel_slots,
         )
+        self.aligner = TranscriptAligner()
+        self.stt = GeminiLiveSttProxy(
+            self.diagnostics,
+            on_transcript=self._on_stt_transcript,
+            on_degraded_change=self._on_stt_degraded,
+        )
+        self._stt_started_for_session = False
+        self._stt_start_task: asyncio.Task[bool] | None = None
         self.ws_server = LocalWebSocketServer(
             self.config,
             self.auth,
             self.diagnostics,
             on_json_message=self._handle_ws_json,
+            on_binary_message=self._handle_ws_binary,
             on_disconnect=self._on_client_disconnect,
         )
         self._stop_event = asyncio.Event()
@@ -72,15 +87,111 @@ class FluencieerLocalServer:
                 pass
         return await self.branch_engine.cancel_active()
 
+    async def _cancel_stt_start_task(self) -> None:
+        task = self._stt_start_task
+        self._stt_start_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    def _launch_stt_start_background(self) -> None:
+        """Start Gemini Live STT in background so WS recv loop never blocks on network/TLS."""
+        if self._stt_start_task is not None and not self._stt_start_task.done():
+            return
+        self._stt_started_for_session = True
+        self._stt_start_task = asyncio.create_task(
+            self.stt.start(self.context.vocab_terms), name="gemini-stt-start"
+        )
+
     async def _teardown_session(self) -> float:
-        """FR-15 zero-retention teardown (< 1s): cancel inference, zero-fill RAM, wipe KV slots."""
+        """FR-15 zero-retention teardown (< 1s): cancel inference, stop STT, zero-fill RAM, wipe KV slots."""
         t0 = time.perf_counter()
         await self._cancel_pause_task()
+        await self._cancel_stt_start_task()
+        await self.stt.stop()
+        self._stt_started_for_session = False
+        self.aligner.reset_turn()
         self.branch_engine.reset_state()
         self.context.wipe()
         self.gloss_trie.clear_overlay()
         await self.sidecar.wipe_all_slots()
         return round((time.perf_counter() - t0) * 1000.0, 2)
+
+    async def _on_stt_transcript(self, ev: SttTranscriptEvent) -> None:
+        upd = self.aligner.process_stt_snapshot(ev.text, is_final=ev.is_final)
+        self.context.set_active_user_utterance(upd.display_script)
+        self._schedule_prefill_if_sidecar_ready(upd.display_script)
+
+        # On Voice-Lock, send ONLY voice.lock (not stt.delta) so UI never duplicates locked text
+        if upd.voice_locked_branch_id is not None and upd.voice_locked_text is not None:
+            await self._cancel_pause_task()
+            await self.ws_server.send_json(
+                {
+                    "type": "voice.lock",
+                    "payload": {
+                        "turn_epoch": upd.turn_epoch,
+                        "branch_id": upd.voice_locked_branch_id,
+                        "text": upd.voice_locked_text,
+                    },
+                }
+            )
+            return
+
+        await self.ws_server.send_json(
+            {
+                "type": "stt.delta",
+                "payload": {
+                    "turn_epoch": upd.turn_epoch,
+                    "text": upd.display_script,
+                    "is_final": ev.is_final,
+                    "is_first_interim": ev.is_first_interim,
+                    "echo_consumed": upd.echo_consumed,
+                },
+            }
+        )
+
+        if upd.off_script:
+            await self._cancel_pause_task()
+            await self.ws_server.send_json(
+                {
+                    "type": "off.script",
+                    "payload": {
+                        "turn_epoch": upd.turn_epoch,
+                        "word": upd.off_script_word or "",
+                        "text": upd.display_script,
+                    },
+                }
+            )
+
+    async def _on_stt_degraded(self, degraded: bool, reason_code: str) -> None:
+        await self.ws_server.send_json(
+            {
+                "type": "stt.degraded",
+                "payload": {
+                    "degraded": degraded,
+                    "code": reason_code,
+                },
+            }
+        )
+
+    async def _handle_ws_binary(self, pcm_bytes: bytes, _ws: ServerConnection) -> None:
+        if not self._stt_started_for_session:
+            self._launch_stt_start_background()
+        await self.stt.send_pcm_chunk(pcm_bytes)
+
+    async def _on_sidecar_state_change(self, state: str) -> None:
+        """Reset prefill hash on sidecar recovery and notify Extension for Degraded Mode (§5.5)."""
+        if state == "recovered":
+            self.branch_engine.reset_state()
+        await self.ws_server.send_json(
+            {
+                "type": "sidecar.status",
+                "payload": {"state": state},
+            }
+        )
 
     async def _on_client_disconnect(self) -> None:
         """FR-15 teardown hook triggered immediately on WS disconnect."""
@@ -117,6 +228,7 @@ class FluencieerLocalServer:
             if isinstance(overlay, dict):
                 self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
 
+            self.stt.update_vocabulary(kept_vocab)
             self._schedule_prefill_if_sidecar_ready("")
             await self.ws_server.send_json(
                 {
@@ -125,6 +237,7 @@ class FluencieerLocalServer:
                     "payload": {
                         "summary_tokens": summary_tokens,
                         "vocab_count": len(kept_vocab),
+                        "vocab": kept_vocab,
                         "context_version": self.context.version,
                     },
                 }
@@ -137,6 +250,7 @@ class FluencieerLocalServer:
             kept_vocab = self.context.set_vocab(list(vocab)) if isinstance(vocab, list) else self.context.vocab_terms
             if isinstance(overlay, dict):
                 self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
+            self.stt.update_vocabulary(kept_vocab)
             self._schedule_prefill_if_sidecar_ready()
             await self.ws_server.send_json(
                 {
@@ -144,6 +258,7 @@ class FluencieerLocalServer:
                     "seq": envelope.seq,
                     "payload": {
                         "vocab_count": len(kept_vocab),
+                        "vocab": kept_vocab,
                         "context_version": self.context.version,
                     },
                 }
@@ -151,6 +266,10 @@ class FluencieerLocalServer:
             return
 
         if msg_type == "turn.opponent":
+            await self._cancel_pause_task()
+            self.aligner.reset_turn()
+            self.stt.reset_turn_snapshot()
+            self.context.set_active_user_utterance("")
             text = str(payload.get("text") or "")
             self.context.add_opponent_turn(text)
             self._schedule_prefill_if_sidecar_ready("")
@@ -166,6 +285,9 @@ class FluencieerLocalServer:
 
         if msg_type == "turn.end":
             await self._cancel_pause_task()
+            await self.stt.flush_turn_end()
+            self.stt.reset_turn_snapshot()
+            self.aligner.reset_turn()
             final_text = payload.get("final_text")
             evicted = self.context.commit_user_turn(
                 str(final_text) if final_text is not None else None
@@ -181,6 +303,12 @@ class FluencieerLocalServer:
                     },
                 }
             )
+            return
+
+        if msg_type == "stt.retry":
+            await self._cancel_stt_start_task()
+            await self.stt.stop()
+            self._launch_stt_start_background()
             return
 
         if msg_type == "pause.trigger":
@@ -208,6 +336,9 @@ class FluencieerLocalServer:
             abort_ms = await self._cancel_pause_task()
             locked_text = str(payload.get("text") or "").strip()
             spoken = str(payload.get("spoken_prefix") or "").strip()
+            branch_id_raw = payload.get("branch_id")
+            if isinstance(branch_id_raw, int) and locked_text:
+                self.aligner.lock_branch_manual(branch_id_raw, locked_text, spoken)
             combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
             if combined:
                 self.context.set_active_user_utterance(combined)
@@ -217,7 +348,7 @@ class FluencieerLocalServer:
                     "type": "branch.locked",
                     "seq": envelope.seq,
                     "payload": {
-                        "branch_id": payload.get("branch_id"),
+                        "branch_id": branch_id_raw,
                         "abort_ms": abort_ms,
                     },
                 }
@@ -278,6 +409,10 @@ class FluencieerLocalServer:
                 on_partial=_relay_partial,
             )
             if not result.cancelled and gen_seq == self._pause_gen_seq:
+                self.aligner.set_offered_branches(
+                    [(b.id, b.en) for b in result.branches],
+                    spoken,
+                )
                 await self.ws_server.send_json(
                     {
                         "type": "branch.result",
@@ -303,6 +438,8 @@ class FluencieerLocalServer:
 
     async def stop(self) -> None:
         await self._cancel_pause_task()
+        await self._cancel_stt_start_task()
+        await self.stt.stop()
         self.branch_engine.reset_state()
         self.context.wipe()
         await self.ws_server.stop()

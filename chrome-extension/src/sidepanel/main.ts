@@ -22,6 +22,16 @@ let requestCounter = 0;
 let tier2Revealed = false;
 let bufferedBranches: BranchOption[] = [];
 let bufferedMode = "";
+let offScriptDimTimer: number | null = null;
+
+const OFF_SCRIPT_DEBOUNCE_MS = 240; // FR-12: 200-300ms UI stabilizer before soft-dim
+
+function clearOffScriptTimer(): void {
+  if (offScriptDimTimer !== null) {
+    window.clearTimeout(offScriptDimTimer);
+    offScriptDimTimer = null;
+  }
+}
 
 function foldLockedIntoPrefix(): string {
   const s = store.snapshot;
@@ -103,14 +113,25 @@ const audioPipeline = new AudioPipeline({
     }
   },
   onSpeechResume() {
-    // Off-script barge-in after a pause: invalidate active request, fold locked text, soft-dim old branches
+    // If user is reading a locked branch aloud, keep it visible with gloss (D-09);
+    // otherwise off-script barge-in dims old branches and cancels in-flight generation.
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
+    const s = store.snapshot;
+    if (s.livePhase === "branch_locked") {
+      const spoken = `${s.scriptPrefix} ${s.lockedText}`.trim();
+      wsClient.sendJson({
+        type: "turn.user_delta",
+        payload: { spoken_prefix: spoken },
+      });
+      return;
+    }
+
     const spoken = foldLockedIntoPrefix();
     store.patch({
       activeRequestId: null,
-      branchesDimmed: store.snapshot.branchesVisible,
+      branchesDimmed: s.branchesVisible,
     });
     wsClient.sendJson({
       type: "turn.user_delta",
@@ -137,6 +158,7 @@ const audioPipeline = new AudioPipeline({
     revealBufferedBranches();
   },
   onTurnEnd() {
+    clearOffScriptTimer();
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
@@ -172,6 +194,127 @@ const audioPipeline = new AudioPipeline({
 });
 
 function handleServerMessage(msg: WsServerMsg): void {
+  if (msg.type === "auth.ok") {
+    // Reset turnEpoch on fresh connection/server restart & replay notes/vocab (D-16 / High #5)
+    clearOffScriptTimer();
+    store.patch({ turnEpoch: 0 });
+    const notes = store.snapshot.notesText.trim();
+    if (notes) {
+      wsClient.sendJson({
+        type: "context.set",
+        seq: wsClient.nextSeq(),
+        payload: { notes },
+      });
+    } else if (store.snapshot.vocabTerms.length > 0) {
+      wsClient.sendJson({
+        type: "vocab.update",
+        seq: wsClient.nextSeq(),
+        payload: { vocab: store.snapshot.vocabTerms },
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "context.ack" || msg.type === "vocab.ack") {
+    // Authoritative server TF-IDF vocab list prevents client regex wipe (D-05)
+    if (Array.isArray(msg.payload.vocab)) {
+      store.patch({ vocabTerms: msg.payload.vocab });
+    }
+    return;
+  }
+
+  if (msg.type === "stt.delta") {
+    if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
+    // When branch_locked and late STT echo is being consumed, avoid duplicating lockedText
+    if (store.snapshot.livePhase === "branch_locked" && msg.payload.echo_consumed) {
+      return;
+    }
+    // Preserve active offScriptDimTimer so streaming interims don't starve the 240ms debounce;
+    // clear lockedText when server folds post-lock continuation (echo_consumed=false).
+    store.patch({
+      turnEpoch: msg.payload.turn_epoch,
+      scriptPrefix: msg.payload.text,
+      ...(!msg.payload.echo_consumed && store.snapshot.lockedText
+        ? { lockedText: "", lockedBranchId: null }
+        : {}),
+    });
+    return;
+  }
+
+  if (msg.type === "voice.lock") {
+    if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
+    clearOffScriptTimer();
+    tier2Revealed = false;
+    bufferedBranches = [];
+    bufferedMode = "";
+    store.patch({
+      turnEpoch: msg.payload.turn_epoch,
+      livePhase: "branch_locked",
+      activeRequestId: null,
+      branchesVisible: false,
+      lockedBranchId: msg.payload.branch_id,
+      lockedText: msg.payload.text,
+      branchesDimmed: false,
+    });
+    return;
+  }
+
+  if (msg.type === "off.script") {
+    if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
+    const targetEpoch = msg.payload.turn_epoch;
+    const latestText = msg.payload.text;
+    if (offScriptDimTimer === null) {
+      offScriptDimTimer = window.setTimeout(() => {
+        offScriptDimTimer = null;
+        if (store.snapshot.turnEpoch !== targetEpoch) return;
+        const nextPhase =
+          store.snapshot.livePhase === "branch_locked"
+            ? store.snapshot.branches.length > 0
+              ? "speaking_pause_divergent"
+              : "listening"
+            : store.snapshot.livePhase;
+        store.patch({
+          livePhase: nextPhase,
+          scriptPrefix: latestText,
+          lockedText: "",
+          lockedBranchId: null,
+          branchesDimmed: store.snapshot.branchesVisible,
+        });
+      }, OFF_SCRIPT_DEBOUNCE_MS);
+    }
+    return;
+  }
+
+  if (msg.type === "stt.degraded") {
+    const code = msg.payload.code;
+    const msgVi =
+      code === "STT_API_KEY_MISSING"
+        ? "Chưa cấu hình GEMINI_API_KEY — đang ở chế độ giới hạn (phụ đề & phím 1/2/3 vẫn hoạt động)."
+        : code === "STT_RATE_LIMITED_429"
+          ? "Gemini Live STT đang giới hạn tần suất (429) — nhấn Thử lại hoặc dùng phím 1/2/3."
+          : "Mất kết nối Gemini Live STT — đang ở chế độ giới hạn (phụ đề & phím 1/2/3 vẫn hoạt động).";
+    store.patch({
+      sttDegraded: msg.payload.degraded,
+      sttDegradedMessage: msg.payload.degraded ? msgVi : "",
+    });
+    return;
+  }
+
+  if (msg.type === "sidecar.status") {
+    if (msg.payload.state === "unhealthy" || msg.payload.state === "exhausted") {
+      store.patch({
+        wsStatus: "degraded",
+        wsStatusMessage: "Local LLM đang khởi động lại — phụ đề và phím 1/2/3 vẫn hoạt động.",
+      });
+    } else if (msg.payload.state === "recovered" && wsClient.isConnected) {
+      store.patch({
+        wsStatus: "connected",
+        wsStatusMessage: "Local LLM đã khôi phục kết nối.",
+      });
+    }
+    return;
+  }
+
   if (msg.type === "branch.partial") {
     if (msg.payload.request_id !== store.snapshot.activeRequestId) return;
     const branchId = msg.payload.branch_id;
@@ -220,9 +363,15 @@ function handleServerMessage(msg: WsServerMsg): void {
 
 function lockBranch(branchIndex: 1 | 2 | 3): void {
   const s = store.snapshot;
-  if (s.view !== "live" || !s.branchesVisible) return;
+  if (s.view !== "live" || !s.branchesVisible || s.livePhase === "branch_locked") return;
   const chosen = s.branches.find((b) => b.id === branchIndex) ?? s.branches[branchIndex - 1];
   if (!chosen) return;
+
+  // Clear in-flight request & hide key relay immediately so late partials/double-presses cannot race (D-09)
+  clearOffScriptTimer();
+  tier2Revealed = false;
+  bufferedBranches = [];
+  bufferedMode = "";
 
   wsClient.sendJson({
     type: "branch.lock",
@@ -236,6 +385,8 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
 
   store.patch({
     livePhase: "branch_locked",
+    activeRequestId: null,
+    branchesVisible: false,
     lockedBranchId: chosen.id,
     lockedText: chosen.en,
     branchesDimmed: false,
@@ -280,7 +431,13 @@ inputPairCode.addEventListener("keydown", (ev) => {
   }
 });
 
-btnRetryWs.addEventListener("click", () => wsClient.retryNow());
+btnRetryWs.addEventListener("click", () => {
+  if (!wsClient.isConnected) {
+    wsClient.retryNow();
+  } else if (store.snapshot.sttDegraded) {
+    wsClient.sendJson({ type: "stt.retry", seq: wsClient.nextSeq(), payload: {} });
+  }
+});
 
 btnGrantMic.addEventListener("click", () => {
   void ensureMicAccess();
@@ -354,24 +511,68 @@ window.addEventListener("keydown", (ev: KeyboardEvent) => {
 
 /* ---------------- Chrome Runtime IPC ---------------- */
 
-chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg) => {
+chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
+  // D-02: Accept ONLY background-routed messages (sender.tab === undefined) to prevent
+  // MV3 double-delivery and unbound Meet tabs bypassing boundMeetTabId.
+  if (sender.tab !== undefined) {
+    return;
+  }
+
   if (rawMsg.type === "MEET_STATE") {
     const p = rawMsg.payload;
     audioPipeline.setMeetMuted(p.micMuted);
-    store.patch({
-      inMeeting: p.inMeeting,
-      micMuted: p.micMuted,
-      ccEnabled: p.ccEnabled,
-      domDrift: p.domDrift,
-      meetTabCount: p.meetTabCount ?? store.snapshot.meetTabCount,
-    });
+    if (p.micMuted) {
+      // D-08: Immediately clear teleprompter & hide branches on Meet mute
+      clearOffScriptTimer();
+      tier2Revealed = false;
+      bufferedBranches = [];
+      bufferedMode = "";
+      store.patch({
+        inMeeting: p.inMeeting,
+        micMuted: true,
+        ccEnabled: p.ccEnabled,
+        domDrift: p.domDrift,
+        meetTabCount: p.meetTabCount ?? store.snapshot.meetTabCount,
+        livePhase: "listening",
+        activeRequestId: null,
+        branches: [],
+        branchesVisible: false,
+        branchesDimmed: false,
+      });
+    } else {
+      store.patch({
+        inMeeting: p.inMeeting,
+        micMuted: false,
+        ccEnabled: p.ccEnabled,
+        domDrift: p.domDrift,
+        meetTabCount: p.meetTabCount ?? store.snapshot.meetTabCount,
+      });
+    }
     return;
   }
 
   if (rawMsg.type === "CAPTION_UPDATE") {
+    // D-15: Opponent speaking clears stale user pause state
+    const clearUserTurn =
+      store.snapshot.livePhase !== "listening" && store.snapshot.micMuted;
+    if (clearUserTurn) {
+      clearOffScriptTimer();
+    }
     store.patch({
       opponentSpeaker: rawMsg.payload.speaker || "Đối phương",
       opponentEn: rawMsg.payload.text,
+      ...(clearUserTurn
+        ? {
+            livePhase: "listening" as const,
+            activeRequestId: null,
+            scriptPrefix: "",
+            lockedText: "",
+            lockedBranchId: null,
+            branches: [],
+            branchesVisible: false,
+            branchesDimmed: false,
+          }
+        : {}),
     });
     if (rawMsg.payload.isFinal) {
       wsClient.sendJson({
@@ -393,22 +594,44 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg) => {
   }
 
   if (rawMsg.type === "MEET_TAB_CLOSED") {
+    // D-17: Full FR-15 zero-retention teardown on Meet tab close
+    clearOffScriptTimer();
+    tier2Revealed = false;
+    bufferedBranches = [];
+    bufferedMode = "";
     audioPipeline.setMeetMuted(true);
+    void audioPipeline.stop();
     sendSessionEnd();
+    inputNotesText.value = "";
     store.patch({
+      view: "setup",
       inMeeting: false,
       micMuted: true,
       ccEnabled: false,
       domDrift: false,
+      sttDegraded: false,
+      sttDegradedMessage: "",
+      turnEpoch: 0,
+      notesText: "",
+      vocabTerms: [],
+      opponentSpeaker: "Đối phương",
+      opponentEn: "Chờ phụ đề tiếng Anh từ Google Meet...",
+      opponentVi: "",
       livePhase: "listening",
+      activeRequestId: null,
+      scriptPrefix: "",
+      lockedText: "",
+      lockedBranchId: null,
       branches: [],
       branchesVisible: false,
+      branchesDimmed: false,
     });
   }
 });
 
 // Zero-retention teardown on Side Panel close
 window.addEventListener("pagehide", () => {
+  clearOffScriptTimer();
   sendSessionEnd();
   void audioPipeline.stop();
   wsClient.disconnect();

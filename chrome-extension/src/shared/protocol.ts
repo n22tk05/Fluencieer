@@ -143,6 +143,7 @@ export type WsClientMsg =
       seq: number;
       payload: { branch_id: number; text: string; spoken_prefix?: string };
     }
+  | { type: "stt.retry"; seq: number; payload: Record<string, never> }
   | { type: "session.end"; seq: number; payload: Record<string, never> };
 
 export type WsServerMsg =
@@ -151,12 +152,21 @@ export type WsServerMsg =
   | {
       type: "context.ack";
       seq?: number;
-      payload: { summary_tokens: number; vocab_count: number; context_version: number };
+      payload: {
+        summary_tokens: number;
+        vocab_count: number;
+        vocab?: string[];
+        context_version: number;
+      };
     }
   | {
       type: "vocab.ack";
       seq?: number;
-      payload: { vocab_count: number; context_version: number };
+      payload: {
+        vocab_count: number;
+        vocab?: string[];
+        context_version: number;
+      };
     }
   | {
       type: "turn.ack";
@@ -199,6 +209,43 @@ export type WsServerMsg =
       type: "session.wiped";
       seq?: number;
       payload: { wipe_ms: number };
+    }
+  | {
+      type: "stt.delta";
+      payload: {
+        turn_epoch: number;
+        text: string;
+        is_final: boolean;
+        is_first_interim: boolean;
+        echo_consumed: boolean;
+      };
+    }
+  | {
+      type: "voice.lock";
+      payload: {
+        turn_epoch: number;
+        branch_id: number;
+        text: string;
+      };
+    }
+  | {
+      type: "off.script";
+      payload: {
+        turn_epoch: number;
+        word: string;
+        text: string;
+      };
+    }
+  | {
+      type: "stt.degraded";
+      payload: {
+        degraded: boolean;
+        code: string;
+      };
+    }
+  | {
+      type: "sidecar.status";
+      payload: { state: "unhealthy" | "recovered" | "exhausted" };
     }
   | {
       type: "diagnostics.summary";
