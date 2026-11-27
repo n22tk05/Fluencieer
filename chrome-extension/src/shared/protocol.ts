@@ -189,12 +189,13 @@ export type WsServerMsg =
         total_ms: number;
         max_overlap: number;
         cancelled: boolean;
+        chained?: boolean;
       };
     }
   | {
       type: "branch.locked";
       seq?: number;
-      payload: { branch_id?: number; abort_ms: number };
+      payload: { branch_id?: number; abort_ms: number; next_request_id?: string | null };
     }
   | {
       type: "branch.error";
@@ -226,6 +227,7 @@ export type WsServerMsg =
         turn_epoch: number;
         branch_id: number;
         text: string;
+        next_request_id?: string | null;
       };
     }
   | {
@@ -233,6 +235,13 @@ export type WsServerMsg =
       payload: {
         turn_epoch: number;
         word: string;
+        text: string;
+      };
+    }
+  | {
+      type: "on.script";
+      payload: {
+        turn_epoch: number;
         text: string;
       };
     }

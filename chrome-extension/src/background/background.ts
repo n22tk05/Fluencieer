@@ -121,6 +121,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     const currentBound = await loadBoundTabId();
     if (currentBound !== null && tabId === currentBound) {
       await setBoundTabId(null);
+      await chrome.storage.session.clear().catch(() => {});
       safeSendToRuntime({
         type: "MEET_TAB_CLOSED",
         payload: { tabId },

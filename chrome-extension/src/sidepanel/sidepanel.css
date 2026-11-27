@@ -243,6 +243,8 @@ body {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+  max-height: 96px;
+  overflow-y: auto;
 }
 
 .vocab-chip {
@@ -387,10 +389,13 @@ body {
   font-weight: 700;
   line-height: 1.45;
   color: var(--text-main);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  max-height: 4.35em; /* 3 trailing lines, auto-scrolled to bottom so newest words stay visible */
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.script-box::-webkit-scrollbar {
+  display: none;
 }
 
 .script-locked {

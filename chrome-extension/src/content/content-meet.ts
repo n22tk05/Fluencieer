@@ -17,6 +17,7 @@
 import type { ExtensionMsg } from "../shared/protocol";
 
 const SELF_LABELS = new Set(["you", "bạn", "me", "tôi", "yourself"]);
+const SELF_SUFFIX_RE = /\((?:you|bạn|me|tôi|yourself)\)\s*$/i;
 const SELF_VAD_SUPPRESSION_MS = 1800;
 const CAPTION_COALESCE_MS = 50;
 const CAPTION_FINAL_SETTLE_MS = 950;
@@ -81,11 +82,19 @@ function findCcButton(): HTMLElement | null {
       return btn;
     }
   }
+  // Fallback: some Meet builds omit aria-pressed and toggle aria-label ("Turn on/off captions")
+  const allButtons = document.querySelectorAll<HTMLElement>("button[aria-label]");
+  for (const btn of allButtons) {
+    const label = btn.getAttribute("aria-label") ?? "";
+    if (CC_LABEL_RE.test(label) && !EXCLUDE_MENU_RE.test(label)) {
+      return btn;
+    }
+  }
   return null;
 }
 
 function findCaptionRegion(): HTMLElement | null {
-  // Strictly require role="region" with Captions/Phụ đề ARIA label so Meet toasts are never captured
+  // 1. ARIA-first: role="region" with Captions / Phụ đề label
   const regions = document.querySelectorAll<HTMLElement>("[role='region'][aria-label]");
   for (const el of regions) {
     const label = el.getAttribute("aria-label") ?? "";
@@ -93,7 +102,19 @@ function findCaptionRegion(): HTMLElement | null {
       return el;
     }
   }
-  return null;
+  // 2. Non-button container carrying Captions / Phụ đề aria-label
+  const labeled = document.querySelectorAll<HTMLElement>("div[aria-label], section[aria-label]");
+  for (const el of labeled) {
+    const label = (el.getAttribute("aria-label") ?? "").trim();
+    if (/^(captions|subtitles|phụ đề)\b/i.test(label) && !EXCLUDE_MENU_RE.test(label)) {
+      return el;
+    }
+  }
+  // 3. Known Google Meet caption container fallbacks (safe because only queried when CC is ON)
+  const fallback = document.querySelector<HTMLElement>(
+    "[jsname='DSzRmc'], [jsname='tgaKEf'], .a4cQT, .iOzk7"
+  );
+  return fallback;
 }
 
 function readMicMuted(btn: HTMLElement | null): boolean {
@@ -124,7 +145,7 @@ function getSelfDisplayName(): string {
 
 function isSelfCaption(speaker: string): boolean {
   const norm = speaker.trim().toLowerCase();
-  if (norm && SELF_LABELS.has(norm)) {
+  if (norm && (SELF_LABELS.has(norm) || SELF_SUFFIX_RE.test(norm))) {
     return true;
   }
   const selfName = getSelfDisplayName();
@@ -137,19 +158,60 @@ function isSelfCaption(speaker: string): boolean {
   return false;
 }
 
+function extractCleanLines(el: HTMLElement): string[] {
+  // Clone-free text walk skipping buttons/icons/settings controls inside Meet's caption region
+  const lines: string[] = [];
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    const parent = node.parentElement;
+    if (parent && !parent.closest("button, [role='button'], [role='menu'], svg, style, script")) {
+      const text = (node.textContent ?? "").trim();
+      if (text) {
+        lines.push(text);
+      }
+    }
+    node = walker.nextNode();
+  }
+  return lines;
+}
+
 function extractLatestCaption(region: HTMLElement): { speaker: string; text: string } | null {
-  // Walk immediate caption blocks inside the scoped caption region
+  // 1. Prefer Google Meet's per-speaker caption turn blocks (bottom-most turn = latest speaker)
+  const turnSelectors = ".nMcdL, .TBMuR, [jscontroller][data-self-name], [jsname='YSxPC'] > div";
+  const turnBlocks = Array.from(region.querySelectorAll<HTMLElement>(turnSelectors)).filter(
+    (el) => !el.closest("button, [role='button']") && extractCleanLines(el).length > 0
+  );
+
+  if (turnBlocks.length > 0) {
+    // Walk from the bottom-most turn upward so a self-caption doesn't mask a recent opponent line
+    for (let i = turnBlocks.length - 1; i >= 0; i--) {
+      const block = turnBlocks[i];
+      if (!block) continue;
+      const lines = extractCleanLines(block);
+      if (lines.length >= 2) {
+        return {
+          speaker: lines[0] ?? "Partner",
+          text: lines.slice(1).join(" ").trim(),
+        };
+      }
+      if (lines.length === 1) {
+        return { speaker: "Partner", text: lines[0] ?? "" };
+      }
+    }
+  }
+
+  // 2. Generic fallback: inspect non-button child blocks inside the caption region
   const blocks = Array.from(region.children).filter(
-    (child): child is HTMLElement => child instanceof HTMLElement && (child.textContent ?? "").trim().length > 0
+    (child): child is HTMLElement =>
+      child instanceof HTMLElement &&
+      !child.matches("button, [role='button'], [role='toolbar']") &&
+      extractCleanLines(child).length > 0
   );
   const target = blocks.length > 0 ? blocks[blocks.length - 1] : region;
   if (!target) return null;
 
-  const lines = (target.innerText || target.textContent || "")
-    .split("\n")
-    .map((s) => s.trim())
-    .filter(Boolean);
-
+  const lines = extractCleanLines(target);
   if (lines.length === 0) return null;
   if (lines.length === 1) {
     return { speaker: "Partner", text: lines[0] ?? "" };
@@ -299,9 +361,9 @@ function attachScopedObservers(): void {
     }
   }
 
-  // 3. Caption region observer: only scan when CC is actually enabled (saves idle DOM work)
+  // 3. Caption region observer: scan when CC is enabled (or if caption region already exists in DOM)
   const ccEnabled = readCcEnabled(ccButtonEl);
-  if (ccEnabled && (!captionRegionEl || !captionRegionEl.isConnected)) {
+  if (!captionRegionEl || !captionRegionEl.isConnected) {
     captionObserver?.disconnect();
     captionRegionEl = findCaptionRegion();
     if (captionRegionEl) {
@@ -312,6 +374,9 @@ function attachScopedObservers(): void {
         characterData: true,
         attributes: false,
       });
+      emitCaptionCoalesced();
+    } else if (!ccEnabled) {
+      captionObserver = null;
     }
   }
 

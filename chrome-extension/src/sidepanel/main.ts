@@ -22,15 +22,60 @@ let requestCounter = 0;
 let tier2Revealed = false;
 let bufferedBranches: BranchOption[] = [];
 let bufferedMode = "";
+let lastTriggeredPrefix: string | null = null;
 let offScriptDimTimer: number | null = null;
+let branchHoldTimer: number | null = null;
 
 const OFF_SCRIPT_DEBOUNCE_MS = 240; // FR-12: 200-300ms UI stabilizer before soft-dim
+const BRANCH_HOLD_MS = 12000; // Keep continuous monologue script & branches steady for 12s of silence
 
 function clearOffScriptTimer(): void {
   if (offScriptDimTimer !== null) {
     window.clearTimeout(offScriptDimTimer);
     offScriptDimTimer = null;
   }
+}
+
+function clearBranchHoldTimer(): void {
+  if (branchHoldTimer !== null) {
+    window.clearTimeout(branchHoldTimer);
+    branchHoldTimer = null;
+  }
+}
+
+function finalizeTurnToListening(): void {
+  clearOffScriptTimer();
+  clearBranchHoldTimer();
+  tier2Revealed = false;
+  bufferedBranches = [];
+  bufferedMode = "";
+  lastTriggeredPrefix = null;
+  const finalText = `${store.snapshot.scriptPrefix} ${store.snapshot.lockedText}`.trim();
+  wsClient.sendJson({
+    type: "turn.end",
+    seq: wsClient.nextSeq(),
+    payload: { final_text: finalText || undefined },
+  });
+  store.patch({
+    livePhase: "listening",
+    activeRequestId: null,
+    scriptPrefix: "",
+    lockedText: "",
+    lockedBranchId: null,
+    branches: [],
+    branchesVisible: false,
+    branchesDimmed: false,
+  });
+}
+
+function armBranchHoldTimer(): void {
+  clearBranchHoldTimer();
+  branchHoldTimer = window.setTimeout(() => {
+    branchHoldTimer = null;
+    if (store.snapshot.livePhase !== "listening") {
+      finalizeTurnToListening();
+    }
+  }, BRANCH_HOLD_MS);
 }
 
 function foldLockedIntoPrefix(): string {
@@ -52,6 +97,7 @@ function revealBufferedBranches(): void {
     branchesVisible: true,
     branchesDimmed: false,
   });
+  armBranchHoldTimer();
 }
 
 function syncBranchesVisibleToMeet(visible: boolean): void {
@@ -102,6 +148,7 @@ const audioPipeline = new AudioPipeline({
     wsClient.sendBinary(pcm);
   },
   onSpeechStart() {
+    clearBranchHoldTimer();
     chrome.runtime
       .sendMessage({ type: "VAD_SPEECH_START", payload: { ts: Date.now() } } satisfies ExtensionMsg)
       .catch(() => {});
@@ -113,8 +160,8 @@ const audioPipeline = new AudioPipeline({
     }
   },
   onSpeechResume() {
-    // If user is reading a locked branch aloud, keep it visible with gloss (D-09);
-    // otherwise off-script barge-in dims old branches and cancels in-flight generation.
+    clearBranchHoldTimer();
+    // Keep locked branch & continuous script intact while reading aloud or speaking continuously
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
@@ -140,12 +187,17 @@ const audioPipeline = new AudioPipeline({
   },
   onSpeculativePause() {
     if (!wsClient.isConnected || store.snapshot.view !== "live") return;
+    const spoken = foldLockedIntoPrefix();
+    // Do NOT re-trigger & overwrite branches that are already on screen for the exact same spoken prefix
+    if (store.snapshot.branchesVisible && lastTriggeredPrefix !== null && spoken === lastTriggeredPrefix) {
+      return;
+    }
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
+    lastTriggeredPrefix = spoken;
     requestCounter += 1;
     const requestId = `req-${Date.now()}-${requestCounter}`;
-    const spoken = foldLockedIntoPrefix();
     store.patch({ activeRequestId: requestId });
     wsClient.sendJson({
       type: "pause.trigger",
@@ -158,32 +210,21 @@ const audioPipeline = new AudioPipeline({
     revealBufferedBranches();
   },
   onTurnEnd() {
-    clearOffScriptTimer();
-    tier2Revealed = false;
-    bufferedBranches = [];
-    bufferedMode = "";
     const msg: ExtensionMsg = {
       type: "VAD_SPEECH_END",
       payload: { ts: Date.now() },
     };
     chrome.runtime.sendMessage(msg).catch(() => {});
 
-    const finalText = `${store.snapshot.scriptPrefix} ${store.snapshot.lockedText}`.trim();
-    wsClient.sendJson({
-      type: "turn.end",
-      seq: wsClient.nextSeq(),
-      payload: { final_text: finalText || undefined },
-    });
-    store.patch({
-      livePhase: "listening",
-      activeRequestId: null,
-      scriptPrefix: "",
-      lockedText: "",
-      lockedBranchId: null,
-      branches: [],
-      branchesVisible: false,
-      branchesDimmed: false,
-    });
+    // If branches are visible or locked on screen, keep them readable for BRANCH_HOLD_MS (8s)
+    // instead of wiping them away after only 1.65s of silence while the user is still reading!
+    const s = store.snapshot;
+    if (s.branchesVisible || s.livePhase === "branch_locked") {
+      armBranchHoldTimer();
+      return;
+    }
+
+    finalizeTurnToListening();
   },
   onMicError(errorName) {
     store.patch({ micGranted: false });
@@ -244,16 +285,43 @@ function handleServerMessage(msg: WsServerMsg): void {
   if (msg.type === "voice.lock") {
     if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
     clearOffScriptTimer();
-    tier2Revealed = false;
+    const nextReqId = msg.payload.next_request_id ?? null;
+    // If server immediately chained follow-up branches, mark tier2Revealed=true so they appear right away
+    tier2Revealed = nextReqId !== null;
     bufferedBranches = [];
     bufferedMode = "";
+    lastTriggeredPrefix = null;
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
       livePhase: "branch_locked",
-      activeRequestId: null,
+      activeRequestId: nextReqId,
       branchesVisible: false,
       lockedBranchId: msg.payload.branch_id,
       lockedText: msg.payload.text,
+      branchesDimmed: false,
+    });
+    armBranchHoldTimer();
+    return;
+  }
+
+  if (msg.type === "branch.locked") {
+    const nextReqId = msg.payload.next_request_id ?? null;
+    if (nextReqId) {
+      tier2Revealed = true;
+      bufferedBranches = [];
+      bufferedMode = "";
+      store.patch({ activeRequestId: nextReqId });
+    }
+    return;
+  }
+
+  if (msg.type === "on.script") {
+    if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
+    // Reversible un-dim (FR-12): STT self-corrected back onto an offered branch
+    clearOffScriptTimer();
+    store.patch({
+      turnEpoch: msg.payload.turn_epoch,
+      scriptPrefix: msg.payload.text,
       branchesDimmed: false,
     });
     return;
@@ -263,6 +331,8 @@ function handleServerMessage(msg: WsServerMsg): void {
     if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
     const targetEpoch = msg.payload.turn_epoch;
     const latestText = msg.payload.text;
+    // Update continuous script immediately so user sees accurate text from the off-script point onward
+    store.patch({ scriptPrefix: latestText });
     if (offScriptDimTimer === null) {
       offScriptDimTimer = window.setTimeout(() => {
         offScriptDimTimer = null;
@@ -275,7 +345,7 @@ function handleServerMessage(msg: WsServerMsg): void {
             : store.snapshot.livePhase;
         store.patch({
           livePhase: nextPhase,
-          scriptPrefix: latestText,
+          scriptPrefix: store.snapshot.scriptPrefix || latestText,
           lockedText: "",
           lockedBranchId: null,
           branchesDimmed: store.snapshot.branchesVisible,
@@ -349,7 +419,12 @@ function handleServerMessage(msg: WsServerMsg): void {
     bufferedMode = msg.payload.mode;
     bufferedBranches = msg.payload.branches;
 
-    if (tier2Revealed) {
+    // Chained follow-up branches after branch.lock / voice.lock reveal immediately
+    if (msg.payload.chained || tier2Revealed) {
+      if (msg.payload.chained && store.snapshot.lockedText) {
+        // Keep the locked phrase highlighted in scriptLocked while revealing the next 1-3 follow-up branches
+        store.patch({ lockedBranchId: null });
+      }
       revealBufferedBranches();
     }
     return;
@@ -367,11 +442,15 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
   const chosen = s.branches.find((b) => b.id === branchIndex) ?? s.branches[branchIndex - 1];
   if (!chosen) return;
 
+  // Fold any previously locked phrase into continuous scriptPrefix before highlighting the newly locked branch
+  const continuousPrefix = `${s.scriptPrefix} ${s.lockedText}`.trim();
+
   // Clear in-flight request & hide key relay immediately so late partials/double-presses cannot race (D-09)
   clearOffScriptTimer();
   tier2Revealed = false;
   bufferedBranches = [];
   bufferedMode = "";
+  lastTriggeredPrefix = null;
 
   wsClient.sendJson({
     type: "branch.lock",
@@ -379,7 +458,7 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
     payload: {
       branch_id: chosen.id,
       text: chosen.en,
-      spoken_prefix: s.scriptPrefix,
+      spoken_prefix: continuousPrefix,
     },
   });
 
@@ -387,10 +466,12 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
     livePhase: "branch_locked",
     activeRequestId: null,
     branchesVisible: false,
+    scriptPrefix: continuousPrefix,
     lockedBranchId: chosen.id,
     lockedText: chosen.en,
     branchesDimmed: false,
   });
+  armBranchHoldTimer();
 }
 
 function sendSessionEnd(): void {
@@ -524,6 +605,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     if (p.micMuted) {
       // D-08: Immediately clear teleprompter & hide branches on Meet mute
       clearOffScriptTimer();
+      clearBranchHoldTimer();
       tier2Revealed = false;
       bufferedBranches = [];
       bufferedMode = "";
@@ -596,6 +678,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
   if (rawMsg.type === "MEET_TAB_CLOSED") {
     // D-17: Full FR-15 zero-retention teardown on Meet tab close
     clearOffScriptTimer();
+    clearBranchHoldTimer();
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
@@ -632,6 +715,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
 // Zero-retention teardown on Side Panel close
 window.addEventListener("pagehide", () => {
   clearOffScriptTimer();
+  clearBranchHoldTimer();
   sendSessionEnd();
   void audioPipeline.stop();
   wsClient.disconnect();

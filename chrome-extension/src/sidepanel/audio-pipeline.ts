@@ -24,11 +24,13 @@ export interface AudioPipelineCallbacks {
 const FRAME_MS = 20;
 const PREROLL_FRAMES = 12; // 240ms circular pre-roll
 const SPEECH_RMS_THRESHOLD = 0.016;
-const SILENCE_RMS_THRESHOLD = 0.010;
+const SILENCE_RMS_THRESHOLD = 0.012;
+const MIN_CONTINUOUS_SPEECH_MS = 260; // FR-3: 250-300ms continuous speech guard (blocks clicks/coughs)
+const MIN_RESUME_SPEECH_MS = 220; // Require >= 220ms real speech after pause before re-arming pause trigger
 
-const TIER1_PAUSE_MS = 220;
-const TIER2_REVEAL_MS = 320;
-const TURN_END_MS = 1650;
+const TIER1_PAUSE_MS = 1350; // Speculative GPU trigger ~150ms before 1.5s reveal
+const DEFAULT_TIER2_REVEAL_MS = 1500; // Reveal branches after 1.5s vocal pause
+const TURN_END_MS = 3500; // End-of-turn silence after pause reveal
 
 export class AudioPipeline {
   private readonly callbacks: AudioPipelineCallbacks;
@@ -39,19 +41,28 @@ export class AudioPipeline {
 
   private meetMuted = true;
   private running = false;
+  private tier2RevealMs = DEFAULT_TIER2_REVEAL_MS;
 
   // Circular pre-roll buffer (240ms)
   private readonly preRoll: ArrayBuffer[] = [];
 
   // Local VAD state
   private inSpeech = false;
+  private continuousSpeechMs = 0;
+  private onsetDipFrames = 0;
+  private resumeSpeechMs = 0;
   private silenceMs = 0;
   private tier1Fired = false;
   private tier2Fired = false;
   private turnEndFired = false;
 
-  constructor(callbacks: AudioPipelineCallbacks) {
+  constructor(callbacks: AudioPipelineCallbacks, tier2RevealMs = DEFAULT_TIER2_REVEAL_MS) {
     this.callbacks = callbacks;
+    this.setTier2RevealMs(tier2RevealMs);
+  }
+
+  setTier2RevealMs(ms: number): void {
+    this.tier2RevealMs = Math.max(250, Math.min(3000, Math.round(ms)));
   }
 
   get isRunning(): boolean {
@@ -112,6 +123,7 @@ export class AudioPipeline {
   }
 
   setMeetMuted(muted: boolean): void {
+    const wasInSpeech = this.inSpeech;
     this.meetMuted = muted;
     if (this.stream) {
       // Toggle track.enabled (never track.stop()) to avoid Bluetooth HFP profile renegotiation
@@ -122,6 +134,10 @@ export class AudioPipeline {
     if (muted) {
       this.resetVadState();
       this.preRoll.length = 0;
+      // Ensure VAD_SPEECH_END fires if muted mid-speech so content-meet never stays stuck suppressing opponent CC
+      if (wasInSpeech) {
+        this.callbacks.onTurnEnd();
+      }
     } else if (this.audioCtx && this.audioCtx.state === "suspended") {
       this.audioCtx.resume().catch(() => {});
     }
@@ -155,6 +171,9 @@ export class AudioPipeline {
 
   private resetVadState(): void {
     this.inSpeech = false;
+    this.continuousSpeechMs = 0;
+    this.onsetDipFrames = 0;
+    this.resumeSpeechMs = 0;
     this.silenceMs = 0;
     this.tier1Fired = false;
     this.tier2Fired = false;
@@ -168,24 +187,37 @@ export class AudioPipeline {
     }
 
     if (!this.inSpeech) {
-      if (rms >= SPEECH_RMS_THRESHOLD) {
-        this.inSpeech = true;
-        this.silenceMs = 0;
-        this.tier1Fired = false;
-        this.tier2Fired = false;
-        this.turnEndFired = false;
-        this.callbacks.onSpeechStart();
+      // Always buffer pre-roll frames while awaiting continuous speech confirmation (>= 260ms)
+      this.preRoll.push(buffer);
+      if (this.preRoll.length > PREROLL_FRAMES + 4) {
+        this.preRoll.shift();
+      }
 
-        // Flush circular pre-roll frames before live speech frame
-        for (const prev of this.preRoll) {
-          this.callbacks.onPcmFrame(prev);
+      if (rms >= SPEECH_RMS_THRESHOLD) {
+        this.continuousSpeechMs += FRAME_MS;
+        this.onsetDipFrames = 0;
+        if (this.continuousSpeechMs >= MIN_CONTINUOUS_SPEECH_MS) {
+          this.inSpeech = true;
+          this.continuousSpeechMs = 0;
+          this.onsetDipFrames = 0;
+          this.silenceMs = 0;
+          this.tier1Fired = false;
+          this.tier2Fired = false;
+          this.turnEndFired = false;
+          this.callbacks.onSpeechStart();
+
+          // Flush pre-roll + onset frames cleanly before live speech continues
+          for (const prev of this.preRoll) {
+            this.callbacks.onPcmFrame(prev);
+          }
+          this.preRoll.length = 0;
         }
-        this.preRoll.length = 0;
-        this.callbacks.onPcmFrame(buffer);
-      } else {
-        this.preRoll.push(buffer);
-        if (this.preRoll.length > PREROLL_FRAMES) {
-          this.preRoll.shift();
+      } else if (this.continuousSpeechMs > 0) {
+        // Tolerate 1 brief 20ms dip during consonant stops; reset on longer silence (clicks/coughs)
+        this.onsetDipFrames += 1;
+        if (this.onsetDipFrames > 1) {
+          this.continuousSpeechMs = 0;
+          this.onsetDipFrames = 0;
         }
       }
       return;
@@ -194,15 +226,24 @@ export class AudioPipeline {
     // Currently in active speech turn: stream PCM frame
     this.callbacks.onPcmFrame(buffer);
 
-    if (rms >= SILENCE_RMS_THRESHOLD) {
-      // Speaker resumed talking after a pause -> trigger barge-in / soft-dim callback
-      const wasPaused = this.tier1Fired || this.tier2Fired;
-      this.silenceMs = 0;
-      this.tier1Fired = false;
-      this.tier2Fired = false;
-      if (wasPaused) {
-        this.callbacks.onSpeechResume();
+    const wasPaused = this.tier1Fired || this.tier2Fired;
+    if (wasPaused) {
+      // Once paused & branches are being generated/shown, ignore brief breathing/noise blips (< 220ms)
+      // so we NEVER wipe & re-trigger pause.trigger while the user is reading the branches!
+      if (rms >= SPEECH_RMS_THRESHOLD) {
+        this.resumeSpeechMs += FRAME_MS;
+        if (this.resumeSpeechMs >= MIN_RESUME_SPEECH_MS) {
+          this.resumeSpeechMs = 0;
+          this.silenceMs = 0;
+          this.tier1Fired = false;
+          this.tier2Fired = false;
+          this.callbacks.onSpeechResume();
+        }
+        return;
       }
+      this.resumeSpeechMs = 0;
+    } else if (rms >= SILENCE_RMS_THRESHOLD) {
+      this.silenceMs = 0;
       return;
     }
 
@@ -211,7 +252,7 @@ export class AudioPipeline {
       this.tier1Fired = true;
       this.callbacks.onSpeculativePause();
     }
-    if (!this.tier2Fired && this.silenceMs >= TIER2_REVEAL_MS) {
+    if (!this.tier2Fired && this.silenceMs >= this.tier2RevealMs) {
       this.tier2Fired = true;
       this.callbacks.onRevealPause();
     }
