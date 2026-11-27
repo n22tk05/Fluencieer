@@ -1,141 +1,210 @@
-# Fluencieer 🎙️⚡
+# Fluencieer
 
-> **Real-Time Meeting Speaking Teleprompter & Anti-Hesitation Copilot on Google Meet**  
-> *Máy nhắc chữ phân nhánh thời gian thực nhúng thanh bên Google Meet, tự động bắt nhịp ngắt giọng tự nhiên để gợi ý 3 nhánh phát biểu tiếp theo căn thẳng cột; cho phép khóa nhánh bằng giọng nói hoàn toàn rảnh tay và xử lý 100% ngoại tuyến nhằm duy trì dòng chảy hội thoại tiếng Anh lưu loát trong mọi tình huống cuộc họp.*
-
----
-
-## 🎯 1. Tầm nhìn & Định vị Sản phẩm (Vision & Positioning)
-
-Trong môi trường làm việc toàn cầu, người đi làm và chuyên gia công nghệ thường có năng lực chuyên môn và vốn từ vựng đọc hiểu rất tốt, nhưng lại gặp điểm nghẽn **phản xạ truy xuất từ vựng chủ động (Active Vocabulary Retrieval Block)** khi đối thoại trực tiếp bằng tiếng Anh dưới áp lực thời gian. 
-
-Chỉ một khoảng khựng 2–3 giây để tìm từ nối, thuật ngữ hay cách diễn đạt tự nhiên cũng dễ khiến người nói bị ngắt lời, phải chêm âm đệm kéo dài hoặc lén rời mắt khỏi camera để tra cứu từ điển, làm gián đoạn nhịp trao đổi và giảm tính thuyết phục.
-
-**Fluencieer** được định vị là **trợ lý nhắc chữ phân nhánh thời gian thực** phục vụ **mọi cuộc họp trực tuyến trên Google Meet** (họp định kỳ nội bộ đa quốc gia, báo cáo tiến độ dự án, thảo luận giải pháp, phiên hỏi đáp bất ngờ cho đến đàm phán hợp tác), giải quyết dứt điểm các hạn chế của phần mềm nhắc chữ cuộn văn bản tĩnh hoặc các công cụ dịch thuật truyền thống:
-
-```
-┌──────────────────────────────────────────────────────────────────────────────────┐
-│                             FLUENCIEER INTERACTION FLOW                          │
-├───────────────────────┬────────────────────────────┬─────────────────────────────┤
-│ 1. CHUẨN BỊ (PRE-MEET)│ 2. ĐỐI PHƯƠNG NÓI (LISTEN) │ 3. PHÁT BIỂU (SPEAK & SNAP) │
-│ Nạp ghi chú / tài liệu│ Đọc phụ đề Meet (< 20ms)   │ Bắt nhịp ngắt giọng (200ms) │
-│ Trích xuất từ vựng    │ Vùng gợi ý giữ tĩnh        │ Hiện 3 nhánh thẳng cột (<50ms)│
-│ Prefill ngữ cảnh RAM  │ Giữ trọn sự tập trung      │ Khóa nhánh rảnh tay (<100ms)│
-└───────────────────────┴────────────────────────────┴─────────────────────────────┘
-```
+> **Hybrid Local–Cloud Real-Time Branching Teleprompter for Google Meet**  
+> Trợ lý nhắc chữ phân nhánh thời gian thực gắn trên **Chrome MV3 Side Panel** cạnh Google Meet, kết hợp **Local GPU LLM (`Qwen2.5 1.5B`)** sinh 1–3 nhánh tiếp nối trong ~103 ms và **Gemini Live STT** (Dual-Socket) để duy trì mạch phát biểu tiếng Anh trôi chảy mà không làm lộ tài liệu hay ngữ cảnh cuộc họp ra ngoài máy tính.
 
 ---
 
-## ✨ 2. Tính năng Cốt lõi (Core Capabilities)
+## 1. Tính năng hiện tại (Phases 1–4)
 
-### 🌿 Cây gợi ý tiền tố căn thẳng cột (Prefix-Aligned Tree)
-- Giữ trọn vẹn cụm tiền tố người dùng vừa nói ở dòng `[1]`, các dòng `[2]` và `[3]` được tự động thụt lề căn thẳng hàng theo trục dọc từ vị trí từ tiếp theo.
-- Triệt tiêu hoàn toàn rác mắt thị giác, không lặp lại từ đã nói, giúp người dùng lướt trọn 3 nhánh trong một ánh nhìn:
-  ```text
-  [1] We need to  ▸ clarify the project scope        ▸ before finalizing...
-  [2]             ▸ update the implementation status  ▸ with all stakeholders...
-  [3]             ▸ resolve the current bottleneck    ▸ to meet our deadline...
-  ```
-
-### ⏱️ Bắt nhịp ngắt giọng tự nhiên & Suy luận một lượt (< 50ms)
-- Cảm biến âm thanh (VAD) phát hiện khoảng dừng lấy hơi hoặc ngập ngừng tự nhiên **200 miligiây** của người dùng để kích hoạt một lượt suy luận duy nhất (Single-pass top-K logits branching) trên mô hình cục bộ.
-- Sinh song song 3 nhánh cụm từ (mỗi nhánh 3–4 token) kèm giải nghĩa ngắn gọn của từ khóa chính trong **dưới 50 miligiây**, hiển thị kịp thời trước khi kết thúc nhịp dừng lấy hơi tự nhiên.
-
-### 🎙️ Khóa nhánh bằng giọng nói rảnh tay (Hands-Free Voice-Snap)
-- **Voice Snap-to-Branch**: Người dùng chỉ cần đọc từ đầu tiên của nhánh đã chọn, hệ thống tự động khóa nhánh đó và ẩn 2 nhánh còn lại trong **dưới 100 miligiây** (với dung sai âm vị 70%–80% hỗ trợ cả người phát âm chưa chuẩn bản xứ hoặc nuốt âm đuôi).
-- **Phím tắt dự phòng**: Trang bị phím số `1`, `2`, `3` để chọn nhánh tức thì khi môi trường văn phòng có tạp âm lớn.
-
-### 💬 Phụ đề đối phương thời gian thực & Chống quá tải thị giác
-- Tích hợp công cụ theo dõi DOM trích xuất phụ đề trực tiếp của Google Meet với độ trễ **dưới 20 miligiây**, hiển thị văn bản câu hỏi của đối phương ngay trên thanh bên giúp người dùng vừa nghe vừa đọc hiểu trọn vẹn nội dung.
-- **Cognitive Guardrail**: Tuyệt đối giữ trống vùng gợi ý khi đối phương đang nói, chỉ kích hoạt khi người dùng bắt đầu mở lời để tránh gây mất tập trung.
-
-### 🔄 Tự động làm mờ & Đồng bộ lại ngữ cảnh (Dynamic Re-anchoring)
-- Khi người dùng nảy ra ý riêng và nói từ ngữ nằm ngoài 3 phương án gợi ý, giao diện tự động giảm độ đậm trong **dưới 50 miligiây** để không làm phân tâm nhịp nói.
-- Ở lần ngắt giọng tiếp theo, hệ thống lấy chính từ vừa phát âm làm mốc ngữ cảnh mới để dựng ngay 3 nhánh đón đầu mới.
-
-### 🕊️ Tôn trọng nhịp nói tự nhiên (Silent When Fluent)
-- Khi người dùng đang phát biểu trôi chảy (các khoảng nghỉ giữa các từ dưới 200 miligiây), hệ thống hoàn toàn giữ im lặng, không cuộn chữ ép đọc và không hiển thị bất kỳ cảnh báo lỗi phát âm hay ngữ pháp nào.
-
-### 📄 Nạp tài liệu & Định hướng ngữ cảnh cuộc họp (Context Grounding)
-- Hỗ trợ nạp tệp tài liệu ghi chú (`.txt`, `.md`) hoặc dán văn bản chuẩn bị trước cuộc họp.
-- Tự động trích xuất danh mục thuật ngữ trọng tâm nạp vào bộ nhớ để áp dụng bộ lọc xác suất (Trie-guided logit bias), định hướng mô hình ưu tiên gợi ý đúng chủ đề cuộc trao đổi.
+- **Gợi ý 1–3 nhánh động siêu nhanh (`P50 = 103.23 ms` trên RTX 3050):**
+  - Prefill nền song song 3 slot (`n_predict=0`), **Parallel Fact-Locking** (`top1 >= 68%`, chống bịa tên/số/ngày), **Confidence Floor**, cắt câu sạch **Clean-Cut** (chống câu lửng, ngoặc mở lẻ, `0%` lọt chữ CJK), và gộp nhánh trùng.
+  - Tự động **chaining sinh ngay lượt nhánh kế tiếp** ngay khi bạn khóa nhánh bằng phím `1/2/3` hoặc `Voice-Lock`, giữ nguyên script xuyên suốt cả mạch nói.
+  - Tra **Keyword & Collocation Gloss tiếng Việt** cục bộ (`< 1 ms`, 74 collocation cốt lõi, không IPA, tương phản WCAG AAA `#475569`).
+- **Chuyển giọng nói của bạn thành chữ live (`Gemini Live STT` — Dual-Socket):**
+  - `Dual-Socket Make-Before-Break` tự xoay vòng kết nối lúc `8:45` (trước mốc 10 phút) với 0 mất âm tiết và 0 banner làm phiền.
+  - **Anchor-Word Voice-Lock** (so khớp dung sai giọng Việt trên cửa sổ 5 từ đầu, biên `>= 15%`), **Transcript-to-Script Alignment** nuốt echo STT trễ không lặp chữ, luật **2 từ lệch liên tiếp** mới báo `off.script`, và tự bỏ mờ hoàn nguyên (`on.script`) khi STT tự sửa khớp lại nhánh.
+  - Tự rơi về **Degraded Mode** (kèm nút `Thử lại`) khi thiếu `GEMINI_API_KEY`, gặp `429` hoặc mất mạng — LLM cục bộ, phụ đề Meet và phím `1/2/3` vẫn chạy bình thường.
+- **Chrome MV3 Side Panel tối ưu cho Google Meet (`320–420px`, `<= 560px` chiều cao):**
+  - Chỉ gắn `MutationObserver` có phạm vi vào nút Mic, nút CC và vùng phụ đề Meet (0 `document.body` observer, `< 3–5%` CPU), hỗ trợ giao diện Meet tiếng Anh & tiếng Việt, lọc phụ đề của chính mình 3 lớp.
+  - `AudioWorklet` chuyển âm thanh về `16 kHz PCM16` (không ép `sampleRate`, an toàn tai nghe Bluetooth), pre-roll 240 ms, lọc nói liên tục 260 ms, khóa cứng khi tắt Mic Meet, phát hiện dừng giọng 1.5s và giữ nhánh đọc ổn định 12s.
+  - Chọn nhanh nhánh bằng phím `1 / 2 / 3` ngay trên tab Meet (không ảnh hưởng khung chat), `Alt+1/2/3`, click chuột, hoặc đọc thẳng theo nhánh.
+- **Bảo mật & vòng đời an toàn (`FR-13`, `FR-15`, `§5.5`):**
+  - `llama-server.exe` gắn **Win32 Job Object** (`KILL_ON_JOB_CLOSE`, 0 tiến trình zombie), khóa `--api-key` ngẫu nhiên 256-bit, watchdog `/health` tự phục hồi mỗi 2s.
+  - WebSocket chỉ mở trên `127.0.0.1`, kiểm tra chặt `Origin`, mã ghép nối 6 ký tự Crockford Base32 (TTL 5 phút, dùng 1 lần, khóa sau 5 lần sai) -> token phiên 256-bit chỉ giữ trong RAM (`0` secret trong `chrome.storage.local`), `max_clients=1`.
+  - Xóa sạch bộ đệm RAM (`0x00`) và 3 KV slot GPU trong `< 1 giây` khi đóng phiên hoặc đóng tab Meet.
 
 ---
 
-## 🏛️ 3. Kiến trúc Kỹ thuật 100% Ngoại tuyến (Local Offline Architecture)
+## 2. Kiến trúc hệ thống (Hybrid Local–Cloud · Zero-Leak Boundary)
 
-Fluencieer đặt cược vào kiến trúc **suy luận hoàn toàn trên thiết bị (On-Device Local Inference)** nhằm đáp ứng tiêu chuẩn khắt khe nhất về độ trễ thời gian thực và bảo mật thông tin cuộc họp doanh nghiệp:
+```mermaid
+flowchart TB
+    subgraph EXT["Chrome MV3 Extension (chrome-extension/)"]
+        MEET["Google Meet Tab (content-meet.ts)"]
+        SW["Stateless Service Worker (background.ts)"]
+        AUD["AudioWorklet + VAD Gate (audio-pipeline.ts)"]
+        UI["Side Panel Surgical DOM (renderer.ts)"]
+        WSC["Loopback WS Client (ws-client.ts)"]
+    end
 
+    subgraph LOCAL["Windows Local Server (local-server/ · 127.0.0.1)"]
+        WSS["WS Server + Auth (ws_server.py · auth.py)"]
+        COORD["Coordinator + Live Logs (main.py · runtime_log.py)"]
+        CTX["Pinned Prefix + Sliding Window (context_manager.py)"]
+        GLOSS["EN-VI Collocation Trie (gloss_trie.py)"]
+        ALIGN["Voice-Lock + Alignment (alignment.py)"]
+        ENG["3-Slot BranchEngine (branch_engine.py · clean_cut.py)"]
+        GPU["llama-server.exe · Qwen2.5 1.5B GPU"]
+        CPU["EnViT5-CT2-INT8 CPU (Phase 5 · 0 VRAM)"]
+    end
+
+    subgraph CLOUD["External Egress Allowlist"]
+        STT["Gemini Live STT WSS (User PCM16 Only)"]
+        GH["GitHub REST API (Phase 5 · 1x Pre-Meeting)"]
+    end
+
+    MEET <-->|"MEET_STATE · CAPTION · KEY_RELAY"| SW
+    SW <-->|"BRANCHES_VISIBLE · VAD_SPEECH"| UI
+    AUD -->|"16kHz PCM16 + Pause Trigger"| WSC
+    UI <-->|"stt.delta · branch.result · voice.lock"| WSC
+
+    WSC <==>|"ws://127.0.0.1:8765 (6-char -> 256-bit)"| WSS
+    WSS <--> COORD
+    COORD <--> CTX
+    COORD <--> GLOSS
+    COORD <--> ALIGN
+    COORD <--> ENG
+    ENG <-->|"HTTP Keep-Alive + SSE"| GPU
+    COORD <-->|"User Audio Only"| STT
+    COORD -.->|"Opponent EN -> VI"| CPU
+    COORD -.->|"Pre-Meeting Issue/PR"| GH
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                       FLUENCIEER LOCAL PIPELINE                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-  [Meet Live Captions] ──(DOM Observer < 20ms)──┐
-                                                │
-  [Microphone Audio]   ──(Local VAD ~200ms)─────┼──► [Shared Context Buffer]
-                                                │          (RAM < 1.5 GB)
-  [Tài liệu cuộc họp]  ──(Trie Bias Table)──────┘                 │
-                                                                  ▼
-                                                   ┌─────────────────────────┐
-                                                   │ Qwen2.5 1.5B/1.7B 4-bit │
-                                                   │   Single-Pass Softmax   │
-                                                   └────────────┬────────────┘
-                                                                ▼
-                                                   Prefix-Aligned 3 Branches
-                                                   (< 50ms display latency)
-```
 
-### Thông số Kỹ thuật & Ngân sách Độ trễ (Latency Budget)
-| Thành phần / Mắt xích | Cơ chế kỹ thuật | Ngưỡng chỉ tiêu SLA |
-| :--- | :--- | :--- |
-| **Phụ đề đối phương** | DOM MutationObserver đọc Google Meet CC | `< 20 miligiây` |
-| **Thu nhận âm thanh** | Web Audio API / VAD phát hiện khoảng ngắt giọng | `200 miligiây` |
-| **Mô hình ngôn ngữ** | Qwen2.5 1.5B / 1.7B lượng tử hóa 4-bit (chạy nền cục bộ) | TTFT `20–40ms` (GPU) / `80–120ms` (CPU) |
-| **Sinh nhánh gợi ý** | Trích xuất Top-K logits trực tiếp từ lớp phân phối softmax | `< 50 miligiây` |
-| **Khóa nhánh giọng nói** | Khớp từ đầu nhánh với dung sai âm vị 70%–80% | `< 100 miligiây` |
-| **Làm mờ khi nói lệch** | CSS opacity transition tự động ngắt hiển thị | `< 50 miligiây` |
-| **Tổng trễ phản hồi** | Tính từ khi kết thúc khoảng ngắt giọng đến khi hiện chữ | `< 150 miligiây` (GPU) |
-| **Trần bộ nhớ (RAM)** | Quản lý bộ đệm dùng chung (Shared KV-Cache prefix pinning) | `1.2 GB – 1.5 GB` |
-| **Bảo mật & Riêng tư** | 100% Offline — xóa sạch bộ đệm ngữ cảnh khi đóng phiên | **Đúng 0 request ra Internet** |
+> **Cam kết ranh giới dữ liệu (`0 byte` rò rỉ):** Tài liệu `.txt/.md`, ghi chú cuộc họp, phụ đề đối phương, ngữ cảnh LLM và bộ sinh nhánh **không bao giờ rời `127.0.0.1`**. Kênh ra ngoài duy nhất trong lúc họp là luồng PCM16 giọng nói của chính bạn (khi Mic Meet đang bật) tới Gemini Live STT.
 
 ---
 
-## 🖥️ 4. Thiết kế Giao diện Thanh bên (Side Panel Wireframe)
+## 3. Thông số đo thực tế trên RTX 3050 (4 GB VRAM)
 
-Giao diện Fluencieer được thiết kế dưới dạng **Chrome Extension Side Panel** cố định cạnh cửa sổ Google Meet, chia đôi màn hình hợp lý giúp người nói duy trì hướng mắt nhìn gần camera:
+| Chỉ số | Kết quả đo thực tế | Mục tiêu |
+|---|---:|---:|
+| Khởi động `llama-server.exe` (`mttr_ms`) | **1,913 ms (~1.91s)** | `<= 5,000 ms` |
+| GPU VRAM (`Qwen2.5 1.5B Q4_K_M`, `q8_0` KV) | **1,077 MB (~1.05 GB)** | `<= 1,800 MB` |
+| Windows Host RAM (Private / RSS) | **1,619 MB / 1,430 MB** | `<= 2,400 MB` |
+| Độ trễ sinh nhánh warm 3-slot (`P50` / `P95`) | **103.23 ms / 104.55 ms** | `<= 180 ms / 250 ms` |
+| Bộ 5 cấp độ chất lượng nhánh (`test_10`) | **20/20 Recall · 20/20 Anti-Trap · 0/20 CJK** | `100%` sạch |
+| Tra cứu Keyword Gloss (`GlossTrie`) | **`< 1 ms`** | `< 5 ms` |
+
+---
+
+## 4. Cấu trúc thư mục
 
 ```text
-+-----------------------------------------------------------------+-----------------------------------+
-|  GOOGLE MEET - Project Sync (meet.google.com/...)               |  FLUENCIEER SIDE PANEL (360px)    |
-+-----------------------------------------------------------------+-----------------------------------+
-|                                                                 | [A] Header & Trạng thái           |
-|                  +-------------------------------+              |  ● Ngoại tuyến 100% | Local 4-bit |
-|                  |                               |              |  RAM: 1.3 GB  | Mic: Bật (VAD)    |
-|                  |     [ Video Đối Phương ]      |              +-----------------------------------+
-|                  |                               |              | [B] Tài liệu & Từ vựng cuộc họp   |
-|                  |    (Không bị thanh bên che,   |              |  📄 project-notes.md (Đã nạp)     |
-|                  |    giữ mắt hướng về camera)   |              |  • Từ ưu tiên: scope, bottleneck  |
-|                  +-------------------------------+              +-----------------------------------+
-|                                                                 | [C] Phụ đề Đối phương (< 20ms)    |
-|  [CC] Đối phương:                                               |  Sarah:                           |
-|  "Could you share where we are with the backend timeline        |  "Could you share where we are    |
-|   and whether any risks might affect next week's milestone?"    |   with the backend timeline...?"  |
-|                                                                 +-----------------------------------+
-|                                                                 | [D] Cây Gợi Ý Tiền Tố (< 50ms)    |
-|                                                                 |  [1] We need to ▸ clarify the...  |
-|                                                                 |  [2]            ▸ update the...   |
-|                                                                 |  [3]            ▸ resolve the...  |
-+-----------------------------------------------------------------+-----------------------------------+
-|       [ Mic ]   [ Cam ]   [ CC: Bật ]   [ Rời cuộc họp ]        | [E] Đọc từ đầu nhánh | Phím 1 2 3 |
-+-----------------------------------------------------------------+-----------------------------------+
+.
+├── local-server/                 # Python 3.11+ asyncio Local Server
+│   ├── app/
+│   │   ├── main.py               # Điều phối WS, STT, Alignment, BranchEngine & CLI
+│   │   ├── config.py             # Giải quyết đường dẫn asset & tự đọc local-server/.env
+│   │   ├── auth.py               # Crockford Base32 6 ký tự, token 256-bit, Origin check
+│   │   ├── sidecar.py            # Win32 Job Object, llama-server.exe, watchdog /health
+│   │   ├── ws_server.py          # Loopback WS server (127.0.0.1, 1s auth, max_clients=1)
+│   │   ├── branch_engine.py      # 3-slot parallel prefill, Fact-Locking, SSE early-stop
+│   │   ├── clean_cut.py          # 5 lớp lọc câu lửng, ngoặc lẻ, CJK, dedup
+│   │   ├── context_manager.py    # Pinned Prefix (<=512) + Sliding Window + zero-fill wipe
+│   │   ├── vocab_extractor.py    # Trích xuất từ vựng TF-IDF & tóm tắt cục bộ (<200ms)
+│   │   ├── gloss_trie.py         # Trie collocation EN->VI (<1ms, không IPA)
+│   │   ├── gemini_stt.py         # Dual-Socket Make-Before-Break Gemini Live STT proxy
+│   │   ├── alignment.py          # Anchor-Word Voice-Lock, Alignment & 2-word Off-Script
+│   │   ├── downloader.py         # Tải model HTTP Range resumable + SHA-256 + chống Zip-Slip
+│   │   ├── diagnostics.py        # Ring buffer chỉ lưu số liệu (không lưu text/audio)
+│   │   └── runtime_log.py        # Log thời gian thực có timestamp & độ trễ ms
+│   ├── assets/                   # model_manifest.json, en_vi_gloss_core.json
+│   ├── tests/                    # Bộ unit & integration tests (pytest)
+│   ├── .env.example              # Mẫu biến môi trường (copy sang local-server/.env)
+│   └── pyproject.toml
+├── chrome-extension/             # Chrome MV3 Extension (Vanilla TypeScript + esbuild)
+│   ├── manifest.json
+│   ├── esbuild.config.mjs
+│   ├── public/                   # sidepanel.html, permissions.html
+│   └── src/
+│       ├── shared/protocol.ts    # Hợp đồng IPC & WS dùng chung
+│       ├── background/           # Service Worker gắn tab Meet (chrome.storage.session)
+│       ├── content/              # Scoped ARIA observer Google Meet + relay phím 1/2/3
+│       ├── worklet/              # AudioWorklet resample 16 kHz PCM16 (20ms)
+│       ├── permissions/          # Trang cấp quyền Micro một lần
+│       └── sidepanel/            # WS client, AudioPipeline/VAD, StateStore, Renderer, CSS
+└── sandbox-test/                 # Bộ benchmark phần cứng (test_1..test_10) & model dev
 ```
-
-> 💡 **Khám phá chi tiết Wireframe:**
-> - Đặc tả trạng thái 7 giai đoạn: WIREFRAME.md
-> - Bản mẫu HTML tương tác trực quan: wireframe.html
 
 ---
 
-## 📄 5. Bản quyền & Giấy phép (License)
+## 5. Hướng dẫn cài đặt & khởi chạy nhanh (Windows PowerShell)
 
-Dự án được bảo hộ và phân phối nội bộ. Mọi quyền sở hữu trí tuệ thuộc về nhóm phát triển Fluencieer.
+### Yêu cầu hệ thống
+- Windows 10/11 64-bit, GPU NVIDIA hỗ trợ CUDA `>= 4 GB VRAM` (đã xác minh trên RTX 3050 4 GB).
+- **Python 3.11+** (khuyên dùng `uv`), **Node.js 20+**, **Google Chrome `>= 116`**.
+
+### Bước 1 — Build và nạp Chrome Extension
+```powershell
+cd chrome-extension
+npm install
+npm run typecheck
+npm run build
+```
+1. Mở `chrome://extensions` -> bật **Developer mode** -> bấm **Load unpacked** -> chọn thư mục **`chrome-extension\dist`**.
+2. Copy chuỗi **ID (32 ký tự)** của tiện ích vừa nạp.
+
+### Bước 2 — Cấu hình `local-server/.env`
+Copy [local-server/.env.example](file:///C:/Users/ADMIN/Desktop/TK/local-server/.env.example) thành `local-server/.env` (đã nằm trong `.gitignore`) và điền:
+```env
+FLUENCIEER_EXTENSION_ID=<DAN_EXTENSION_ID_32_KY_TU>
+GEMINI_API_KEY=<KHOA_GEMINI_LIVE_STT_TUY_CHON>
+```
+
+### Bước 3 — Cài đặt và chạy Local Server
+```powershell
+cd local-server
+uv venv .venv --python 3.11
+uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+.venv\Scripts\python.exe -m app.main
+```
+Terminal sẽ in log khởi động GPU cùng mã ghép nối 6 ký tự:
+```text
+[HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1913.14 vram_mb=1077.00 ...
+[Fluencieer] WS listening on ws://127.0.0.1:8765 | Pairing code: XXXXXX
+```
+
+### Bước 4 — Sử dụng trên Google Meet
+1. Mở một phòng Google Meet và bật phụ đề tiếng Anh (**CC**).
+2. Bấm icon **Fluencieer** trên thanh công cụ Chrome để mở Side Panel.
+3. Nhập mã **6 ký tự**, cấp quyền Mic, dán/tải ghi chú `.txt/.md` nếu cần -> bấm **Vào chế độ Live**.
+
+---
+
+## 6. Kiểm thử & Benchmark
+
+```powershell
+# Chạy toàn bộ unit & WS integration tests (Phases 1-4)
+cd local-server
+.venv\Scripts\pytest.exe -v
+
+# Kiểm tra đường dẫn model/binary tự động phát hiện
+.venv\Scripts\python.exe -m app.main --print-config
+.venv\Scripts\python.exe -m app.main --check-assets
+
+# Benchmark độ trễ sinh nhánh 3-slot warm trực tiếp trên GPU
+.venv\Scripts\python.exe -m app.main --benchmark-branch
+
+# Kiểm tra kết nối WS bằng mã ghép nối 6 ký tự (mở terminal thứ 2 khi server đang chạy)
+.venv\Scripts\python.exe -m app.main --probe-code <MA_6_KY_TU>
+```
+
+---
+
+## 7. Lộ trình phát triển (Roadmap)
+
+| Phase | Milestone | Nội dung chính | Trạng thái |
+|---|---|---|---|
+| **Phase 1** | M1 | Local Server Core, Win32 Job Object sidecar, Loopback WS Auth, Resumable SHA-256 Downloader | Hoàn thành |
+| **Phase 2** | M1 | 3-Slot Branch Engine (`P50 = 103ms`), Pinned Prefix + Sliding Window, Gloss Trie | Hoàn thành |
+| **Phase 3** | M1 | Chrome MV3 Extension (Vanilla TS + esbuild), ARIA Meet Observer, AudioWorklet + VAD Gate | Hoàn thành |
+| **Phase 4** | M2 | Gemini Live Dual-Socket STT, Anchor-Word Voice-Lock, Instant Chaining, Off-Script Recovery | Hoàn thành |
+| **Phase 5** | M2 | Dịch phụ đề đối phương trên CPU (`EnViT5-CT2-INT8`, `0 VRAM`) & GitHub Issue/PR Fetcher | Kế tiếp |
+| **Phase 6** | M2 | System Tray (`pystray`), OS Keychain (`keyring`), BYOK UI, đóng gói `.exe` & Soak Test 60 phút | Kế hoạch |
+
+---
+
+## 8. Bản quyền
+
+Dự án được phát triển và phân phối nội bộ bởi nhóm **Fluencieer**.
