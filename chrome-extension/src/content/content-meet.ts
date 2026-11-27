@@ -1,0 +1,368 @@
+/**
+ * Google Meet Content Script (content-meet.ts).
+ *
+ * Strict performance & reliability invariants:
+ * - ZERO MutationObserver attached to `document.body` (fixes prototype CPU bug, < 3-5% CPU)
+ * - Scoped ARIA-first MutationObserver strictly on `captionRegion` (childList+subtree+characterData,
+ *   no attributes, 50ms/rAF coalescing) and Mic/CC buttons (attributes only, subtree: false)
+ * - Supports English & Vietnamese Google Meet UI locales
+ * - 3-layer self-caption filter:
+ *   1. Multi-locale self labels ("You", "Bạn", "Me", "Tôi")
+ *   2. Scraped self video tile name (`[data-self-name]`)
+ *   3. `VAD_SPEECH_END` 1.8s suppression window from Side Panel
+ * - Capture-phase `1/2/3` key relay ONLY when `branchesVisible === true` and focus is NOT editable
+ * - Non-blocking DOM-drift detection when CC is active > 5s without a detectable caption region
+ */
+
+import type { ExtensionMsg } from "../shared/protocol";
+
+const SELF_LABELS = new Set(["you", "bạn", "me", "tôi", "yourself"]);
+const SELF_VAD_SUPPRESSION_MS = 1800;
+const CAPTION_COALESCE_MS = 50;
+const CAPTION_FINAL_SETTLE_MS = 950;
+const DOM_DRIFT_THRESHOLD_MS = 5000;
+
+const EXCLUDE_MENU_RE = /(settings|cài đặt|menu|more options|tùy chọn|device|thiết bị)/i;
+const MIC_LABEL_RE = /(microphone|micrô|mic\b|tắt tiếng|bật tiếng)/i;
+const MIC_MUTED_RE = /(turn on microphone|unmute|bật micrô|bật tiếng)/i;
+const CC_LABEL_RE = /(captions|subtitles|phụ đề)/i;
+const CC_ON_RE = /(turn off captions|tắt phụ đề)/i;
+
+let branchesVisible = false;
+let vadSpeechActive = false;
+let lastVadSpeechEndTs = 0;
+let ccActiveSinceTs: number | null = null;
+
+let captionRegionEl: HTMLElement | null = null;
+let micButtonEl: HTMLElement | null = null;
+let ccButtonEl: HTMLElement | null = null;
+
+let captionObserver: MutationObserver | null = null;
+let micObserver: MutationObserver | null = null;
+let ccObserver: MutationObserver | null = null;
+
+let captionTimer: number | null = null;
+let captionRafId: number | null = null;
+let captionSettleTimer: number | null = null;
+let lastEmittedCaptionKey = "";
+let lastCommittedCaptionKey = "";
+let pendingSettleCaption: { speaker: string; text: string } | null = null;
+let lastStateSignature = "";
+
+function isInActiveMeeting(): boolean {
+  // Meet room URLs look like /abc-defg-hij
+  return /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}/i.test(window.location.pathname);
+}
+
+function findMicButton(): HTMLElement | null {
+  // Prefer Google Meet's dedicated self-mic toggle button carrying data-is-muted
+  const mutedButtons = document.querySelectorAll<HTMLElement>("button[data-is-muted][aria-label]");
+  for (const btn of mutedButtons) {
+    const label = btn.getAttribute("aria-label") ?? "";
+    if (MIC_LABEL_RE.test(label) && !EXCLUDE_MENU_RE.test(label)) {
+      return btn;
+    }
+  }
+  const buttons = document.querySelectorAll<HTMLElement>("button[aria-label]");
+  for (const btn of buttons) {
+    const label = btn.getAttribute("aria-label") ?? "";
+    if (MIC_LABEL_RE.test(label) && !EXCLUDE_MENU_RE.test(label)) {
+      return btn;
+    }
+  }
+  return null;
+}
+
+function findCcButton(): HTMLElement | null {
+  const pressedButtons = document.querySelectorAll<HTMLElement>("button[aria-pressed][aria-label]");
+  for (const btn of pressedButtons) {
+    const label = btn.getAttribute("aria-label") ?? "";
+    if (CC_LABEL_RE.test(label) && !EXCLUDE_MENU_RE.test(label)) {
+      return btn;
+    }
+  }
+  return null;
+}
+
+function findCaptionRegion(): HTMLElement | null {
+  // Strictly require role="region" with Captions/Phụ đề ARIA label so Meet toasts are never captured
+  const regions = document.querySelectorAll<HTMLElement>("[role='region'][aria-label]");
+  for (const el of regions) {
+    const label = el.getAttribute("aria-label") ?? "";
+    if (CC_LABEL_RE.test(label)) {
+      return el;
+    }
+  }
+  return null;
+}
+
+function readMicMuted(btn: HTMLElement | null): boolean {
+  if (!btn) return true;
+  const dataMuted = btn.getAttribute("data-is-muted");
+  if (dataMuted === "true") return true;
+  if (dataMuted === "false") return false;
+  const label = btn.getAttribute("aria-label") ?? "";
+  if (MIC_MUTED_RE.test(label)) return true;
+  const pressed = btn.getAttribute("aria-pressed");
+  if (pressed === "true") return true;
+  return false;
+}
+
+function readCcEnabled(btn: HTMLElement | null): boolean {
+  if (!btn) return false;
+  const pressed = btn.getAttribute("aria-pressed");
+  if (pressed === "true") return true;
+  if (pressed === "false") return false;
+  const label = btn.getAttribute("aria-label") ?? "";
+  return CC_ON_RE.test(label);
+}
+
+function getSelfDisplayName(): string {
+  const selfEl = document.querySelector<HTMLElement>("[data-self-name]");
+  return (selfEl?.getAttribute("data-self-name") ?? "").trim().toLowerCase();
+}
+
+function isSelfCaption(speaker: string): boolean {
+  const norm = speaker.trim().toLowerCase();
+  if (norm && SELF_LABELS.has(norm)) {
+    return true;
+  }
+  const selfName = getSelfDisplayName();
+  if (selfName && norm && norm === selfName) {
+    return true;
+  }
+  if (vadSpeechActive || Date.now() - lastVadSpeechEndTs <= SELF_VAD_SUPPRESSION_MS) {
+    return true;
+  }
+  return false;
+}
+
+function extractLatestCaption(region: HTMLElement): { speaker: string; text: string } | null {
+  // Walk immediate caption blocks inside the scoped caption region
+  const blocks = Array.from(region.children).filter(
+    (child): child is HTMLElement => child instanceof HTMLElement && (child.textContent ?? "").trim().length > 0
+  );
+  const target = blocks.length > 0 ? blocks[blocks.length - 1] : region;
+  if (!target) return null;
+
+  const lines = (target.innerText || target.textContent || "")
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) return null;
+  if (lines.length === 1) {
+    return { speaker: "Partner", text: lines[0] ?? "" };
+  }
+  return {
+    speaker: lines[0] ?? "Partner",
+    text: lines.slice(1).join(" ").trim(),
+  };
+}
+
+function flushSettledOpponentCaption(): void {
+  if (!pendingSettleCaption) return;
+  const { speaker, text } = pendingSettleCaption;
+  const key = `${speaker}::${text}`;
+  pendingSettleCaption = null;
+  if (key === lastCommittedCaptionKey) return;
+  lastCommittedCaptionKey = key;
+
+  const finalMsg: ExtensionMsg = {
+    type: "CAPTION_UPDATE",
+    payload: {
+      speaker,
+      text,
+      isFinal: true,
+      ts: Date.now(),
+    },
+  };
+  chrome.runtime.sendMessage(finalMsg).catch(() => {});
+}
+
+function emitCaptionCoalesced(): void {
+  if (captionTimer !== null) return;
+  captionTimer = window.setTimeout(() => {
+    captionTimer = null;
+    if (captionRafId !== null) {
+      window.cancelAnimationFrame(captionRafId);
+    }
+    captionRafId = window.requestAnimationFrame(() => {
+      captionRafId = null;
+      if (!captionRegionEl || !captionRegionEl.isConnected) return;
+      const parsed = extractLatestCaption(captionRegionEl);
+      if (!parsed || !parsed.text) return;
+      if (isSelfCaption(parsed.speaker)) return;
+
+      const dedupKey = `${parsed.speaker}::${parsed.text}`;
+      if (dedupKey === lastEmittedCaptionKey) return;
+      lastEmittedCaptionKey = dedupKey;
+
+      // Flush prior speaker's unsettled caption immediately on speaker switch
+      if (pendingSettleCaption && pendingSettleCaption.speaker !== parsed.speaker) {
+        if (captionSettleTimer !== null) {
+          window.clearTimeout(captionSettleTimer);
+          captionSettleTimer = null;
+        }
+        flushSettledOpponentCaption();
+      }
+
+      const liveMsg: ExtensionMsg = {
+        type: "CAPTION_UPDATE",
+        payload: {
+          speaker: parsed.speaker,
+          text: parsed.text,
+          isFinal: false,
+          ts: Date.now(),
+        },
+      };
+      chrome.runtime.sendMessage(liveMsg).catch(() => {});
+
+      // Commit final opponent turn after 950ms stability (avoids duplicate multi-sentence turns)
+      pendingSettleCaption = parsed;
+      if (captionSettleTimer !== null) {
+        window.clearTimeout(captionSettleTimer);
+      }
+      captionSettleTimer = window.setTimeout(() => {
+        captionSettleTimer = null;
+        flushSettledOpponentCaption();
+      }, CAPTION_FINAL_SETTLE_MS);
+    });
+  }, CAPTION_COALESCE_MS);
+}
+
+function emitMeetState(force = false): void {
+  const inMeeting = isInActiveMeeting();
+  const micMuted = readMicMuted(micButtonEl);
+  const ccEnabled = readCcEnabled(ccButtonEl);
+
+  if (ccEnabled && (!captionRegionEl || !captionRegionEl.isConnected)) {
+    if (ccActiveSinceTs === null) {
+      ccActiveSinceTs = Date.now();
+    }
+  } else {
+    ccActiveSinceTs = null;
+  }
+
+  const domDrift =
+    ccEnabled &&
+    ccActiveSinceTs !== null &&
+    Date.now() - ccActiveSinceTs >= DOM_DRIFT_THRESHOLD_MS;
+
+  const sig = `${inMeeting}|${micMuted}|${ccEnabled}|${domDrift}`;
+  if (!force && sig === lastStateSignature) return;
+  lastStateSignature = sig;
+
+  const msg: ExtensionMsg = {
+    type: "MEET_STATE",
+    payload: {
+      inMeeting,
+      micMuted,
+      ccEnabled,
+      domDrift,
+    },
+  };
+  chrome.runtime.sendMessage(msg).catch(() => {
+    /* ignore */
+  });
+}
+
+function attachScopedObservers(): void {
+  // 1. Mic button observer (attributes only, subtree: false)
+  if (!micButtonEl || !micButtonEl.isConnected) {
+    micObserver?.disconnect();
+    micButtonEl = findMicButton();
+    if (micButtonEl) {
+      micObserver = new MutationObserver(() => emitMeetState());
+      micObserver.observe(micButtonEl, {
+        attributes: true,
+        attributeFilter: ["aria-pressed", "data-is-muted", "aria-label"],
+        subtree: false,
+      });
+    }
+  }
+
+  // 2. CC button observer (attributes only, subtree: false)
+  if (!ccButtonEl || !ccButtonEl.isConnected) {
+    ccObserver?.disconnect();
+    ccButtonEl = findCcButton();
+    if (ccButtonEl) {
+      ccObserver = new MutationObserver(() => {
+        attachScopedObservers();
+        emitMeetState();
+      });
+      ccObserver.observe(ccButtonEl, {
+        attributes: true,
+        attributeFilter: ["aria-pressed", "aria-label"],
+        subtree: false,
+      });
+    }
+  }
+
+  // 3. Caption region observer: only scan when CC is actually enabled (saves idle DOM work)
+  const ccEnabled = readCcEnabled(ccButtonEl);
+  if (ccEnabled && (!captionRegionEl || !captionRegionEl.isConnected)) {
+    captionObserver?.disconnect();
+    captionRegionEl = findCaptionRegion();
+    if (captionRegionEl) {
+      captionObserver = new MutationObserver(() => emitCaptionCoalesced());
+      captionObserver.observe(captionRegionEl, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: false,
+      });
+    }
+  }
+
+  emitMeetState();
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest("[contenteditable='true'], [role='textbox']"));
+}
+
+// Capture-phase 1/2/3 key relay (FR-11): protects Meet chat & never binds Space/Esc
+window.addEventListener(
+  "keydown",
+  (event: KeyboardEvent) => {
+    if (!branchesVisible) return;
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "1" && event.key !== "2" && event.key !== "3") return;
+    if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    const branchIndex = Number(event.key) as 1 | 2 | 3;
+    const msg: ExtensionMsg = {
+      type: "KEY_RELAY",
+      payload: { branchIndex, source: "meet_keydown" },
+    };
+    chrome.runtime.sendMessage(msg).catch(() => {
+      /* ignore */
+    });
+  },
+  { capture: true }
+);
+
+chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg) => {
+  if (rawMsg.type === "BRANCHES_VISIBLE") {
+    branchesVisible = rawMsg.payload.visible;
+  } else if (rawMsg.type === "VAD_SPEECH_START") {
+    vadSpeechActive = true;
+  } else if (rawMsg.type === "VAD_SPEECH_END") {
+    vadSpeechActive = false;
+    lastVadSpeechEndTs = rawMsg.payload.ts;
+  } else if (rawMsg.type === "QUERY_MEET_STATE") {
+    attachScopedObservers();
+    emitMeetState(true);
+  }
+});
+
+// Lightweight discovery heartbeat (1.5s) to re-attach scoped nodes if Meet re-renders controls
+attachScopedObservers();
+window.setInterval(attachScopedObservers, 1500);

@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "Fluencieer — Live Meeting Teleprompter",
+  "version": "0.1.0",
+  "description": "Quiet peripheral-vision English teleprompter docked in Chrome Side Panel for Google Meet.",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "sidePanel",
+    "tabs",
+    "activeTab",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://meet.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open Fluencieer Side Panel"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["content-meet.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "lock-branch-1": {
+      "suggested_key": {
+        "default": "Alt+1"
+      },
+      "description": "Lock teleprompter branch 1"
+    },
+    "lock-branch-2": {
+      "suggested_key": {
+        "default": "Alt+2"
+      },
+      "description": "Lock teleprompter branch 2"
+    },
+    "lock-branch-3": {
+      "suggested_key": {
+        "default": "Alt+3"
+      },
+      "description": "Lock teleprompter branch 3"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  }
+}

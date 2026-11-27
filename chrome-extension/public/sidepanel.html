@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fluencieer</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div id="app" class="shell" data-view="setup">
+    <!-- Clean minimal header (no technical telemetry) -->
+    <header class="header">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">Fluencieer</span>
+      </div>
+      <div class="header-actions">
+        <button id="btn-rebind" class="btn-chip hidden" type="button" title="Gắn sang tab Google Meet đang mở">
+          Đổi tab Meet
+        </button>
+        <button id="btn-mic-pill" class="mic-pill" type="button" data-state="off" aria-live="polite">
+          <span class="mic-dot" aria-hidden="true"></span>
+          <span id="mic-pill-label">Mic tắt</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Non-blocking banners (Degraded Mode / DOM Drift) -->
+    <div id="banner-degraded" class="banner banner-err hidden" role="alert">
+      <span id="banner-degraded-text">Mất kết nối Local Server — đang ở chế độ giới hạn.</span>
+      <button id="btn-retry-ws" class="btn-inline" type="button">Thử lại</button>
+    </div>
+    <div id="banner-dom-drift" class="banner banner-warn hidden" role="status">
+      <span id="banner-dom-drift-text">Chưa thấy phụ đề tiếng Anh (CC) trên Google Meet.</span>
+    </div>
+
+    <!-- VIEW 1: Pre-Meeting Setup Gate (Step 1) -->
+    <main id="view-setup" class="view-pane">
+      <section class="card">
+        <div class="card-title">Kiểm tra trước cuộc họp</div>
+        <div class="gate-grid">
+          <div id="gate-meet" class="gate-pill" data-ok="false">Google Meet</div>
+          <div id="gate-cc" class="gate-pill" data-ok="false">Phụ đề CC (EN)</div>
+          <div id="gate-mic" class="gate-pill" data-ok="false">Quyền Mic</div>
+          <div id="gate-server" class="gate-pill" data-ok="false">Local Server</div>
+        </div>
+        <div class="tip-soft">
+          Mẹo: Dùng tai nghe giúp tách giọng nói rõ hơn và tránh vọng loa.
+        </div>
+        <div class="row-actions">
+          <button id="btn-grant-mic" class="btn-secondary" type="button">Cấp quyền Mic</button>
+          <button id="btn-start-live" class="btn-primary" type="button" disabled>Vào chế độ Live</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">Kết nối Local Server (Mã 6 ký tự)</div>
+        <div class="pair-row">
+          <input
+            id="input-pair-code"
+            class="input-mono"
+            type="text"
+            maxlength="7"
+            placeholder="ABC-123"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Mã ghép nối 6 ký tự"
+          />
+          <button id="btn-pair-connect" class="btn-primary" type="button">Kết nối</button>
+        </div>
+        <div id="pair-status" class="helper-text">Mở ứng dụng Fluencieer Local Server để lấy mã 6 ký tự.</div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">Ngữ cảnh cuộc họp (.txt / .md / ghi chú)</div>
+        <div class="row-actions">
+          <label class="btn-secondary file-label">
+            Tải file .txt/.md
+            <input id="input-notes-file" type="file" accept=".txt,.md,text/plain,text/markdown" hidden />
+          </label>
+          <button id="btn-apply-notes" class="btn-secondary" type="button">Áp dụng ngữ cảnh</button>
+        </div>
+        <textarea
+          id="input-notes-text"
+          class="notes-area"
+          rows="3"
+          placeholder="Dán tóm tắt ticket, tên dự án, hoặc ghi chú cuộc họp..."
+        ></textarea>
+        <div id="vocab-chips" class="chips-wrap" aria-label="Từ vựng cuộc họp"></div>
+      </section>
+    </main>
+
+    <!-- VIEW 2: Live Teleprompter (States 2-6, <= 560px) -->
+    <main id="view-live" class="view-pane hidden">
+      <!-- Collapsed context bar -->
+      <div class="live-topbar">
+        <button id="btn-back-setup" class="btn-text" type="button">← Ngữ cảnh &amp; Từ vựng</button>
+        <button id="btn-toggle-vi" class="btn-chip" type="button" aria-pressed="true">Dịch VI: Bật</button>
+      </div>
+
+      <!-- Opponent Caption Card (collapses to 1-line EN during Speaking Pause) -->
+      <section id="card-opponent" class="card opponent-card" data-collapsed="false">
+        <div class="opponent-meta">
+          <span id="opponent-speaker" class="speaker-label">Đối phương</span>
+        </div>
+        <p id="opponent-en" class="opponent-en">Chờ phụ đề tiếng Anh từ Google Meet...</p>
+        <p id="opponent-vi" class="opponent-vi hidden"></p>
+      </section>
+
+      <!-- Listening calm empty state -->
+      <section id="card-listening" class="card calm-card">
+        <div class="calm-title">Đối phương đang nói</div>
+        <div class="calm-sub">Nhánh gợi ý sẽ tự hiện khi bạn nói và ngừng nhẹ 0.3 giây.</div>
+      </section>
+
+      <!-- Active Speaking Script + 1-3 Branch Rail -->
+      <section id="card-teleprompter" class="card teleprompter-card hidden">
+        <div class="script-box">
+          <span id="script-prefix" class="script-prefix"></span>
+          <span id="script-locked" class="script-locked hidden"></span>
+        </div>
+
+        <div id="branch-rail" class="branch-rail" data-dimmed="false">
+          <button id="branch-row-1" class="branch-row hidden" type="button" data-branch-id="1">
+            <span class="keycap">1</span>
+            <span class="branch-body">
+              <span id="branch-en-1" class="branch-en"></span>
+              <span id="branch-gloss-1" class="branch-gloss"></span>
+            </span>
+          </button>
+
+          <button id="branch-row-2" class="branch-row hidden" type="button" data-branch-id="2">
+            <span class="keycap">2</span>
+            <span class="branch-body">
+              <span id="branch-en-2" class="branch-en"></span>
+              <span id="branch-gloss-2" class="branch-gloss"></span>
+            </span>
+          </button>
+
+          <button id="branch-row-3" class="branch-row hidden" type="button" data-branch-id="3">
+            <span class="keycap">3</span>
+            <span class="branch-body">
+              <span id="branch-en-3" class="branch-en"></span>
+              <span id="branch-gloss-3" class="branch-gloss"></span>
+            </span>
+          </button>
+        </div>
+
+        <div id="branch-footer-hint" class="footer-hint hidden"></div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
