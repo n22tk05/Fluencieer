@@ -36,3 +36,5 @@ Makefile
 *.log
 docs
 /plans
+.venv
+.pytest_cache
