@@ -60,6 +60,26 @@ def normalize_tokens(text: str) -> list[str]:
     return tokens
 
 
+def _split_raw_at_token_count(cleaned: str, token_count: int) -> tuple[str, str]:
+    """Split raw whitespace text at exact normalized-token count so standalone punctuation
+    (e.g. '-', '—') never shifts word indices."""
+    raw_words = cleaned.split()
+    if token_count <= 0:
+        return "", cleaned.strip()
+    seen = 0
+    split_idx = len(raw_words)
+    for idx, raw in enumerate(raw_words):
+        norm = _TOKEN_CLEAN_RE.sub("", raw.lower()).strip("-'")
+        if norm:
+            seen += 1
+            if seen == token_count:
+                split_idx = idx + 1
+                break
+    head = " ".join(raw_words[:split_idx]).strip()
+    tail = " ".join(raw_words[split_idx:]).strip()
+    return head, tail
+
+
 def _phonetic_key(word: str) -> str:
     out = word.lower()
     for src, dst in _PHONETIC_SUBS:
@@ -203,8 +223,9 @@ class TranscriptAligner:
         if not preserve_lock:
             self._clear_lock()
 
-    def lock_branch_manual(self, branch_id: int, branch_text: str, spoken_prefix: str) -> None:
-        """Register a manual `1/2/3` lock so late STT echo is consumed cleanly without duplication."""
+    def lock_branch_manual(self, branch_id: int, branch_text: str, spoken_prefix: str) -> int:
+        """Register a manual `1/2/3` lock and immediately advance `turn_epoch` (FR-11)."""
+        self._turn_epoch += 1
         self._locked_branch_id = branch_id
         self._locked_branch_text = branch_text.strip()
         self._locked_branch_tokens = normalize_tokens(branch_text)
@@ -213,6 +234,7 @@ class TranscriptAligner:
         self._active_branches.clear()
         if spoken_prefix.strip():
             self._committed_stt_prefix = spoken_prefix.strip()
+        return self._turn_epoch
 
     def process_stt_snapshot(self, full_stt_text: str, *, is_final: bool) -> AlignmentUpdate:
         """Align incoming Gemini Live STT snapshot against active/locked branches."""
@@ -241,6 +263,8 @@ class TranscriptAligner:
                 threshold = VOICE_LOCK_THRESHOLD if len(target) >= 4 else 0.99
                 if sim >= threshold:
                     matched_count = idx + 1
+                else:
+                    break
 
             self._consumed_index = max(self._consumed_index, matched_count)
 
@@ -251,12 +275,10 @@ class TranscriptAligner:
                 len(new_tokens) > locked_len and matched_count >= locked_len
             ) or len(new_tokens) >= locked_len + 2
             if finished_with_extra:
-                raw_words = cleaned.split()
-                extra_start = min(len(raw_words), self._prefix_tokens_at_lock + locked_len)
-                extra_raw = " ".join(raw_words[extra_start:]).strip()
+                next_lock_offset = self._prefix_tokens_at_lock + locked_len
+                _, extra_raw = _split_raw_at_token_count(cleaned, next_lock_offset)
                 base_continuous = self._format_locked_display()
                 continuous = f"{base_continuous} {extra_raw}".strip() if extra_raw else base_continuous
-                next_lock_offset = self._prefix_tokens_at_lock + locked_len
                 self._clear_lock()
                 # Preserve the corrected locked phrase so later raw STT deltas never revert it
                 self._base_script_at_offer = base_continuous
@@ -323,7 +345,7 @@ class TranscriptAligner:
                 prefix_only = (
                     self._base_script_at_offer
                     if self._base_script_at_offer
-                    else " ".join(cleaned.split()[: self._prefix_tokens_at_offer]).strip()
+                    else _split_raw_at_token_count(cleaned, self._prefix_tokens_at_offer)[0]
                 )
                 self._committed_stt_prefix = prefix_only
                 self._locked_branch_id = bid
@@ -387,10 +409,7 @@ class TranscriptAligner:
         """Preserve any previously corrected locked prefix while appending new trailing STT words."""
         if not self._base_script_at_offer or self._prefix_tokens_at_offer <= 0:
             return cleaned
-        raw_words = cleaned.split()
-        if len(raw_words) <= self._prefix_tokens_at_offer:
-            return self._base_script_at_offer
-        tail_raw = " ".join(raw_words[self._prefix_tokens_at_offer :]).strip()
+        _, tail_raw = _split_raw_at_token_count(cleaned, self._prefix_tokens_at_offer)
         return f"{self._base_script_at_offer} {tail_raw}".strip() if tail_raw else self._base_script_at_offer
 
     def _best_branch_word_overlap(self, spoken_tokens: list[str]) -> float:

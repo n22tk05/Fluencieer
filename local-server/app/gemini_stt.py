@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from difflib import SequenceMatcher
 import json
 import os
 import re
@@ -99,8 +100,15 @@ def build_gemini_live_setup(
     }
 
 
+_NORM_WORD_RE = re.compile(r"[a-z0-9']+")
+
+
+def _norm_words(text: str) -> list[str]:
+    return _NORM_WORD_RE.findall(text.lower())
+
+
 def _merge_latest_snapshot(committed: str, incoming: str) -> str:
-    """Merge incoming Gemini Live snapshot with committed text without duplicating overlaps."""
+    """Merge incoming Gemini Live snapshot with committed text without duplicating revisions/overlaps."""
     inc = re.sub(r"\s+", " ", incoming).strip()
     if not inc:
         return committed
@@ -116,13 +124,40 @@ def _merge_latest_snapshot(committed: str, incoming: str) -> str:
     if comm_low.endswith(inc_low):
         return committed
 
-    # Check word-level suffix/prefix overlap (handles rolling snapshots)
+    comm_norm = _norm_words(committed)
+    inc_norm = _norm_words(inc)
+    if not comm_norm:
+        return inc
+    if not inc_norm:
+        return committed
+
+    # 1. Revised cumulative snapshot: Gemini tweaked punctuation or 1-2 earlier words in the same turn
+    if len(inc_norm) >= len(comm_norm):
+        prefix_ratio = SequenceMatcher(None, comm_norm, inc_norm[: len(comm_norm)]).ratio()
+        if prefix_ratio >= 0.80:
+            return inc
+
+    # 2. Stale/shorter snapshot already contained inside committed turn
+    if len(inc_norm) < len(comm_norm):
+        if SequenceMatcher(None, comm_norm[: len(inc_norm)], inc_norm).ratio() >= 0.85:
+            return committed
+        if SequenceMatcher(None, comm_norm[-len(inc_norm) :], inc_norm).ratio() >= 0.85:
+            return committed
+
+    # 3. Word-level suffix/prefix overlap (punctuation-insensitive, handles rolling snapshots)
     comm_words = committed.split()
     inc_words = inc.split()
-    max_ov = min(len(comm_words), len(inc_words), 8)
+    max_ov = min(len(comm_norm), len(inc_norm), 10)
     for k in range(max_ov, 0, -1):
-        if [w.lower() for w in comm_words[-k:]] == [w.lower() for w in inc_words[:k]]:
-            return " ".join(comm_words + inc_words[k:])
+        if comm_norm[-k:] == inc_norm[:k]:
+            # Advance inc_words past the k matched normalized tokens
+            skipped = 0
+            inc_idx = 0
+            while inc_idx < len(inc_words) and skipped < k:
+                skipped += len(_norm_words(inc_words[inc_idx]))
+                inc_idx += 1
+            return " ".join(comm_words + inc_words[inc_idx:])
+
     return f"{committed} {inc}"
 
 
@@ -178,6 +213,8 @@ class GeminiLiveSttProxy:
         self._primary_ws: Any | None = None
         self._primary_recv_task: asyncio.Task[None] | None = None
         self._rotation_task: asyncio.Task[None] | None = None
+        self._drain_tasks: set[asyncio.Task[None]] = set()
+        self._ignore_until_pcm: bool = False
         self._tx_chunks_window: int = 0
         self._tx_bytes_window: int = 0
         self._tx_log_ts: float = time.monotonic()
@@ -259,18 +296,25 @@ class GeminiLiveSttProxy:
         return True
 
     async def stop(self) -> None:
-        """Send `audioStreamEnd`, close sockets, and cancel background timers cleanly."""
+        """Send `audioStreamEnd`, close sockets, and cancel background timers cleanly (< 1s SLA)."""
         self._running = False
-        for task in (self._rotation_task, self._vocab_swap_task, self._reconnect_task):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+        self._degraded = False
+        tasks_to_cancel: list[asyncio.Task[None]] = [
+            t
+            for t in (self._rotation_task, self._vocab_swap_task, self._reconnect_task, *self._drain_tasks)
+            if t is not None and not t.done()
+        ]
+        for task in tasks_to_cancel:
+            task.cancel()
+        for task in tasks_to_cancel:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         self._rotation_task = None
         self._vocab_swap_task = None
         self._reconnect_task = None
+        self._drain_tasks.clear()
 
         async with self._swap_lock:
             ws = self._primary_ws
@@ -282,16 +326,18 @@ class GeminiLiveSttProxy:
         self.reset_turn_snapshot()
         self._pcm_buffer.clear()
 
-    def reset_turn_snapshot(self) -> None:
+    def reset_turn_snapshot(self, *, suppress_until_audio: bool = False) -> None:
         """Reset turn-level deduplication state on turn end / teardown."""
         self._committed_turn = ""
         self._latest_interim = ""
         self._first_interim_emitted = False
+        self._ignore_until_pcm = suppress_until_audio
 
     async def send_pcm_chunk(self, pcm_bytes: bytes) -> None:
-        """Buffer 20ms PCM16 frames into 200ms batches and stream to the active primary socket."""
+        """Buffer 20ms PCM16 frames into 100ms batches and stream to the active primary socket."""
         if not self._running or not pcm_bytes:
             return
+        self._ignore_until_pcm = False
         self._pcm_buffer.extend(pcm_bytes)
         if len(self._pcm_buffer) > MAX_PENDING_PCM_BYTES:
             # Drop oldest audio beyond 2s cap when socket is still connecting/degraded
@@ -371,10 +417,12 @@ class GeminiLiveSttProxy:
                 swap_ms=swap_ms,
             )
             # Drain old socket briefly in background after audioStreamEnd so trailing syllables arrive
-            asyncio.create_task(
+            drain_task = asyncio.create_task(
                 self._graceful_close_socket(old_ws, old_recv, drain_s=0.35),
                 name="gemini-stt-drain-old",
             )
+            self._drain_tasks.add(drain_task)
+            drain_task.add_done_callback(self._drain_tasks.discard)
             if reason == "SCHEDULED_ROTATION":
                 self._arm_rotation_timer()
             return True
@@ -468,14 +516,20 @@ class GeminiLiveSttProxy:
             if not setup_future.done():
                 setup_future.set_exception(exc)
             code = getattr(exc.rcvd, "code", None) if exc.rcvd else None
-            reason = getattr(exc.rcvd, "reason", "") if exc.rcvd else ""
+            reason = str(getattr(exc.rcvd, "reason", "") or "") if exc.rcvd else ""
             log_event(
                 "STREAM/STT",
                 "Gemini Live WSS closed",
                 close_code=code,
                 reason=reason or "none",
             )
-            err_code = "STT_RATE_LIMITED_429" if code == 1008 else "STT_WS_CLOSED"
+            low_reason = reason.lower()
+            if code == 1008 and any(k in low_reason for k in ("429", "quota", "rate", "resource_exhausted")):
+                err_code = "STT_RATE_LIMITED_429"
+            elif code == 1008 and any(k in low_reason for k in ("api key", "invalid", "permission", "unauth")):
+                err_code = "STT_AUTH_INVALID"
+            else:
+                err_code = "STT_WS_CLOSED"
             await self._handle_socket_drop(ws, err_code)
         except asyncio.CancelledError:
             if not setup_future.done():
@@ -487,6 +541,8 @@ class GeminiLiveSttProxy:
             await self._handle_socket_drop(ws, "STT_RECV_ERROR")
 
     async def _handle_transcript_fragment(self, raw_text: str, *, is_final: bool) -> None:
+        if self._ignore_until_pcm:
+            return
         cleaned = re.sub(r"\s+", " ", raw_text).strip()
         if not cleaned:
             return
@@ -546,13 +602,16 @@ class GeminiLiveSttProxy:
     ) -> None:
         if ws is not None:
             try:
-                await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                await asyncio.wait_for(
+                    ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}})),
+                    timeout=0.45,
+                )
             except Exception:
                 pass
             if drain_s > 0:
                 await asyncio.sleep(drain_s)
             try:
-                await ws.close()
+                await asyncio.wait_for(ws.close(), timeout=0.45)
             except Exception:
                 pass
         if recv_task is not None and not recv_task.done():
@@ -608,10 +667,17 @@ class GeminiLiveSttProxy:
 
     async def _reconnect_loop(self) -> None:
         try:
-            for attempt, delay in enumerate(self.RECONNECT_DELAYS_S, start=1):
+            attempt = 0
+            while self._running:
+                delay = (
+                    self.RECONNECT_DELAYS_S[attempt]
+                    if attempt < len(self.RECONNECT_DELAYS_S)
+                    else 30.0
+                )
+                attempt += 1
+                await asyncio.sleep(delay)
                 if not self._running:
                     return
-                await asyncio.sleep(delay)
                 api_key = self._get_api_key()
                 if not api_key:
                     continue
@@ -626,6 +692,9 @@ class GeminiLiveSttProxy:
                     continue
 
                 async with self._swap_lock:
+                    if not self._running:
+                        await self._graceful_close_socket(ws, recv_task, drain_s=0.0)
+                        return
                     self._primary_ws = ws
                     self._primary_recv_task = recv_task
                     self._last_swap_ts = time.monotonic()

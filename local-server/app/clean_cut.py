@@ -22,9 +22,9 @@ DANGLING_ENDINGS: frozenset[str] = frozenset(
         "is", "are", "was", "were", "be", "been", "being", "will", "can", "could", "would", "should",
         "have", "has", "had", "do", "does", "did",
         "ensure", "ensuring", "allow", "allowing", "adjusting", "causing", "prepare",
-        "update", "send", "support", "consider", "considering", "provide", "providing",
-        "include", "including", "require", "requiring", "check", "verify", "confirm",
-        "enjoyed", "sticky", "left", "outdoor", "lower", "final", "new", "other", "more",
+        "send", "consider", "considering", "provide", "providing",
+        "include", "including", "require", "requiring", "verify", "confirm",
+        "new", "other", "more",
     }
 )
 

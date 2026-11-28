@@ -77,3 +77,27 @@ def test_vocab_extractor_runs_fast_and_extracts_tickets_and_acronyms() -> None:
     assert "pgbouncer" in vocab_lower
     assert "vpc" in vocab_lower
     assert estimate_tokens(res.summary) <= 200
+
+
+def test_completed_sentences_auto_promote_to_sliding_window_without_duplication() -> None:
+    ctx = ContextManager()
+    ctx.add_opponent_turn("Can you walk us through our sprint progress?")
+
+    full_monologue = (
+        "Let me share a quick update on our sprint progress. "
+        "We finished profiling the local inference pipeline and"
+    )
+    ctx.set_active_user_utterance(full_monologue)
+    prompt = ctx.build_completion_prompt(full_monologue)
+
+    # Completed sentence #1 promoted into Sliding Window as `Me: ...` (exact once)
+    assert prompt.count("Let me share a quick update on our sprint progress.") == 1
+    assert "Me: Let me share a quick update on our sprint progress." in prompt
+    # Only the latest unfinished clause stays after `<|im_start|>assistant\n`
+    assistant_tail = prompt.split("<|im_start|>assistant\n")[-1]
+    assert assistant_tail == "We finished profiling the local inference pipeline and"
+
+    # Committing the full turn at turn.end must NOT duplicate sentence #1
+    ctx.commit_user_turn(full_monologue + " cut latency to 110ms.")
+    user_turns = [t.text for t in ctx._turns if t.role == "user"]
+    assert user_turns.count("Let me share a quick update on our sprint progress.") == 1

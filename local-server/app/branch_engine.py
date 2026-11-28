@@ -47,6 +47,10 @@ from app.runtime_log import log_event
 FACT_LOCK_THRESHOLD = 0.68
 CONFIDENCE_FLOOR_ABS = 0.05
 CONFIDENCE_FLOOR_REL = 0.15
+LOW_PROB_TRIGGER = 0.15
+LOW_PROB_FLOOR_ABS = 0.008
+LOW_PROB_FLOOR_REL = 0.25
+STARTER_N_PROBS = 32
 DEFAULT_N_PREDICT = 11
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
 # Allow English words, numbers, percentages, currencies, and alphanumeric ticket IDs (UI-104, OAuth2, Q3, $500, 20%)
@@ -309,14 +313,26 @@ class BranchEngine:
                 ):
                     cleaned_branches.append(phrase)
         else:
-            # DIVERGENT MODE with Confidence Floor (1..3 parallel slots)
+            # DIVERGENT MODE with adaptive Confidence Floor (1..3 parallel slots)
+            # When top1_prob < 0.15 (open-ended high-entropy turn), switch to relative floor
+            # + conservative temperatures (0.15/0.22/0.28) to stay grounded without returning 0 branches.
+            low_prob_mode = top1_prob < LOW_PROB_TRIGGER
+            if low_prob_mode:
+                mode_tag = f"DIVERGENT-LOWP(p1={int(top1_prob * 100)}%)"
+                abs_floor = LOW_PROB_FLOOR_ABS
+                rel_floor = LOW_PROB_FLOOR_REL
+                temps = (0.15, 0.22, 0.28)
+            else:
+                abs_floor = CONFIDENCE_FLOOR_ABS
+                rel_floor = CONFIDENCE_FLOOR_REL
+                temps = (0.20, 0.30, 0.35)
+
             qualified: list[tuple[str, float]] = [starters_with_probs[0]]
             for tok, prob in starters_with_probs[1:]:
-                if prob >= CONFIDENCE_FLOOR_ABS and prob >= (top1_prob * CONFIDENCE_FLOOR_REL):
+                if prob >= abs_floor and prob >= (top1_prob * rel_floor):
                     qualified.append((tok, prob))
 
             active = qualified[: min(3, self._num_slots)]
-            temps = (0.20, 0.30, 0.35)
             raw_results = await asyncio.gather(
                 *(
                     self._stream_completion(
@@ -336,18 +352,28 @@ class BranchEngine:
                 if phrase:
                     cleaned_branches.append(phrase)
 
-            # Pairwise overlap (>65%) or repeat-bug replacement using qualified #4/#5
+            # Pairwise overlap (>65%) or repeat-bug replacement using qualified #4/#5;
+            # if no distinct replacement exists, DROP the duplicate branch instead of keeping overlap=1.00 twins!
             extra_idx = len(active)
             for i in range(1, len(cleaned_branches)):
-                need_replace = has_word_repeat_bug(cleaned_branches[i])
+                cand = cleaned_branches[i]
+                if not cand:
+                    continue
+                need_replace = has_word_repeat_bug(cand)
                 if not need_replace:
-                    si = content_word_set(cleaned_branches[i])
+                    si = content_word_set(cand)
                     for j in range(i):
+                        if not cleaned_branches[j]:
+                            continue
                         sj = content_word_set(cleaned_branches[j])
                         if si and sj and (len(si & sj) / min(len(si), len(sj))) > 0.65:
                             need_replace = True
                             break
-                if need_replace and extra_idx < len(qualified):
+                if not need_replace:
+                    continue
+
+                replaced = False
+                while extra_idx < len(qualified):
                     alt_tok = qualified[extra_idx][0]
                     extra_idx += 1
                     alt_res = await self._stream_completion(
@@ -360,8 +386,24 @@ class BranchEngine:
                         on_partial=on_partial,
                     )
                     alt_phrase = clean_cut_branch(alt_tok + alt_res["raw_text"], alt_res["hit_limit"])
-                    if alt_phrase and not has_word_repeat_bug(alt_phrase):
+                    if not alt_phrase or has_word_repeat_bug(alt_phrase):
+                        continue
+                    sa = content_word_set(alt_phrase)
+                    dup_alt = any(
+                        cleaned_branches[j]
+                        and sa
+                        and (sj := content_word_set(cleaned_branches[j]))
+                        and (len(sa & sj) / min(len(sa), len(sj))) > 0.65
+                        for j in range(i)
+                    )
+                    if not dup_alt:
                         cleaned_branches[i] = alt_phrase
+                        replaced = True
+                        break
+                if not replaced:
+                    cleaned_branches[i] = ""
+
+            cleaned_branches = [b for b in cleaned_branches if b]
 
         cleaned_branches = dedup_article_stripped(cleaned_branches)
         decode_ms = round((time.perf_counter() - t_decode0) * 1000.0, 2)
@@ -382,6 +424,32 @@ class BranchEngine:
                     speak_reason=sp_reason,
                 )
             )
+
+        # Grounded Free-Decode Fallback: if every starter branch was filtered out, run 1 conservative
+        # low-temp (0.15) unconstrained continuation anchored strictly to current prompt & context.
+        if not options:
+            fb_res = await self._stream_completion(
+                prompt=prompt,
+                slot_id=0,
+                temperature=0.15,
+                prefix_text="",
+                request_id=request_id,
+                branch_idx=0,
+                on_partial=on_partial,
+            )
+            fb_phrase = clean_cut_branch(fb_res["raw_text"], fb_res["hit_limit"])
+            ok_fb, _ = is_speakable(fb_phrase, allow_single_fact=False) if fb_phrase else (False, "empty")
+            if fb_phrase and ok_fb and not contains_cjk(fb_phrase):
+                mode_tag = f"{mode_tag}+FALLBACK"
+                options.append(
+                    BranchOption(
+                        id=1,
+                        en=fb_phrase,
+                        gloss=self._gloss.lookup(fb_phrase),
+                        speakable=True,
+                        speak_reason="grounded_fallback",
+                    )
+                )
 
         self._diagnostics.record(
             "BRANCH_GEN_OK",
@@ -425,7 +493,7 @@ class BranchEngine:
             json={
                 "prompt": prompt,
                 "n_predict": 1,
-                "n_probs": 20,
+                "n_probs": STARTER_N_PROBS,
                 "temperature": 0.2,
                 "stream": False,
                 "cache_prompt": True,

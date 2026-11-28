@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 _STRIP_PUNCT = ".,!?;:\"'()[]{}"
-_FALLBACK_GLOSS = "cụm tiếp nối tự nhiên"
+_FALLBACK_GLOSS = ""
 
 
 def _normalize_word(word: str) -> str:

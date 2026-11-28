@@ -36,7 +36,7 @@ async def test_branch_engine_parallel_fact_locking_and_3slot_prefill() -> None:
         if body.get("n_predict") == 0:
             prefilled_slots.append(body["id_slot"])
             return httpx.Response(200, json={"content": ""})
-        if body.get("n_probs") == 20:
+        if body.get("n_probs", 0) > 0:
             # High top1 prob (>= 0.68) triggers parallel Fact-Locking
             return httpx.Response(
                 200,
@@ -92,7 +92,7 @@ async def test_branch_engine_parallel_fact_locking_and_3slot_prefill() -> None:
 async def test_branch_engine_divergent_confidence_floor_drops_junk() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        if body.get("n_probs") == 20:
+        if body.get("n_probs", 0) > 0:
             return httpx.Response(
                 200,
                 json={
@@ -189,7 +189,7 @@ async def test_context_prompt_and_branch_engine_have_no_double_space_and_block_c
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         seen_prompts.append(body["prompt"])
-        if body.get("n_probs") == 20:
+        if body.get("n_probs", 0) > 0:
             return httpx.Response(
                 200,
                 json={
@@ -282,3 +282,91 @@ async def test_ws_pause_trigger_is_preempted_concurrently_by_branch_lock() -> No
     finally:
         gate.set()
         await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_low_prob_relative_floor_and_grounded_fallback() -> None:
+    """When top1_prob < 0.15 (open-ended turn), keep 2-3 relative branches at conservative temps;
+    if all starter branches get filtered out, run 1 grounded low-temp free-decode fallback."""
+    temps_seen: list[float] = []
+
+    def handler_lowp(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("n_probs", 0) > 0:
+            return httpx.Response(
+                200,
+                json={
+                    "content": " for",
+                    "completion_probabilities": [
+                        {
+                            "top_logprobs": [
+                                {"token": " for", "prob": 0.06},
+                                {"token": " about", "prob": 0.04},
+                                {"token": " regarding", "prob": 0.025},
+                                {"token": " xyz", "prob": 0.004},  # below 0.008 sanity floor -> dropped
+                            ]
+                        }
+                    ],
+                },
+            )
+        temps_seen.append(float(body["temperature"]))
+        if body["prompt"].endswith(" for"):
+            return httpx.Response(200, content=_sse_body([" your", " help", " today."]))
+        if body["prompt"].endswith(" about"):
+            return httpx.Response(200, content=_sse_body([" the", " release", " plan."]))
+        return httpx.Response(200, content=_sse_body([" the", " Safari", " fix."]))
+
+    diag = DiagnosticsBuffer()
+    trie = GlossTrie({"safari": "trình duyệt Safari"})
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8081", transport=httpx.MockTransport(handler_lowp)
+    ) as client:
+        engine = BranchEngine(lambda: client, trie, diag, num_slots=3)
+        res = await engine.generate_branches(
+            request_id="req-lowp",
+            prompt="prompt",
+            spoken_prefix="thank you",
+        )
+
+    assert res.mode == "DIVERGENT-LOWP(p1=6%)"
+    assert len(res.branches) == 3
+    assert all(t <= 0.28 for t in temps_seen)
+
+    # Case 2: All starter branches fail filter -> grounded low-temp free-decode fallback rescues UI
+    call_count = 0
+
+    def handler_fallback(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("n_probs", 0) > 0:
+            return httpx.Response(
+                200,
+                json={
+                    "content": " the",
+                    "completion_probabilities": [
+                        {"top_logprobs": [{"token": " the", "prob": 0.05}]}
+                    ],
+                },
+            )
+        call_count += 1
+        if call_count == 1:
+            # First starter branch returns CJK -> filtered out
+            return httpx.Response(200, content=_sse_body([" 测试"]))
+        # Grounded free-decode fallback (no forced starter, temp=0.15)
+        assert body["temperature"] == 0.15
+        return httpx.Response(200, content=_sse_body([" for", " your", " quick", " help."]))
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8081", transport=httpx.MockTransport(handler_fallback)
+    ) as client:
+        engine = BranchEngine(lambda: client, trie, diag, num_slots=3)
+        res2 = await engine.generate_branches(
+            request_id="req-fb",
+            prompt="prompt",
+            spoken_prefix="thank you",
+        )
+
+    assert res2.mode.endswith("+FALLBACK")
+    assert len(res2.branches) == 1
+    assert res2.branches[0].en == "for your quick help"
+    assert res2.branches[0].speak_reason == "grounded_fallback"

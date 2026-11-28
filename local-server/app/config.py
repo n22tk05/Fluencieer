@@ -145,7 +145,7 @@ class ServerConfig:
     manifest_path: Path = field(default_factory=get_manifest_path)
     gloss_dict_path: Path = field(default_factory=get_gloss_dict_path)
 
-    # llama.cpp GPU runtime tuning (RTX 3050 4GB verified defaults; 6144 unified KV = ~2048/slot)
+    # llama.cpp GPU runtime tuning (RTX 3050 4GB verified defaults; 6144 unified KV = 2048/slot)
     llama_n_gpu_layers: int = 99
     llama_ctx_size: int = 6144
     llama_parallel_slots: int = 3

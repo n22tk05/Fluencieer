@@ -28,6 +28,27 @@ DEFAULT_SYSTEM_PROMPT = (
 
 # Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 4 chars)
 _TOKEN_RATIO_CHARS = 3.8
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])")
+_NORM_SENT_RE = re.compile(r"[a-z0-9]+")
+
+
+def _sentence_key(text: str) -> str:
+    return " ".join(_NORM_SENT_RE.findall(text.lower()))
+
+
+def split_completed_sentences(text: str) -> tuple[list[str], str]:
+    """Split a multi-sentence user monologue into `(completed_sentences, latest_active_clause)`.
+
+    Completed earlier sentences are promoted into the Sliding Window (`Me: ...`) so only the
+    latest unfinished clause remains as `spoken_prefix` for completion & Voice-Lock.
+    """
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned:
+        return [], ""
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(cleaned) if p.strip()]
+    if len(parts) <= 1:
+        return [], cleaned
+    return parts[:-1], parts[-1]
 
 
 def estimate_tokens(text: str) -> int:
@@ -85,9 +106,9 @@ class ContextManager:
         max_system_tokens: int = 96,
         max_summary_tokens: int = 196,
         max_vocab_tokens: int = 196,
-        window_soft_limit: int = 1500,
-        window_hard_limit: int = 2048,
-        evict_block_tokens: int = 512,
+        window_soft_limit: int = 1150,
+        window_hard_limit: int = 1400,
+        evict_block_tokens: int = 384,
     ) -> None:
         self._max_system = max_system_tokens
         self._max_summary = max_summary_tokens
@@ -102,6 +123,7 @@ class ContextManager:
         self._vocab_buf = bytearray()
         self._turns: list[DialogueTurn] = []
         self._active_user_buf = bytearray()
+        self._promoted_sentence_keys: set[str] = set()
         self._version: int = 0
 
     @property
@@ -173,10 +195,32 @@ class ContextManager:
         if self.window_tokens > self._window_hard_limit:
             self.evict_if_needed()
 
+    def _promote_completed_sentences(self, sentences: list[str]) -> None:
+        """Promote finished earlier sentences from a continuous monologue into Sliding Window."""
+        for sent in sentences:
+            key = _sentence_key(sent)
+            if not key or key in self._promoted_sentence_keys:
+                continue
+            self._promoted_sentence_keys.add(key)
+            self._turns.append(
+                DialogueTurn(
+                    role="user",
+                    text_buf=bytearray(sent.encode("utf-8")),
+                    token_count=estimate_tokens(sent) + 4,
+                    ts_monotonic=time.monotonic(),
+                )
+            )
+            self._version += 1
+        if self.window_tokens > self._window_hard_limit:
+            self.evict_if_needed()
+
     def set_active_user_utterance(self, spoken_prefix: str) -> None:
         cleaned = re.sub(r"\s+", " ", spoken_prefix).strip()
+        completed, active_clause = split_completed_sentences(cleaned)
+        if completed:
+            self._promote_completed_sentences(completed)
         self._zero_buf(self._active_user_buf)
-        self._active_user_buf.extend(cleaned.encode("utf-8"))
+        self._active_user_buf.extend(active_clause.encode("utf-8"))
         self._version += 1
 
     def commit_user_turn(self, final_text: str | None = None) -> int:
@@ -185,15 +229,21 @@ class ContextManager:
         cleaned = re.sub(r"\s+", " ", text).strip()
         self._zero_buf(self._active_user_buf)
         if cleaned:
-            self._turns.append(
-                DialogueTurn(
-                    role="user",
-                    text_buf=bytearray(cleaned.encode("utf-8")),
-                    token_count=estimate_tokens(cleaned) + 4,
-                    ts_monotonic=time.monotonic(),
+            completed, active_clause = split_completed_sentences(cleaned)
+            if completed:
+                self._promote_completed_sentences(completed)
+            tail_key = _sentence_key(active_clause)
+            if active_clause and tail_key and tail_key not in self._promoted_sentence_keys:
+                self._turns.append(
+                    DialogueTurn(
+                        role="user",
+                        text_buf=bytearray(active_clause.encode("utf-8")),
+                        token_count=estimate_tokens(active_clause) + 4,
+                        ts_monotonic=time.monotonic(),
+                    )
                 )
-            )
-            self._version += 1
+                self._version += 1
+        self._promoted_sentence_keys.clear()
         return self.evict_if_needed()
 
     def evict_if_needed(self) -> int:
@@ -236,18 +286,28 @@ class ContextManager:
         """Build Qwen2.5 ChatML completion prompt ready for `llama-server /completion`."""
         pinned = self.build_pinned_prefix()
         dialogue_lines: list[str] = []
+        seen_turn_keys: set[str] = set()
         for turn in self._turns:
             speaker = "Partner" if turn.role == "opponent" else "Me"
             dialogue_lines.append(f"{speaker}: {turn.text}")
+            if turn.role == "user":
+                seen_turn_keys.add(_sentence_key(turn.text))
 
-        transcript_block = "\n".join(dialogue_lines) if dialogue_lines else "Partner: Hello."
         active_spoken = (
             spoken_prefix
             if spoken_prefix is not None
             else self._active_user_buf.decode("utf-8", errors="replace")
         )
+        completed, latest_clause = split_completed_sentences(active_spoken)
+        for sent in completed:
+            skey = _sentence_key(sent)
+            if skey and skey not in seen_turn_keys:
+                dialogue_lines.append(f"Me: {sent}")
+                seen_turn_keys.add(skey)
+
+        transcript_block = "\n".join(dialogue_lines) if dialogue_lines else "Partner: Hello."
         # Strip trailing spaces so Qwen2.5 BPE `Ġword` tokens align cleanly without double spaces
-        spoken_clean = re.sub(r"\s+", " ", active_spoken).strip()
+        spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
 
         return (
             f"<|im_start|>system\n{pinned}<|im_end|>\n"
@@ -263,6 +323,7 @@ class ContextManager:
         self._zero_buf(self._vocab_buf)
         self._zero_buf(self._active_user_buf)
         self._vocab_terms.clear()
+        self._promoted_sentence_keys.clear()
         for turn in self._turns:
             turn.zero_fill()
         self._turns.clear()

@@ -62,6 +62,7 @@ class FluencieerLocalServer:
             on_degraded_change=self._on_stt_degraded,
         )
         self._stt_started_for_session = False
+        self._kv_dirty = False
         self._stt_start_task: asyncio.Task[bool] | None = None
         self.ws_server = LocalWebSocketServer(
             self.config,
@@ -121,7 +122,9 @@ class FluencieerLocalServer:
         self.branch_engine.reset_state()
         self.context.wipe()
         self.gloss_trie.clear_overlay()
-        await self.sidecar.wipe_all_slots()
+        if self._kv_dirty:
+            self._kv_dirty = False
+            await self.sidecar.wipe_all_slots()
         return round((time.perf_counter() - t0) * 1000.0, 2)
 
     async def _on_stt_transcript(self, ev: SttTranscriptEvent) -> None:
@@ -260,6 +263,7 @@ class FluencieerLocalServer:
     def _schedule_prefill_if_sidecar_ready(self, spoken_prefix: str | None = None) -> None:
         if self.sidecar.pid is None:
             return
+        self._kv_dirty = True
         prompt = self.context.build_completion_prompt(spoken_prefix)
         self.branch_engine.schedule_background_prefill(prompt)
 
@@ -284,11 +288,13 @@ class FluencieerLocalServer:
                 summary_tokens = self.context.set_summary(summary)
             else:
                 summary_tokens = 0
-            kept_vocab = self.context.set_vocab(list(vocab)) if isinstance(vocab, list) else self.context.vocab_terms
+            raw_vocab = [str(v).strip() for v in vocab if str(v).strip()] if isinstance(vocab, list) else None
+            kept_vocab = self.context.set_vocab(raw_vocab) if raw_vocab is not None else self.context.vocab_terms
             if isinstance(overlay, dict):
                 self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
 
-            self.stt.update_vocabulary(kept_vocab)
+            # FR-4/FR-5 two-tier vocab: Pinned Prefix keeps <= 80 terms, Gemini Live gets up to 1,000
+            self.stt.update_vocabulary(raw_vocab[:1000] if raw_vocab is not None else kept_vocab)
             self._schedule_prefill_if_sidecar_ready("")
             await self.ws_server.send_json(
                 {
@@ -307,10 +313,11 @@ class FluencieerLocalServer:
         if msg_type == "vocab.update":
             vocab = payload.get("vocab")
             overlay = payload.get("gloss_overlay")
-            kept_vocab = self.context.set_vocab(list(vocab)) if isinstance(vocab, list) else self.context.vocab_terms
+            raw_vocab = [str(v).strip() for v in vocab if str(v).strip()] if isinstance(vocab, list) else None
+            kept_vocab = self.context.set_vocab(raw_vocab) if raw_vocab is not None else self.context.vocab_terms
             if isinstance(overlay, dict):
                 self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
-            self.stt.update_vocabulary(kept_vocab)
+            self.stt.update_vocabulary(raw_vocab[:1000] if raw_vocab is not None else kept_vocab)
             self._schedule_prefill_if_sidecar_ready()
             await self.ws_server.send_json(
                 {
@@ -346,7 +353,7 @@ class FluencieerLocalServer:
         if msg_type == "turn.end":
             await self._cancel_pause_task()
             await self.stt.flush_turn_end()
-            self.stt.reset_turn_snapshot()
+            self.stt.reset_turn_snapshot(suppress_until_audio=True)
             self.aligner.reset_turn()
             final_text = payload.get("final_text")
             evicted = self.context.commit_user_turn(
@@ -383,6 +390,7 @@ class FluencieerLocalServer:
             spoken = str(payload.get("spoken_prefix") or "")
             log_event("INFER/BRANCH", "pause.trigger received", req=request_id, prefix_chars=len(spoken))
             self.context.set_active_user_utterance(spoken)
+            self._kv_dirty = True
             prompt = self.context.build_completion_prompt(spoken)
             gen_seq = self._pause_gen_seq
 
@@ -414,6 +422,7 @@ class FluencieerLocalServer:
                 "INFER/BRANCH",
                 "branch.lock -> chaining next branches",
                 branch_id=branch_id_raw,
+                epoch=self.aligner.turn_epoch,
                 abort_ms=abort_ms,
                 next_req=next_req_id,
             )
@@ -423,6 +432,7 @@ class FluencieerLocalServer:
                     "seq": envelope.seq,
                     "payload": {
                         "branch_id": branch_id_raw,
+                        "turn_epoch": self.aligner.turn_epoch,
                         "abort_ms": abort_ms,
                         "next_request_id": next_req_id,
                     },
@@ -457,6 +467,7 @@ class FluencieerLocalServer:
         """Immediately launch follow-up branch generation after a branch is locked (key or voice)."""
         if self.sidecar.pid is None or not combined_script.strip():
             return None
+        self._kv_dirty = True
         self._pause_gen_seq += 1
         gen_seq = self._pause_gen_seq
         request_id = f"chain-{int(time.time() * 1000)}-{gen_seq}"

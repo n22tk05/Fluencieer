@@ -250,8 +250,15 @@ def test_off_script_detection_and_snapshot_merge_helpers() -> None:
     assert anchored.voice_locked_branch_id == 1
     assert anchored.voice_locked_text == "unresponsive checkout button"
 
-    # Latest-snapshot deduplication & setup schema
+    # Latest-snapshot deduplication (including revised punctuation/word fixes) & setup schema
     assert _merge_latest_snapshot("we fixed the", "fixed the checkout button") == "we fixed the checkout button"
+    assert (
+        _merge_latest_snapshot(
+            "Let me share a quick update, on our sprint progress",
+            "Let me share a quick update on our sprint progress. We finished profiling",
+        )
+        == "Let me share a quick update on our sprint progress. We finished profiling"
+    )
     setup = build_gemini_live_setup(vocabulary=["UI-104", "PgBouncer"])
     assert setup["setup"]["inputAudioTranscription"]["languageCodes"] == ["en"]
     assert setup["setup"]["inputAudioTranscription"]["mode"] == "VERBATIM"
