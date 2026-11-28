@@ -9,6 +9,7 @@ export type PanelView = "setup" | "live";
 
 export type LivePhase =
   | "listening"
+  | "speaking_active"
   | "speaking_pause_divergent"
   | "speaking_pause_fact_locked"
   | "branch_locked";

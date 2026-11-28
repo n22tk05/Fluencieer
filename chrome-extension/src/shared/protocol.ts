@@ -92,6 +92,15 @@ export interface MeetTabClosedMsg {
   };
 }
 
+export interface MeetSpeechActivityMsg {
+  type: "MEET_SPEECH_ACTIVITY";
+  payload: {
+    speaking: boolean;
+    source: "self_caption" | "self_tile";
+    ts: number;
+  };
+}
+
 export type ExtensionMsg =
   | MeetStateMsg
   | CaptionUpdateMsg
@@ -103,7 +112,8 @@ export type ExtensionMsg =
   | QueryMeetStateMsg
   | RequestMicPermissionMsg
   | MicPermissionGrantedMsg
-  | MeetTabClosedMsg;
+  | MeetTabClosedMsg
+  | MeetSpeechActivityMsg;
 
 /* ---------------- Local Server WebSocket Protocol ---------------- */
 
@@ -143,6 +153,7 @@ export type WsClientMsg =
       seq: number;
       payload: { branch_id: number; text: string; spoken_prefix?: string };
     }
+  | { type: "stt.prewarm"; seq: number; payload: Record<string, never> }
   | { type: "stt.retry"; seq: number; payload: Record<string, never> }
   | { type: "session.end"; seq: number; payload: Record<string, never> };
 
@@ -227,6 +238,8 @@ export type WsServerMsg =
         turn_epoch: number;
         branch_id: number;
         text: string;
+        prefix?: string;
+        display_script?: string;
         next_request_id?: string | null;
       };
     }

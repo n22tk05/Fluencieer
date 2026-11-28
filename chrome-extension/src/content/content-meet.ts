@@ -37,15 +37,19 @@ let ccActiveSinceTs: number | null = null;
 let captionRegionEl: HTMLElement | null = null;
 let micButtonEl: HTMLElement | null = null;
 let ccButtonEl: HTMLElement | null = null;
+let selfIndicatorEl: HTMLElement | null = null;
 
 let captionObserver: MutationObserver | null = null;
 let micObserver: MutationObserver | null = null;
 let ccObserver: MutationObserver | null = null;
+let selfVadObserver: MutationObserver | null = null;
 
 let captionTimer: number | null = null;
 let captionRafId: number | null = null;
 let captionSettleTimer: number | null = null;
 let lastEmittedCaptionKey = "";
+let lastSelfCaptionKey = "";
+let lastMeetVadEmitTs = 0;
 let lastCommittedCaptionKey = "";
 let pendingSettleCaption: { speaker: string; text: string } | null = null;
 let lastStateSignature = "";
@@ -143,7 +147,7 @@ function getSelfDisplayName(): string {
   return (selfEl?.getAttribute("data-self-name") ?? "").trim().toLowerCase();
 }
 
-function isSelfCaption(speaker: string): boolean {
+function isSelfSpeakerLabel(speaker: string): boolean {
   const norm = speaker.trim().toLowerCase();
   if (norm && (SELF_LABELS.has(norm) || SELF_SUFFIX_RE.test(norm))) {
     return true;
@@ -152,10 +156,49 @@ function isSelfCaption(speaker: string): boolean {
   if (selfName && norm && norm === selfName) {
     return true;
   }
+  return false;
+}
+
+function isSelfCaption(speaker: string): boolean {
+  if (isSelfSpeakerLabel(speaker)) {
+    return true;
+  }
   if (vadSpeechActive || Date.now() - lastVadSpeechEndTs <= SELF_VAD_SUPPRESSION_MS) {
     return true;
   }
   return false;
+}
+
+function emitMeetSpeechActivity(source: "self_caption" | "self_tile"): void {
+  if (readMicMuted(micButtonEl)) return;
+  const now = Date.now();
+  // Throttle self_tile attribute pulses to 100ms; self_caption always emits immediately on text change
+  if (source === "self_tile" && now - lastMeetVadEmitTs < 100) return;
+  lastMeetVadEmitTs = now;
+  const msg: ExtensionMsg = {
+    type: "MEET_SPEECH_ACTIVITY",
+    payload: { speaking: true, source, ts: now },
+  };
+  chrome.runtime.sendMessage(msg).catch(() => {});
+}
+
+function findSelfSpeakingIndicator(): HTMLElement | null {
+  // Locate the self video tile's 3-bar audio activity indicator (Google Meet's own WebRTC VAD UI)
+  const selfNameEl = document.querySelector<HTMLElement>("[data-self-name]");
+  const selfTile = selfNameEl?.closest<HTMLElement>("[data-participant-id], [jscontroller]");
+  if (selfTile) {
+    const wave = selfTile.querySelector<HTMLElement>(
+      "[jsname='l31hce'], .gjg47c, .IisKdb, .S7urwe, [data-speaking]"
+    );
+    if (wave) return wave;
+  }
+  // Fallback: audio wave next to the Mic button
+  const micWrap = micButtonEl?.parentElement;
+  if (micWrap) {
+    const wave = micWrap.querySelector<HTMLElement>(".IisKdb, .S7urwe, [jsname='l31hce']");
+    if (wave) return wave;
+  }
+  return null;
 }
 
 function extractCleanLines(el: HTMLElement): string[] {
@@ -254,6 +297,16 @@ function emitCaptionCoalesced(): void {
       if (!captionRegionEl || !captionRegionEl.isConnected) return;
       const parsed = extractLatestCaption(captionRegionEl);
       if (!parsed || !parsed.text) return;
+
+      // Use Google Meet's own self-caption updates as an authoritative VAD speech signal
+      if (isSelfSpeakerLabel(parsed.speaker)) {
+        const selfKey = `${parsed.speaker}::${parsed.text}`;
+        if (selfKey !== lastSelfCaptionKey) {
+          lastSelfCaptionKey = selfKey;
+          emitMeetSpeechActivity("self_caption");
+        }
+        return;
+      }
       if (isSelfCaption(parsed.speaker)) return;
 
       const dedupKey = `${parsed.speaker}::${parsed.text}`;
@@ -377,6 +430,29 @@ function attachScopedObservers(): void {
       emitCaptionCoalesced();
     } else if (!ccEnabled) {
       captionObserver = null;
+    }
+  }
+
+  // 4. Self-tile audio-wave observer (scoped strictly to Meet's small 3-bar VAD indicator)
+  if (!selfIndicatorEl || !selfIndicatorEl.isConnected) {
+    selfVadObserver?.disconnect();
+    selfIndicatorEl = findSelfSpeakingIndicator();
+    if (selfIndicatorEl) {
+      selfVadObserver = new MutationObserver(() => {
+        if (readMicMuted(micButtonEl)) return;
+        // Meet removes/toggles silent classes or animates bar styles when WebRTC VAD detects voice
+        const cls = selfIndicatorEl?.className ?? "";
+        const speakingAttr = selfIndicatorEl?.getAttribute("data-speaking");
+        if (speakingAttr === "false") return;
+        if (/\b(?:gjg47c|IisKdb|S7urwe)\b/.test(cls) || speakingAttr === "true") {
+          emitMeetSpeechActivity("self_tile");
+        }
+      });
+      selfVadObserver.observe(selfIndicatorEl, {
+        attributes: true,
+        attributeFilter: ["class", "style", "data-speaking"],
+        subtree: true,
+      });
     }
   }
 

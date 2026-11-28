@@ -23,6 +23,7 @@ let tier2Revealed = false;
 let bufferedBranches: BranchOption[] = [];
 let bufferedMode = "";
 let lastTriggeredPrefix: string | null = null;
+let emptyPrefixTriggeredForTurn = false;
 let offScriptDimTimer: number | null = null;
 let branchHoldTimer: number | null = null;
 
@@ -43,6 +44,15 @@ function clearBranchHoldTimer(): void {
   }
 }
 
+function combineScriptNoDup(prefix: string, locked: string): string {
+  const p = prefix.trim();
+  const l = locked.trim();
+  if (!p) return l;
+  if (!l) return p;
+  if (p.toLowerCase().endsWith(l.toLowerCase())) return p;
+  return `${p} ${l}`;
+}
+
 function finalizeTurnToListening(): void {
   clearOffScriptTimer();
   clearBranchHoldTimer();
@@ -50,7 +60,8 @@ function finalizeTurnToListening(): void {
   bufferedBranches = [];
   bufferedMode = "";
   lastTriggeredPrefix = null;
-  const finalText = `${store.snapshot.scriptPrefix} ${store.snapshot.lockedText}`.trim();
+  emptyPrefixTriggeredForTurn = false;
+  const finalText = combineScriptNoDup(store.snapshot.scriptPrefix, store.snapshot.lockedText);
   wsClient.sendJson({
     type: "turn.end",
     seq: wsClient.nextSeq(),
@@ -80,7 +91,7 @@ function armBranchHoldTimer(): void {
 
 function foldLockedIntoPrefix(): string {
   const s = store.snapshot;
-  const combined = `${s.scriptPrefix} ${s.lockedText}`.trim();
+  const combined = combineScriptNoDup(s.scriptPrefix, s.lockedText);
   if (s.lockedText) {
     store.patch({ scriptPrefix: combined, lockedText: "", lockedBranchId: null });
   }
@@ -155,7 +166,10 @@ const audioPipeline = new AudioPipeline({
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
-    if (store.snapshot.branchesVisible && store.snapshot.livePhase !== "branch_locked") {
+    const s = store.snapshot;
+    if (s.livePhase === "listening") {
+      store.patch({ livePhase: "speaking_active" });
+    } else if (s.branchesVisible && s.livePhase !== "branch_locked") {
       store.patch({ branchesDimmed: true });
     }
   },
@@ -166,8 +180,8 @@ const audioPipeline = new AudioPipeline({
     bufferedBranches = [];
     bufferedMode = "";
     const s = store.snapshot;
-    if (s.livePhase === "branch_locked") {
-      const spoken = `${s.scriptPrefix} ${s.lockedText}`.trim();
+    if (s.livePhase === "branch_locked" || s.lockedText.length > 0) {
+      const spoken = combineScriptNoDup(s.scriptPrefix, s.lockedText);
       wsClient.sendJson({
         type: "turn.user_delta",
         payload: { spoken_prefix: spoken },
@@ -188,9 +202,18 @@ const audioPipeline = new AudioPipeline({
   onSpeculativePause() {
     if (!wsClient.isConnected || store.snapshot.view !== "live") return;
     const spoken = foldLockedIntoPrefix();
-    // Do NOT re-trigger & overwrite branches that are already on screen for the exact same spoken prefix
+    // Never loop pause.trigger when branches are already visible for the exact same spoken prefix
     if (store.snapshot.branchesVisible && lastTriggeredPrefix !== null && spoken === lastTriggeredPrefix) {
       return;
+    }
+    // Never loop empty-prefix generation repeatedly during silence / ambient hum
+    if (spoken.length === 0) {
+      if (emptyPrefixTriggeredForTurn) {
+        return;
+      }
+      emptyPrefixTriggeredForTurn = true;
+    } else {
+      emptyPrefixTriggeredForTurn = false;
     }
     tier2Revealed = false;
     bufferedBranches = [];
@@ -266,15 +289,20 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "stt.delta") {
     if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
-    // When branch_locked and late STT echo is being consumed, avoid duplicating lockedText
-    if (store.snapshot.livePhase === "branch_locked" && msg.payload.echo_consumed) {
+    // Whenever a locked branch is highlighted (even after chained follow-up branches reveal!),
+    // ignore consumed echo snapshots so scriptPrefix never duplicates lockedText!
+    if (store.snapshot.lockedText.length > 0 && msg.payload.echo_consumed) {
       return;
     }
     // Preserve active offScriptDimTimer so streaming interims don't starve the 240ms debounce;
     // clear lockedText when server folds post-lock continuation (echo_consumed=false).
+    // Immediately reveal live script card if user started speaking from listening phase.
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
       scriptPrefix: msg.payload.text,
+      ...(store.snapshot.livePhase === "listening" && msg.payload.text.trim().length > 0
+        ? { livePhase: "speaking_active" }
+        : {}),
       ...(!msg.payload.echo_consumed && store.snapshot.lockedText
         ? { lockedText: "", lockedBranchId: null }
         : {}),
@@ -296,6 +324,9 @@ function handleServerMessage(msg: WsServerMsg): void {
       livePhase: "branch_locked",
       activeRequestId: nextReqId,
       branchesVisible: false,
+      ...(typeof msg.payload.prefix === "string"
+        ? { scriptPrefix: msg.payload.prefix }
+        : {}),
       lockedBranchId: msg.payload.branch_id,
       lockedText: msg.payload.text,
       branchesDimmed: false,
@@ -421,9 +452,16 @@ function handleServerMessage(msg: WsServerMsg): void {
 
     // Chained follow-up branches after branch.lock / voice.lock reveal immediately
     if (msg.payload.chained || tier2Revealed) {
-      if (msg.payload.chained && store.snapshot.lockedText) {
-        // Keep the locked phrase highlighted in scriptLocked while revealing the next 1-3 follow-up branches
-        store.patch({ lockedBranchId: null });
+      if (msg.payload.chained) {
+        // Record the chained prefix so subsequent silence doesn't immediately re-trigger pause.trigger
+        lastTriggeredPrefix = combineScriptNoDup(
+          store.snapshot.scriptPrefix,
+          store.snapshot.lockedText
+        );
+        if (store.snapshot.lockedText) {
+          // Keep the locked phrase highlighted in scriptLocked while revealing the next 1-3 follow-up branches
+          store.patch({ lockedBranchId: null });
+        }
       }
       revealBufferedBranches();
     }
@@ -443,7 +481,7 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
   if (!chosen) return;
 
   // Fold any previously locked phrase into continuous scriptPrefix before highlighting the newly locked branch
-  const continuousPrefix = `${s.scriptPrefix} ${s.lockedText}`.trim();
+  const continuousPrefix = combineScriptNoDup(s.scriptPrefix, s.lockedText);
 
   // Clear in-flight request & hide key relay immediately so late partials/double-presses cannot race (D-09)
   clearOffScriptTimer();
@@ -534,6 +572,9 @@ btnStartLive.addEventListener("click", () => {
   store.patch({ view: "live" });
   if (!audioPipeline.isRunning) {
     void ensureMicAccess();
+  }
+  if (wsClient.isConnected) {
+    wsClient.sendJson({ type: "stt.prewarm", seq: wsClient.nextSeq(), payload: {} });
   }
 });
 
@@ -633,7 +674,15 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     return;
   }
 
+  if (rawMsg.type === "MEET_SPEECH_ACTIVITY") {
+    if (store.snapshot.view === "live") {
+      audioPipeline.notifyMeetSpeechActivity(rawMsg.payload.speaking);
+    }
+    return;
+  }
+
   if (rawMsg.type === "CAPTION_UPDATE") {
+    emptyPrefixTriggeredForTurn = false;
     // D-15: Opponent speaking clears stale user pause state
     const clearUserTurn =
       store.snapshot.livePhase !== "listening" && store.snapshot.micMuted;

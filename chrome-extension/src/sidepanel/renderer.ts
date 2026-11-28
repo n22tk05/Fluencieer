@@ -139,11 +139,24 @@ export class SidePanelRenderer {
     }
 
     // Script prefix + locked highlight (auto-scroll to newest trailing lines)
-    this.scriptPrefix.textContent = state.scriptPrefix;
-    const hasLocked = state.lockedText.length > 0;
+    // Belt-and-suspenders dedup: never render lockedText twice if scriptPrefix already ends with it
+    let displayPrefix = state.scriptPrefix.trim();
+    const displayLocked = state.lockedText.trim();
+    if (
+      displayPrefix.length > 0 &&
+      displayLocked.length > 0 &&
+      displayPrefix.toLowerCase().endsWith(displayLocked.toLowerCase())
+    ) {
+      displayPrefix = displayPrefix.slice(0, displayPrefix.length - displayLocked.length).trimEnd();
+    }
+
+    const hasPrefix = displayPrefix.length > 0;
+    const hasLocked = displayLocked.length > 0;
+    this.scriptPrefix.textContent =
+      hasPrefix || hasLocked ? displayPrefix : "Đang nghe giọng nói...";
     this.scriptLocked.classList.toggle("hidden", !hasLocked);
     if (hasLocked) {
-      this.scriptLocked.textContent = ` ${state.lockedText}`;
+      this.scriptLocked.textContent = hasPrefix ? ` ${displayLocked}` : displayLocked;
     }
     const scriptBox = this.scriptPrefix.parentElement;
     if (scriptBox) {

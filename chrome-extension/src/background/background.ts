@@ -175,7 +175,10 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender, sendResponse
     return false;
   }
 
-  if (rawMsg.type === "CAPTION_UPDATE" && senderTabId !== undefined) {
+  if (
+    (rawMsg.type === "CAPTION_UPDATE" || rawMsg.type === "MEET_SPEECH_ACTIVITY") &&
+    senderTabId !== undefined
+  ) {
     void (async () => {
       const currentBound = await loadBoundTabId();
       if (currentBound === senderTabId) {
