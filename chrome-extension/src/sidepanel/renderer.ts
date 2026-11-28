@@ -185,7 +185,9 @@ export class SidePanelRenderer {
       rowEls.row.classList.remove("hidden");
       rowEls.row.dataset["locked"] = String(state.lockedBranchId === branch.id);
       rowEls.en.textContent = branch.en;
-      rowEls.gloss.textContent = branch.gloss;
+      const hasGloss = branch.gloss.trim().length > 0;
+      rowEls.gloss.classList.toggle("hidden", !hasGloss);
+      rowEls.gloss.textContent = hasGloss ? branch.gloss : "";
     }
 
     // Calm Fact-Locked hint for 1-2 authoritative branches (docs/design-guidelines.md §3.4)

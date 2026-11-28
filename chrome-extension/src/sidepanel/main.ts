@@ -337,11 +337,17 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "branch.locked") {
     const nextReqId = msg.payload.next_request_id ?? null;
+    const serverEpoch =
+      typeof msg.payload.turn_epoch === "number"
+        ? Math.max(store.snapshot.turnEpoch, msg.payload.turn_epoch)
+        : store.snapshot.turnEpoch;
     if (nextReqId) {
       tier2Revealed = true;
       bufferedBranches = [];
       bufferedMode = "";
-      store.patch({ activeRequestId: nextReqId });
+      store.patch({ turnEpoch: serverEpoch, activeRequestId: nextReqId });
+    } else if (serverEpoch !== store.snapshot.turnEpoch) {
+      store.patch({ turnEpoch: serverEpoch });
     }
     return;
   }
@@ -368,18 +374,25 @@ function handleServerMessage(msg: WsServerMsg): void {
       offScriptDimTimer = window.setTimeout(() => {
         offScriptDimTimer = null;
         if (store.snapshot.turnEpoch !== targetEpoch) return;
-        const nextPhase =
-          store.snapshot.livePhase === "branch_locked"
-            ? store.snapshot.branches.length > 0
-              ? "speaking_pause_divergent"
-              : "listening"
-            : store.snapshot.livePhase;
+        const snap = store.snapshot;
+        if (snap.livePhase === "branch_locked" && !snap.branchesVisible) {
+          // Diverged while locked without visible follow-up branches -> switch to live speaking card cleanly
+          store.patch({
+            livePhase: "speaking_active",
+            scriptPrefix: snap.scriptPrefix || latestText,
+            lockedText: "",
+            lockedBranchId: null,
+            branches: [],
+            branchesVisible: false,
+            branchesDimmed: false,
+          });
+          return;
+        }
         store.patch({
-          livePhase: nextPhase,
-          scriptPrefix: store.snapshot.scriptPrefix || latestText,
+          scriptPrefix: snap.scriptPrefix || latestText,
           lockedText: "",
           lockedBranchId: null,
-          branchesDimmed: store.snapshot.branchesVisible,
+          branchesDimmed: snap.branchesVisible,
         });
       }, OFF_SCRIPT_DEBOUNCE_MS);
     }
@@ -501,6 +514,7 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
   });
 
   store.patch({
+    turnEpoch: s.turnEpoch + 1,
     livePhase: "branch_locked",
     activeRequestId: null,
     branchesVisible: false,
@@ -644,23 +658,25 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     const p = rawMsg.payload;
     audioPipeline.setMeetMuted(p.micMuted);
     if (p.micMuted) {
-      // D-08: Immediately clear teleprompter & hide branches on Meet mute
-      clearOffScriptTimer();
-      clearBranchHoldTimer();
-      tier2Revealed = false;
-      bufferedBranches = [];
-      bufferedMode = "";
+      // D-08 / FR-3: Finalize active turn (send turn.end + clear script/branches) on Meet mute
+      const snap = store.snapshot;
+      if (snap.livePhase !== "listening" || snap.scriptPrefix.length > 0 || snap.lockedText.length > 0) {
+        finalizeTurnToListening();
+      } else {
+        clearOffScriptTimer();
+        clearBranchHoldTimer();
+        tier2Revealed = false;
+        bufferedBranches = [];
+        bufferedMode = "";
+        lastTriggeredPrefix = null;
+        emptyPrefixTriggeredForTurn = false;
+      }
       store.patch({
         inMeeting: p.inMeeting,
         micMuted: true,
         ccEnabled: p.ccEnabled,
         domDrift: p.domDrift,
         meetTabCount: p.meetTabCount ?? store.snapshot.meetTabCount,
-        livePhase: "listening",
-        activeRequestId: null,
-        branches: [],
-        branchesVisible: false,
-        branchesDimmed: false,
       });
     } else {
       store.patch({
@@ -683,27 +699,13 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
 
   if (rawMsg.type === "CAPTION_UPDATE") {
     emptyPrefixTriggeredForTurn = false;
-    // D-15: Opponent speaking clears stale user pause state
-    const clearUserTurn =
-      store.snapshot.livePhase !== "listening" && store.snapshot.micMuted;
-    if (clearUserTurn) {
-      clearOffScriptTimer();
+    // D-15: Opponent speaking clears stale user pause/locked turn (even when mic stays unmuted)
+    if (store.snapshot.livePhase !== "listening" && !audioPipeline.isActivelySpeaking) {
+      finalizeTurnToListening();
     }
     store.patch({
       opponentSpeaker: rawMsg.payload.speaker || "Đối phương",
       opponentEn: rawMsg.payload.text,
-      ...(clearUserTurn
-        ? {
-            livePhase: "listening" as const,
-            activeRequestId: null,
-            scriptPrefix: "",
-            lockedText: "",
-            lockedBranchId: null,
-            branches: [],
-            branchesVisible: false,
-            branchesDimmed: false,
-          }
-        : {}),
     });
     if (rawMsg.payload.isFinal) {
       wsClient.sendJson({
@@ -731,10 +733,13 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
+    lastTriggeredPrefix = null;
+    emptyPrefixTriggeredForTurn = false;
     audioPipeline.setMeetMuted(true);
     void audioPipeline.stop();
     sendSessionEnd();
     inputNotesText.value = "";
+    inputNotesFile.value = "";
     store.patch({
       view: "setup",
       inMeeting: false,
@@ -770,5 +775,23 @@ window.addEventListener("pagehide", () => {
   wsClient.disconnect();
 });
 
-// Initial Meet state query
+// Initial Meet state query & auto-check existing one-time mic permission (FR-1)
 chrome.runtime.sendMessage({ type: "QUERY_MEET_STATE" } satisfies ExtensionMsg).catch(() => {});
+if (navigator.permissions?.query) {
+  void navigator.permissions
+    .query({ name: "microphone" as PermissionName })
+    .then((status) => {
+      if (status.state === "granted") {
+        void ensureMicAccess();
+      }
+      status.onchange = () => {
+        if (status.state === "granted") {
+          void ensureMicAccess();
+        } else {
+          void audioPipeline.stop();
+          store.patch({ micGranted: false });
+        }
+      };
+    })
+    .catch(() => {});
+}

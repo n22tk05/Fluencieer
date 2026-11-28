@@ -234,9 +234,15 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender, sendResponse
 
   if (rawMsg.type === "REBIND_MEET_TAB") {
     void (async () => {
+      const prevBound = await loadBoundTabId();
       const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       const activeTab = activeTabs[0];
       if (activeTab?.id !== undefined && isMeetUrl(activeTab.url)) {
+        if (prevBound !== null && prevBound !== activeTab.id) {
+          chrome.tabs
+            .sendMessage(prevBound, { type: "BRANCHES_VISIBLE", payload: { visible: false } } satisfies ExtensionMsg)
+            .catch(() => {});
+        }
         await setBoundTabId(activeTab.id);
         safeSendToBoundTab({ type: "QUERY_MEET_STATE" });
         sendResponse({ ok: true, tabId: activeTab.id });

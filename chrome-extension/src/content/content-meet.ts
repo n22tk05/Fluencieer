@@ -163,7 +163,11 @@ function isSelfCaption(speaker: string): boolean {
   if (isSelfSpeakerLabel(speaker)) {
     return true;
   }
-  if (vadSpeechActive || Date.now() - lastVadSpeechEndTs <= SELF_VAD_SUPPRESSION_MS) {
+  // Scope VAD suppression ONLY to unlabeled/generic captions ("Partner" or empty);
+  // never block an explicitly named opponent speaker (fixes 5.3s opponent blackout).
+  const norm = speaker.trim().toLowerCase();
+  const isUnlabeled = !norm || norm === "partner" || norm === "đối phương";
+  if (isUnlabeled && (vadSpeechActive || Date.now() - lastVadSpeechEndTs <= SELF_VAD_SUPPRESSION_MS)) {
     return true;
   }
   return false;

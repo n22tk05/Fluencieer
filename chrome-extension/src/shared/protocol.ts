@@ -206,7 +206,12 @@ export type WsServerMsg =
   | {
       type: "branch.locked";
       seq?: number;
-      payload: { branch_id?: number; abort_ms: number; next_request_id?: string | null };
+      payload: {
+        branch_id?: number;
+        turn_epoch?: number;
+        abort_ms: number;
+        next_request_id?: string | null;
+      };
     }
   | {
       type: "branch.error";

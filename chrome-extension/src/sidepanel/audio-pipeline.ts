@@ -47,6 +47,7 @@ export class AudioPipeline {
   private meetMuted = true;
   private running = false;
   private tier2RevealMs = DEFAULT_TIER2_REVEAL_MS;
+  private deviceChangeHandler: (() => void) | null = null;
 
   // Circular pre-roll buffer (300ms)
   private readonly preRoll: ArrayBuffer[] = [];
@@ -79,6 +80,10 @@ export class AudioPipeline {
 
   get isMeetMuted(): boolean {
     return this.meetMuted;
+  }
+
+  get isActivelySpeaking(): boolean {
+    return this.inSpeech && !this.tier1Fired && !this.tier2Fired;
   }
 
   async start(initialMuted: boolean): Promise<boolean> {
@@ -124,6 +129,25 @@ export class AudioPipeline {
       this.sourceNode = source;
       this.workletNode = worklet;
       this.running = true;
+
+      // FR-1: handle microphone revocation / Bluetooth headset disconnect cleanly
+      for (const track of stream.getAudioTracks()) {
+        track.addEventListener("ended", () => {
+          if (!this.running) return;
+          void this.stop().then(() => this.callbacks.onMicError("TrackEnded"));
+        });
+      }
+      if (!this.deviceChangeHandler && navigator.mediaDevices?.addEventListener) {
+        this.deviceChangeHandler = () => {
+          if (!this.running) return;
+          const liveTrack = this.stream?.getAudioTracks().some((t) => t.readyState === "live");
+          if (!liveTrack) {
+            void this.stop().then(() => this.callbacks.onMicError("DeviceChanged"));
+          }
+        };
+        navigator.mediaDevices.addEventListener("devicechange", this.deviceChangeHandler);
+      }
+
       this.setMeetMuted(initialMuted);
       return true;
     } catch (err) {
@@ -158,6 +182,10 @@ export class AudioPipeline {
     this.running = false;
     this.resetVadState();
     this.preRoll.length = 0;
+    if (this.deviceChangeHandler && navigator.mediaDevices?.removeEventListener) {
+      navigator.mediaDevices.removeEventListener("devicechange", this.deviceChangeHandler);
+      this.deviceChangeHandler = null;
+    }
 
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
