@@ -147,6 +147,8 @@ class FluencieerLocalServer:
                         "turn_epoch": upd.turn_epoch,
                         "branch_id": upd.voice_locked_branch_id,
                         "text": upd.voice_locked_text,
+                        "prefix": upd.committed_prefix if upd.committed_prefix is not None else "",
+                        "display_script": upd.display_script,
                         "next_request_id": next_req_id,
                     },
                 }
@@ -361,6 +363,11 @@ class FluencieerLocalServer:
                     },
                 }
             )
+            return
+
+        if msg_type == "stt.prewarm":
+            if not self._stt_started_for_session:
+                self._launch_stt_start_background()
             return
 
         if msg_type == "stt.retry":

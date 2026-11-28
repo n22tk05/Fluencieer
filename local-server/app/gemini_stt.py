@@ -40,7 +40,7 @@ GEMINI_LIVE_WS_URI = (
 )
 DEFAULT_GEMINI_STT_MODEL = "gemini-3.5-transcribe-live"
 SAMPLE_RATE = 16000
-BATCH_BYTES = 6400  # 200ms @ 16 kHz Int16 mono (10 x 20ms frames)
+BATCH_BYTES = 3200  # 100ms @ 16 kHz Int16 mono (5 x 20ms frames — low-latency live streaming)
 MAX_PENDING_PCM_BYTES = 64000  # 2s bounded cap while socket connects in background
 SILENCE_PAD_BYTES = 9600  # 300ms zero-byte silence pad on turn-end flush (200-400ms spec)
 
@@ -178,6 +178,9 @@ class GeminiLiveSttProxy:
         self._primary_ws: Any | None = None
         self._primary_recv_task: asyncio.Task[None] | None = None
         self._rotation_task: asyncio.Task[None] | None = None
+        self._tx_chunks_window: int = 0
+        self._tx_bytes_window: int = 0
+        self._tx_log_ts: float = time.monotonic()
         self._vocab_swap_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
 
@@ -393,6 +396,20 @@ class GeminiLiveSttProxy:
         }
         try:
             await ws.send(json.dumps(frame, separators=(",", ":")))
+            self._tx_chunks_window += 1
+            self._tx_bytes_window += len(audio_bytes)
+            now = time.monotonic()
+            elapsed = now - self._tx_log_ts
+            if elapsed >= 1.0:
+                log_event(
+                    "STREAM/STT",
+                    "-> Gemini PCM streamed",
+                    chunks=self._tx_chunks_window,
+                    kb_per_s=(self._tx_bytes_window / 1024.0) / elapsed,
+                )
+                self._tx_chunks_window = 0
+                self._tx_bytes_window = 0
+                self._tx_log_ts = now
         except Exception:
             await self._handle_socket_drop(ws, "STT_SEND_FAILED")
 
@@ -451,6 +468,13 @@ class GeminiLiveSttProxy:
             if not setup_future.done():
                 setup_future.set_exception(exc)
             code = getattr(exc.rcvd, "code", None) if exc.rcvd else None
+            reason = getattr(exc.rcvd, "reason", "") if exc.rcvd else ""
+            log_event(
+                "STREAM/STT",
+                "Gemini Live WSS closed",
+                close_code=code,
+                reason=reason or "none",
+            )
             err_code = "STT_RATE_LIMITED_429" if code == 1008 else "STT_WS_CLOSED"
             await self._handle_socket_drop(ws, err_code)
         except asyncio.CancelledError:
@@ -483,6 +507,13 @@ class GeminiLiveSttProxy:
 
         is_first = not self._first_interim_emitted
         self._first_interim_emitted = True
+        log_event(
+            "STREAM/STT",
+            "<- Gemini Live transcript",
+            kind="FINAL" if is_final else "INTERIM",
+            raw=cleaned,
+            merged=full_text,
+        )
         if self._on_transcript is not None:
             await self._on_transcript(
                 SttTranscriptEvent(

@@ -514,6 +514,8 @@ async def test_ws_e2e_binary_pcm_voice_lock_and_stt_retry() -> None:
             assert frame["type"] == "voice.lock"
             assert frame["payload"]["branch_id"] == 2
             assert frame["payload"]["text"] == "circuit breaker timeout"
+            assert frame["payload"]["prefix"] == "Root cause was"
+            assert frame["payload"]["display_script"] == "Root cause was circuit breaker timeout"
 
             # Verify stt.retry opens a fresh socket cleanly
             await ws.send(json.dumps({"type": "stt.retry", "seq": 5, "payload": {}}))
@@ -524,3 +526,48 @@ async def test_ws_e2e_binary_pcm_voice_lock_and_stt_retry() -> None:
             assert len(created) >= 2
     finally:
         await app.stop()
+
+
+def test_voice_lock_immediately_replaces_misheard_suffix_and_preserves_across_chain() -> None:
+    """User says 'thank you', sees branch 'for your help', says 'for you have' -> script immediately
+    replaces 'for you have' with 'for your help' and preserves the correction across chained turns."""
+    aligner = TranscriptAligner()
+    aligner.set_offered_branches(
+        [
+            (1, "for your help"),
+            (2, "so much today"),
+        ],
+        spoken_prefix="thank you",
+    )
+
+    # First partial word 'for' does not lock yet
+    partial = aligner.process_stt_snapshot("thank you for", is_final=False)
+    assert partial.voice_locked_branch_id is None
+    assert partial.display_script == "thank you for"
+
+    # Mispronounced 'for you have' satisfies voice-lock -> immediately replaces suffix with 'for your help'
+    locked = aligner.process_stt_snapshot("thank you for you have", is_final=False)
+    assert locked.voice_locked_branch_id == 1
+    assert locked.voice_locked_text == "for your help"
+    assert locked.committed_prefix == "thank you"
+    assert locked.display_script == "thank you for your help"
+
+    # Chained follow-up branches offered right after lock
+    aligner.set_offered_branches(
+        [
+            (1, "with the release"),
+            (2, "on this ticket"),
+        ],
+        spoken_prefix="thank you for your help",
+        preserve_lock=True,
+    )
+
+    # User keeps speaking past 'for you have' into chained branch 'with the release' ->
+    # previously corrected 'for your help' MUST stay intact and never revert to 'for you have'!
+    chained = aligner.process_stt_snapshot(
+        "thank you for you have with the release", is_final=False
+    )
+    assert chained.voice_locked_branch_id == 1
+    assert chained.voice_locked_text == "with the release"
+    assert chained.committed_prefix == "thank you for your help"
+    assert chained.display_script == "thank you for your help with the release"

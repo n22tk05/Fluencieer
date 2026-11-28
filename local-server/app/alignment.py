@@ -127,6 +127,7 @@ def token_similarity(spoken: str, target: str) -> float:
 class AlignmentUpdate:
     turn_epoch: int
     display_script: str
+    committed_prefix: str | None = None
     voice_locked_branch_id: int | None = None
     voice_locked_text: str | None = None
     off_script: bool = False
@@ -141,6 +142,7 @@ class TranscriptAligner:
     def __init__(self) -> None:
         self._turn_epoch: int = 0
         self._committed_stt_prefix: str = ""
+        self._base_script_at_offer: str = ""
         self._prefix_tokens_at_offer: int = 0
         self._offer_ts: float = 0.0
         self._was_off_script: bool = False
@@ -168,6 +170,7 @@ class TranscriptAligner:
         """Advance `turn_epoch` and clear per-turn alignment state."""
         self._turn_epoch += 1
         self._committed_stt_prefix = ""
+        self._base_script_at_offer = ""
         self._prefix_tokens_at_offer = 0
         self._was_off_script = False
         self._active_branches.clear()
@@ -190,6 +193,7 @@ class TranscriptAligner:
         self._active_branches = [
             (bid, text, normalize_tokens(text)) for bid, text in branches if text.strip()
         ]
+        self._base_script_at_offer = spoken_prefix.strip() or self._committed_stt_prefix.strip()
         self._prefix_tokens_at_offer = max(
             len(normalize_tokens(spoken_prefix)),
             len(normalize_tokens(self._committed_stt_prefix)),
@@ -252,8 +256,35 @@ class TranscriptAligner:
                 extra_raw = " ".join(raw_words[extra_start:]).strip()
                 base_continuous = self._format_locked_display()
                 continuous = f"{base_continuous} {extra_raw}".strip() if extra_raw else base_continuous
+                next_lock_offset = self._prefix_tokens_at_lock + locked_len
                 self._clear_lock()
+                # Preserve the corrected locked phrase so later raw STT deltas never revert it
+                self._base_script_at_offer = base_continuous
+                self._prefix_tokens_at_offer = next_lock_offset
                 self._committed_stt_prefix = continuous
+
+                # Immediately voice-lock chained follow-up branches if extra spoken words already match
+                if self._active_branches and extra_raw:
+                    extra_tokens = normalize_tokens(extra_raw)
+                    chained_decision = self._score_voice_lock(extra_tokens)
+                    if chained_decision is not None:
+                        bid, btext = chained_decision
+                        self._committed_stt_prefix = base_continuous
+                        self._locked_branch_id = bid
+                        self._locked_branch_text = btext
+                        self._locked_branch_tokens = normalize_tokens(btext)
+                        self._consumed_index = min(len(extra_tokens), len(self._locked_branch_tokens))
+                        self._prefix_tokens_at_lock = next_lock_offset
+                        self._was_off_script = False
+                        self._active_branches.clear()
+                        return AlignmentUpdate(
+                            turn_epoch=self._turn_epoch,
+                            display_script=self._format_locked_display(),
+                            committed_prefix=base_continuous,
+                            voice_locked_branch_id=bid,
+                            voice_locked_text=btext,
+                        )
+
                 return AlignmentUpdate(
                     turn_epoch=self._turn_epoch,
                     display_script=continuous,
@@ -269,12 +300,14 @@ class TranscriptAligner:
             )
 
         # Case 2: Branches are currently offered -> attempt async Voice-Lock or detect Off-Script
-        self._committed_stt_prefix = cleaned
+        effective_script = self._compose_offer_script(cleaned)
+        self._committed_stt_prefix = effective_script
         if self._active_branches and len(stt_tokens) > self._prefix_tokens_at_offer:
             # If branches were offered while spoken_prefix was still empty (0 tokens) because Gemini Live
             # STT takes ~400-800ms to arrive, treat the first arriving pre-pause STT within 1.2s as
             # completing the pre-pause prefix rather than a false off-script trigger!
             if self._prefix_tokens_at_offer == 0 and (time.monotonic() - self._offer_ts) < 1.2:
+                self._base_script_at_offer = cleaned
                 self._prefix_tokens_at_offer = len(stt_tokens)
                 return AlignmentUpdate(
                     turn_epoch=self._turn_epoch,
@@ -285,8 +318,13 @@ class TranscriptAligner:
             decision = self._score_voice_lock(delta_tokens)
             if decision is not None:
                 bid, btext = decision
-                # Preserve only the spoken prefix before the locked branch so UI never duplicates locked text
-                prefix_only = " ".join(cleaned.split()[: self._prefix_tokens_at_offer]).strip()
+                # Replace the spoken suffix (e.g. misheard "for you have") with the canonical locked branch
+                # ("for your help") while preserving the clean prefix before the offer ("thank you")!
+                prefix_only = (
+                    self._base_script_at_offer
+                    if self._base_script_at_offer
+                    else " ".join(cleaned.split()[: self._prefix_tokens_at_offer]).strip()
+                )
                 self._committed_stt_prefix = prefix_only
                 self._locked_branch_id = bid
                 self._locked_branch_text = btext
@@ -298,6 +336,7 @@ class TranscriptAligner:
                 return AlignmentUpdate(
                     turn_epoch=self._turn_epoch,
                     display_script=self._format_locked_display(),
+                    committed_prefix=prefix_only,
                     voice_locked_branch_id=bid,
                     voice_locked_text=btext,
                 )
@@ -310,7 +349,7 @@ class TranscriptAligner:
                 self._was_off_script = False
                 return AlignmentUpdate(
                     turn_epoch=self._turn_epoch,
-                    display_script=cleaned,
+                    display_script=effective_script,
                     on_script_recovered=recovered,
                 )
 
@@ -334,15 +373,25 @@ class TranscriptAligner:
                     self._was_off_script = True
                     return AlignmentUpdate(
                         turn_epoch=self._turn_epoch,
-                        display_script=cleaned,
+                        display_script=effective_script,
                         off_script=True,
                         off_script_word=last_tok,
                     )
 
         return AlignmentUpdate(
             turn_epoch=self._turn_epoch,
-            display_script=cleaned,
+            display_script=effective_script,
         )
+
+    def _compose_offer_script(self, cleaned: str) -> str:
+        """Preserve any previously corrected locked prefix while appending new trailing STT words."""
+        if not self._base_script_at_offer or self._prefix_tokens_at_offer <= 0:
+            return cleaned
+        raw_words = cleaned.split()
+        if len(raw_words) <= self._prefix_tokens_at_offer:
+            return self._base_script_at_offer
+        tail_raw = " ".join(raw_words[self._prefix_tokens_at_offer :]).strip()
+        return f"{self._base_script_at_offer} {tail_raw}".strip() if tail_raw else self._base_script_at_offer
 
     def _best_branch_word_overlap(self, spoken_tokens: list[str]) -> float:
         best = 0.0
@@ -367,9 +416,10 @@ class TranscriptAligner:
 
             # 1. Head-starter score (word #0 + optional word #1)
             if len(first_target) <= 3:
-                if first_spoken == first_target and len(delta_tokens) >= 2 and len(b_toks) >= 2:
+                sim1 = token_similarity(first_spoken, first_target)
+                if sim1 >= 0.75 and len(delta_tokens) >= 2 and len(b_toks) >= 2:
                     sim2 = token_similarity(delta_tokens[1], b_toks[1])
-                    head_score = (1.0 + sim2) / 2.0
+                    head_score = (sim1 + sim2) / 2.0
                 elif first_spoken == first_target and (len(b_toks) == 1 or len(self._active_branches) == 1):
                     head_score = 0.90
                 else:
