@@ -39,3 +39,5 @@ docs
 .venv
 .pytest_cache
 node_modules
+chrome-extension/dist/
+*.egg-info/
