@@ -7,22 +7,24 @@
 
 ## 1. Tính năng hiện tại (Phases 1–4)
 
-- **Gợi ý 1–3 nhánh động siêu nhanh (`P50 = 103.23 ms` trên RTX 3050):**
-  - Prefill nền song song 3 slot (`n_predict=0`), **Parallel Fact-Locking** (`top1 >= 68%`, chống bịa tên/số/ngày), **Confidence Floor**, cắt câu sạch **Clean-Cut** (chống câu lửng, ngoặc mở lẻ, `0%` lọt chữ CJK), và gộp nhánh trùng.
-  - Tự động **chaining sinh ngay lượt nhánh kế tiếp** ngay khi bạn khóa nhánh bằng phím `1/2/3` hoặc `Voice-Lock`, giữ nguyên script xuyên suốt cả mạch nói.
-  - Tra **Keyword & Collocation Gloss tiếng Việt** cục bộ (`< 1 ms`, 74 collocation cốt lõi, không IPA, tương phản WCAG AAA `#475569`).
+- **Gợi ý 1–3 nhánh động siêu nhanh (`P50 = 113.96 ms`, first partial `40.41 ms` trên RTX 3050):**
+  - Prefill nền song song 3 slot (`n_predict=0`, `llama_ctx_size = 6144` / `2,048` tokens/slot, Sliding Window `1150 / 1400` tự động đẩy các câu đã nói xong vào ngữ cảnh để không bao giờ tràn KV trong cuộc họp 60 phút).
+  - **Parallel Fact-Locking** (`top1 >= 68%`, chống bịa tên/số/ngày), **Adaptive Relative Confidence Floor** (`DIVERGENT-LOWP`, bể `32` ứng viên đầu câu, nhiệt độ bảo thủ `0.15/0.22/0.28`) kết hợp **Grounded Free-Decode Fallback** (`+FALLBACK`) bảo đảm không bao giờ trả màn hình trắng khi xác suất thấp.
+  - Cắt câu sạch **Clean-Cut** đa ngành (không cắt nhầm danh từ họp phổ biến như `update`, `support`, `check`; `0%` lọt CJK), **loại bỏ thẳng nhánh trùng `overlap > 65%`** (`overlap = 0.00`).
+  - Tự động **chaining sinh ngay lượt nhánh kế tiếp** ngay khi bạn khóa nhánh bằng phím `1/2/3` (đồng bộ `turn_epoch` chống ghi đè) hoặc `Voice-Lock`, giữ nguyên script xuyên suốt mạch nói.
+  - Tra **Keyword & Collocation Gloss tiếng Việt** cục bộ (`< 1 ms`, **143** thuật ngữ họp đa ngành, không IPA, tương phản WCAG AAA `#475569`, tự ẩn dòng gloss khi nhánh không có từ cần chú thích).
 - **Chuyển giọng nói của bạn thành chữ live (`Gemini Live STT` — Dual-Socket):**
-  - `Dual-Socket Make-Before-Break` tự xoay vòng kết nối lúc `8:45` (trước mốc 10 phút) với 0 mất âm tiết và 0 banner làm phiền.
-  - **Anchor-Word Voice-Lock** (so khớp dung sai giọng Việt trên cửa sổ 5 từ đầu, biên `>= 15%`), **Transcript-to-Script Alignment** nuốt echo STT trễ không lặp chữ, luật **2 từ lệch liên tiếp** mới báo `off.script`, và tự bỏ mờ hoàn nguyên (`on.script`) khi STT tự sửa khớp lại nhánh.
+  - `Dual-Socket Make-Before-Break` tự xoay vòng kết nối lúc `8:45` (trước mốc 10 phút), batch âm thanh `100 ms` (`3,200 bytes`), prewarm kết nối WSS ngay khi vào phiên Live, tự nhận `custom_vocabulary` tới **1,000 thuật ngữ**, và tự kết nối lại bền bỉ (backoff trần 30s) khi rớt mạng.
+  - Chống lặp khi Gemini tự sửa câu cũ (`SequenceMatcher >= 0.80`), **Anchor-Word Voice-Lock** (dung sai giọng Việt trên cửa sổ 5 từ đầu, biên `>= 15%`), **tự sửa ngay phần nghe nhầm thành đúng nhánh đã khóa** (vd: `"for you have"` -> `"for your help"`, chỉ hiện đúng 1 lần tô xanh), luật **2 từ lệch liên tiếp** mới báo `off.script`, và tự bỏ mờ hoàn nguyên (`on.script`).
   - Tự rơi về **Degraded Mode** (kèm nút `Thử lại`) khi thiếu `GEMINI_API_KEY`, gặp `429` hoặc mất mạng — LLM cục bộ, phụ đề Meet và phím `1/2/3` vẫn chạy bình thường.
 - **Chrome MV3 Side Panel tối ưu cho Google Meet (`320–420px`, `<= 560px` chiều cao):**
-  - Chỉ gắn `MutationObserver` có phạm vi vào nút Mic, nút CC và vùng phụ đề Meet (0 `document.body` observer, `< 3–5%` CPU), hỗ trợ giao diện Meet tiếng Anh & tiếng Việt, lọc phụ đề của chính mình 3 lớp.
-  - `AudioWorklet` chuyển âm thanh về `16 kHz PCM16` (không ép `sampleRate`, an toàn tai nghe Bluetooth), pre-roll 240 ms, lọc nói liên tục 260 ms, khóa cứng khi tắt Mic Meet, phát hiện dừng giọng 1.5s và giữ nhánh đọc ổn định 12s.
+  - Chỉ gắn `MutationObserver` có phạm vi vào nút Mic, nút CC, sóng âm ô video và vùng phụ đề Meet (0 `document.body` observer, `< 3–5%` CPU), hỗ trợ giao diện Meet tiếng Anh & tiếng Việt, lọc phụ đề của chính mình thông minh (không bao giờ chặn phụ đề đối phương đã có tên rõ ràng).
+  - **Hybrid VAD** (ưu tiên tín hiệu nói gốc của Google Meet `self_caption` / `self_tile` `0ms` + RMS thích ứng dự phòng `120ms`), `AudioWorklet` resample về `16 kHz PCM16` (an toàn tai nghe Bluetooth), pre-roll `300ms`, tự kiểm tra `permissions.query` & xử lý `devicechange` / rút tai nghe, hiện script live ngay trong pha `speaking_active`, dừng giọng `1.5s` hiện nhánh và giữ nhánh đọc `12s`.
   - Chọn nhanh nhánh bằng phím `1 / 2 / 3` ngay trên tab Meet (không ảnh hưởng khung chat), `Alt+1/2/3`, click chuột, hoặc đọc thẳng theo nhánh.
 - **Bảo mật & vòng đời an toàn (`FR-13`, `FR-15`, `§5.5`):**
   - `llama-server.exe` gắn **Win32 Job Object** (`KILL_ON_JOB_CLOSE`, 0 tiến trình zombie), khóa `--api-key` ngẫu nhiên 256-bit, watchdog `/health` tự phục hồi mỗi 2s.
   - WebSocket chỉ mở trên `127.0.0.1`, kiểm tra chặt `Origin`, mã ghép nối 6 ký tự Crockford Base32 (TTL 5 phút, dùng 1 lần, khóa sau 5 lần sai) -> token phiên 256-bit chỉ giữ trong RAM (`0` secret trong `chrome.storage.local`), `max_clients=1`.
-  - Xóa sạch bộ đệm RAM (`0x00`) và 3 KV slot GPU trong `< 1 giây` khi đóng phiên hoặc đóng tab Meet.
+  - Xóa sạch bộ đệm RAM (`0x00`) và 3 KV slot GPU trong `~36 ms` (`< 1 giây` SLA, chặn wipe trùng thừa khi ngắt kết nối).
 
 ---
 
@@ -75,16 +77,18 @@ flowchart TB
 
 ---
 
-## 3. Thông số đo thực tế trên RTX 3050 (4 GB VRAM)
+## 3. Thông số đo thực tế trên RTX 3050 (4 GB VRAM, `llama_ctx_size = 6144`)
 
 | Chỉ số | Kết quả đo thực tế | Mục tiêu |
 |---|---:|---:|
-| Khởi động `llama-server.exe` (`mttr_ms`) | **1,913 ms (~1.91s)** | `<= 5,000 ms` |
-| GPU VRAM (`Qwen2.5 1.5B Q4_K_M`, `q8_0` KV) | **1,077 MB (~1.05 GB)** | `<= 1,800 MB` |
-| Windows Host RAM (Private / RSS) | **1,619 MB / 1,430 MB** | `<= 2,400 MB` |
-| Độ trễ sinh nhánh warm 3-slot (`P50` / `P95`) | **103.23 ms / 104.55 ms** | `<= 180 ms / 250 ms` |
+| Khởi động `llama-server.exe` (`startup_ms`) | **1,588.6 ms (~1.59s)** | `<= 5,000 ms` |
+| GPU VRAM riêng sidecar (`Qwen2.5 1.5B Q4_K_M`, `q8_0` KV) | **~1,077 MB (~1.05 GB)** | `<= 1,800 MB` |
+| Windows Host RAM (Private / RSS) | **1,667 MB / 1,434 MB** | `<= 2,400 MB` |
+| Độ trễ sinh nhánh warm 3-slot (`P50` / `P95`) | **113.96 ms / 117.56 ms** | `<= 180 ms / 250 ms` |
+| Live E2E Voice-Cut Demo (`L03_20s.wav @ 6.5s`) | **First partial `40.41 ms` · Total `228.16 ms` · `overlap=0.00`** | `<= 250 ms` P95 |
+| Xóa 3 slot KV (`wipe_ms` / disconnect teardown) | **35.6 – 37.5 ms / 0.16 ms** | `< 1,000 ms` |
 | Bộ 5 cấp độ chất lượng nhánh (`test_10`) | **20/20 Recall · 20/20 Anti-Trap · 0/20 CJK** | `100%` sạch |
-| Tra cứu Keyword Gloss (`GlossTrie`) | **`< 1 ms`** | `< 5 ms` |
+| Tra cứu Keyword Gloss (`GlossTrie`, 143 từ) | **`< 1 ms`** | `< 5 ms` |
 
 ---
 
@@ -109,7 +113,8 @@ flowchart TB
 │   │   ├── downloader.py         # Tải model HTTP Range resumable + SHA-256 + chống Zip-Slip
 │   │   ├── diagnostics.py        # Ring buffer chỉ lưu số liệu (không lưu text/audio)
 │   │   └── runtime_log.py        # Log thời gian thực có timestamp & độ trễ ms
-│   ├── assets/                   # model_manifest.json, en_vi_gloss_core.json
+│   ├── assets/                   # model_manifest.json, en_vi_gloss_core.json (143 mục đa ngành)
+│   ├── scripts/                  # demo_voice_cut.py (Demo E2E cắt file WAV + Context + STT + LLM)
 │   ├── tests/                    # Bộ unit & integration tests (pytest)
 │   ├── .env.example              # Mẫu biến môi trường (copy sang local-server/.env)
 │   └── pyproject.toml
@@ -172,22 +177,33 @@ Terminal sẽ in log khởi động GPU cùng mã ghép nối 6 ký tự:
 
 ---
 
-## 6. Kiểm thử & Benchmark
+## 6. Kiểm thử, Benchmark & Demo E2E trên máy
 
 ```powershell
 # Chạy toàn bộ unit & WS integration tests (Phases 1-4)
-cd local-server
-.venv\Scripts\pytest.exe -v
+local-server\.venv\Scripts\pytest.exe local-server/tests -q
 
 # Kiểm tra đường dẫn model/binary tự động phát hiện
+cd local-server
 .venv\Scripts\python.exe -m app.main --print-config
 .venv\Scripts\python.exe -m app.main --check-assets
 
-# Benchmark độ trễ sinh nhánh 3-slot warm trực tiếp trên GPU
+# Benchmark độ trễ sinh nhánh 3-slot warm trực tiếp trên GPU RTX 3050
 .venv\Scripts\python.exe -m app.main --benchmark-branch
 
 # Kiểm tra kết nối WS bằng mã ghép nối 6 ký tự (mở terminal thứ 2 khi server đang chạy)
 .venv\Scripts\python.exe -m app.main --probe-code <MA_6_KY_TU>
+```
+
+### Chạy Demo E2E cắt file voice thực tế (`demo_voice_cut.py`)
+Stream trực tiếp file `.wav` trong `sandbox-test/audio_samples/long/` (tự động xử lý cả `16 kHz mono` và `48 kHz stereo`) qua toàn bộ pipeline thật (`Context` + `Gemini Live STT` + `RTX 3050 Qwen2.5 1.5B`) và cắt tại một thời điểm bất kỳ:
+
+```powershell
+# Chọn ngẫu nhiên file voice & điểm cắt + phát loa Windows trong lúc demo
+local-server\.venv\Scripts\python.exe local-server\scripts\demo_voice_cut.py --play
+
+# Chỉ định file, thời điểm cắt (giây) và ngữ cảnh cuộc họp riêng
+local-server\.venv\Scripts\python.exe local-server\scripts\demo_voice_cut.py --file L03_20s.wav --cut 6.5 --play --notes-text "Q3 budget review with Finance. Target 15% savings before October 15." --opponent "Can you walk us through the current status and next steps?"
 ```
 
 ---
@@ -197,10 +213,10 @@ cd local-server
 | Phase | Milestone | Nội dung chính | Trạng thái |
 |---|---|---|---|
 | **Phase 1** | M1 | Local Server Core, Win32 Job Object sidecar, Loopback WS Auth, Resumable SHA-256 Downloader | Hoàn thành |
-| **Phase 2** | M1 | 3-Slot Branch Engine (`P50 = 103ms`), Pinned Prefix + Sliding Window, Gloss Trie | Hoàn thành |
-| **Phase 3** | M1 | Chrome MV3 Extension (Vanilla TS + esbuild), ARIA Meet Observer, AudioWorklet + VAD Gate | Hoàn thành |
-| **Phase 4** | M2 | Gemini Live Dual-Socket STT, Anchor-Word Voice-Lock, Instant Chaining, Off-Script Recovery | Hoàn thành |
-| **Phase 5** | M2 | Dịch phụ đề đối phương trên CPU (`EnViT5-CT2-INT8`, `0 VRAM`) & GitHub Issue/PR Fetcher | Kế tiếp |
+| **Phase 2** | M1 | 3-Slot Branch Engine (`P50 = 114ms`, `DIVERGENT-LOWP`, `+FALLBACK`), Sliding Window tự tách câu, Gloss Trie 143 từ | Hoàn thành |
+| **Phase 3** | M1 | Chrome MV3 Extension (Vanilla TS + esbuild), ARIA Meet Observer, AudioWorklet + Hybrid Meet VAD | Hoàn thành |
+| **Phase 4** | M2 | Gemini Live Dual-Socket STT (`100ms` batch, prewarm), Anchor-Word Voice-Lock sửa phần nghe nhầm, Instant Chaining, Demo E2E Voice-Cut | Hoàn thành |
+| **Phase 5** | M2 | Dịch phụ đề đối phương trên CPU (`EnViT5-CT2-INT8`, `0 VRAM`) & GitHub Issue/PR Fetcher trước họp | Kế tiếp |
 | **Phase 6** | M2 | System Tray (`pystray`), OS Keychain (`keyring`), BYOK UI, đóng gói `.exe` & Soak Test 60 phút | Kế hoạch |
 
 ---
