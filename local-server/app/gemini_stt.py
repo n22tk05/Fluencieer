@@ -101,10 +101,17 @@ def build_gemini_live_setup(
 
 
 _NORM_WORD_RE = re.compile(r"[a-z0-9']+")
+_NON_ASCII_WORD_RE = re.compile(r"\S*[^\x00-\x7f]\S*")
 
 
 def _norm_words(text: str) -> list[str]:
     return _NORM_WORD_RE.findall(text.lower())
+
+
+def _strip_non_ascii_words(text: str) -> str:
+    """Drop accidental non-English/Vietnamese diacritic words (e.g. 'ảo') from English STT."""
+    cleaned = _NON_ASCII_WORD_RE.sub("", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _merge_latest_snapshot(committed: str, incoming: str) -> str:
@@ -215,6 +222,7 @@ class GeminiLiveSttProxy:
         self._rotation_task: asyncio.Task[None] | None = None
         self._drain_tasks: set[asyncio.Task[None]] = set()
         self._ignore_until_pcm: bool = False
+        self._ended_turn_norm_words: list[str] = []
         self._tx_chunks_window: int = 0
         self._tx_bytes_window: int = 0
         self._tx_log_ts: float = time.monotonic()
@@ -323,11 +331,25 @@ class GeminiLiveSttProxy:
             self._primary_recv_task = None
 
         await self._graceful_close_socket(ws, recv_task)
-        self.reset_turn_snapshot()
+        self.reset_turn_snapshot(clear_history=True)
         self._pcm_buffer.clear()
 
-    def reset_turn_snapshot(self, *, suppress_until_audio: bool = False) -> None:
+    def reset_turn_snapshot(
+        self,
+        *,
+        suppress_until_audio: bool = False,
+        clear_history: bool = False,
+    ) -> None:
         """Reset turn-level deduplication state on turn end / teardown."""
+        if clear_history:
+            self._ended_turn_norm_words.clear()
+        else:
+            prev_text = self._committed_turn or self._latest_interim
+            if prev_text:
+                self._ended_turn_norm_words.extend(_norm_words(prev_text))
+                # Bound memory to last 300 words of current socket
+                if len(self._ended_turn_norm_words) > 300:
+                    self._ended_turn_norm_words = self._ended_turn_norm_words[-300:]
         self._committed_turn = ""
         self._latest_interim = ""
         self._first_interim_emitted = False
@@ -350,13 +372,24 @@ class GeminiLiveSttProxy:
         await self._send_audio_bytes(payload_bytes)
 
     async def flush_turn_end(self) -> None:
-        """Flush remaining PCM bytes + 300ms silence pad so Gemini emits final syllable."""
+        """Flush remaining PCM bytes + 300ms silence pad and signal `audioStreamEnd` so Gemini
+        closes the current transcription turn and starts fresh on the next user utterance."""
         if not self._running:
             return
         remaining = bytes(self._pcm_buffer)
         self._pcm_buffer.clear()
         padded = remaining + (b"\x00" * SILENCE_PAD_BYTES)
         await self._send_audio_bytes(padded)
+        async with self._swap_lock:
+            ws = self._primary_ws
+        if ws is not None:
+            try:
+                await asyncio.wait_for(
+                    ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}})),
+                    timeout=0.45,
+                )
+            except Exception:
+                pass
 
     def update_vocabulary(self, vocabulary: list[str]) -> None:
         """Schedule debounced (6s) Make-Before-Break swap with updated `custom_vocabulary` (FR-5)."""
@@ -401,6 +434,7 @@ class GeminiLiveSttProxy:
                 old_recv = self._primary_recv_task
                 self._primary_ws = standby_ws
                 self._primary_recv_task = standby_recv
+                self._ended_turn_norm_words.clear()
                 self._last_swap_ts = time.monotonic()
                 self._rotations_count += 1
 
@@ -540,10 +574,62 @@ class GeminiLiveSttProxy:
                 setup_future.set_exception(exc)
             await self._handle_socket_drop(ws, "STT_RECV_ERROR")
 
+    def _strip_previous_turn_echo(self, text: str) -> str:
+        """Strip carried-over previous-turn prefix OR trailing sentence echo on the same socket."""
+        if not self._ended_turn_norm_words:
+            return text
+        inc_norm = _norm_words(text)
+        prev_len = len(self._ended_turn_norm_words)
+        if not inc_norm:
+            return ""
+        if len(inc_norm) <= prev_len:
+            # Whole snapshot may be a leading OR trailing echo of the ended turn
+            if len(inc_norm) >= 3:
+                head_ratio = SequenceMatcher(
+                    None, self._ended_turn_norm_words[: len(inc_norm)], inc_norm
+                ).ratio()
+                tail_ratio = SequenceMatcher(
+                    None, self._ended_turn_norm_words[-len(inc_norm) :], inc_norm
+                ).ratio()
+                if max(head_ratio, tail_ratio) >= 0.72:
+                    return ""
+            return text
+
+        ratio = SequenceMatcher(None, self._ended_turn_norm_words, inc_norm[:prev_len]).ratio()
+        if ratio < 0.72:
+            # Also check if a trailing suffix (>= 4 words) of ended turn was prepended
+            for tail_k in range(min(prev_len, 16), 3, -1):
+                if (
+                    SequenceMatcher(
+                        None, self._ended_turn_norm_words[-tail_k:], inc_norm[:tail_k]
+                    ).ratio()
+                    >= 0.78
+                ):
+                    raw_words = text.split()
+                    skipped = 0
+                    idx = 0
+                    while idx < len(raw_words) and skipped < tail_k:
+                        skipped += len(_norm_words(raw_words[idx]))
+                        idx += 1
+                    return " ".join(raw_words[idx:]).strip()
+            return text
+
+        # Advance raw whitespace tokens past `prev_len` normalized words
+        raw_words = text.split()
+        skipped = 0
+        idx = 0
+        while idx < len(raw_words) and skipped < prev_len:
+            skipped += len(_norm_words(raw_words[idx]))
+            idx += 1
+        return " ".join(raw_words[idx:]).strip()
+
     async def _handle_transcript_fragment(self, raw_text: str, *, is_final: bool) -> None:
         if self._ignore_until_pcm:
             return
-        cleaned = re.sub(r"\s+", " ", raw_text).strip()
+        cleaned = _strip_non_ascii_words(re.sub(r"\s+", " ", raw_text).strip())
+        if not cleaned:
+            return
+        cleaned = self._strip_previous_turn_echo(cleaned)
         if not cleaned:
             return
 

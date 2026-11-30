@@ -53,8 +53,40 @@ LOW_PROB_FLOOR_REL = 0.25
 STARTER_N_PROBS = 32
 DEFAULT_N_PREDICT = 11
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
+EOS_STOP_THRESHOLD = 0.45
+CHAINED_EOS_STOP_THRESHOLD = 0.25
 # Allow English words, numbers, percentages, currencies, and alphanumeric ticket IDs (UI-104, OAuth2, Q3, $500, 20%)
 _VALID_STARTER_RE = re.compile(r"^[A-Za-z0-9$€£¥%][A-Za-z0-9\-_/.%$]*$")
+_EOS_TOKEN_SET = frozenset({".", "!", "?", "...", "<|im_end|>", "<|endoftext|>", "</s>"})
+_TERMINAL_PUNCT_RE = re.compile(r"([.!?])(?:\s|$)")
+
+
+def _is_eos_token(raw_tok: str) -> bool:
+    if "\n" in raw_tok:
+        return True
+    stripped = raw_tok.strip()
+    if not stripped:
+        return False
+    return stripped in _EOS_TOKEN_SET or stripped.startswith((".", "!", "?"))
+
+
+def _detect_terminal_ending(
+    raw_text: str,
+    *,
+    stopped_eos: bool,
+    ended_sentence: bool,
+    allow_ending: bool,
+) -> tuple[bool, str]:
+    """Return (True, punct) ONLY when the turn is already substantive (`allow_ending=True`)
+    and the completion genuinely ended a sentence/turn (never on clause-break early stops!).
+    """
+    if not allow_ending or not (stopped_eos or ended_sentence):
+        return False, ""
+    stripped = raw_text.rstrip()
+    if not stripped:
+        return False, ""
+    last_ch = stripped[-1]
+    return True, (last_ch if last_ch in ".!?" else ".")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +96,7 @@ class BranchOption:
     gloss: str
     speakable: bool
     speak_reason: str
+    is_ending: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,6 +105,7 @@ class BranchOption:
             "gloss": self.gloss,
             "speakable": self.speakable,
             "speak_reason": self.speak_reason,
+            "is_ending": self.is_ending,
         }
 
 
@@ -85,6 +119,7 @@ class BranchGenerationResult:
     total_ms: float
     max_overlap: float
     cancelled: bool = False
+    turn_complete: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +131,7 @@ class BranchGenerationResult:
             "total_ms": self.total_ms,
             "max_overlap": self.max_overlap,
             "cancelled": self.cancelled,
+            "turn_complete": self.turn_complete,
         }
 
 
@@ -113,7 +149,7 @@ class BranchEngine:
         *,
         num_slots: int = 3,
         n_predict: int = DEFAULT_N_PREDICT,
-        prefill_debounce_s: float = 0.15,
+        prefill_debounce_s: float = 0.70,
     ) -> None:
         self._get_client = client_provider
         self._gloss = gloss_trie
@@ -212,12 +248,70 @@ class BranchEngine:
             self._diagnostics.record("BRANCH_GEN_ABORTED", abort_ms=abort_ms)
         return abort_ms
 
+    async def summarize_notes_local(
+        self,
+        raw_notes: str,
+        *,
+        max_tokens: int = 180,
+    ) -> str | None:
+        """One-time PREP summarization via local Qwen2.5 1.5B (0 bytes leave 127.0.0.1).
+
+        Produces a factual summary explaining mechanisms/decisions/numbers instead of bare
+        section titles. Returns None on error/timeout so caller falls back to TF-IDF extractor.
+        """
+        cleaned = re.sub(r"\s+", " ", raw_notes).strip()
+        if len(cleaned.split()) < 25:
+            return None
+
+        doc_excerpt = " ".join(cleaned.split()[:900])
+        prompt = (
+            "<|im_start|>system\n"
+            "Summarize the meeting document into concise factual bullet points for a live speaker. "
+            "Include concrete definitions, mechanisms, numbers, decisions, and steps. "
+            "Never list bare headings without explaining them. Keep under 150 words.<|im_end|>\n"
+            f"<|im_start|>user\nDocument:\n{doc_excerpt}\n\nConcise factual summary:<|im_end|>\n"
+            "<|im_start|>assistant\n"
+        )
+        t0 = time.perf_counter()
+        try:
+            client = self._get_client()
+            resp = await client.post(
+                "/completion",
+                json={
+                    "prompt": prompt,
+                    "n_predict": max_tokens,
+                    "temperature": 0.15,
+                    "stream": False,
+                    "cache_prompt": False,
+                    "id_slot": 0,
+                    "stop": ["<|im_end|>"],
+                },
+                timeout=8.0,
+            )
+            resp.raise_for_status()
+            raw_out = str(resp.json().get("content") or "").strip()
+            if not raw_out or contains_cjk(raw_out):
+                return None
+            summary = re.sub(r"\s+", " ", raw_out).strip()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            log_event(
+                "INFER/SUMMARY",
+                "local LLM prep summary generated",
+                chars=len(summary),
+                elapsed_ms=elapsed_ms,
+            )
+            return summary
+        except Exception as exc:
+            log_event("INFER/SUMMARY", "local LLM summary skipped (fallback to TF-IDF)", err=type(exc).__name__)
+            return None
+
     async def generate_branches(
         self,
         *,
         request_id: str,
         prompt: str,
         spoken_prefix: str = "",
+        chained: bool = False,
         on_partial: PartialBranchCallback | None = None,
     ) -> BranchGenerationResult:
         """Run the 5-layer parallel branch generator for a pause-trigger event."""
@@ -229,6 +323,7 @@ class BranchEngine:
                 request_id=request_id,
                 prompt=prompt,
                 spoken_prefix=spoken_prefix,
+                chained=chained,
                 on_partial=on_partial,
             ),
             name=f"branch-gen-{request_id}",
@@ -259,10 +354,11 @@ class BranchEngine:
         request_id: str,
         prompt: str,
         spoken_prefix: str,
+        chained: bool = False,
         on_partial: PartialBranchCallback | None,
     ) -> BranchGenerationResult:
         t0 = time.perf_counter()
-        starters_with_probs, topk_ms = await self._get_top_starters(
+        starters_with_probs, topk_ms, eos_prob = await self._get_top_starters(
             prompt=prompt,
             spoken=spoken_prefix,
             slot_id=0,
@@ -270,8 +366,40 @@ class BranchEngine:
         )
         top1_tok, top1_prob = starters_with_probs[0]
 
+        # Natural Sentence-End Stop Gate: when the model strongly wants to end the sentence
+        # (especially during chained hops), stop forcing low-prob run-on filler!
+        spoken_words = len(re.findall(r"[A-Za-z0-9']+", spoken_prefix))
+        should_stop = spoken_words >= 8 and (
+            eos_prob >= EOS_STOP_THRESHOLD
+            or (chained and eos_prob >= CHAINED_EOS_STOP_THRESHOLD)
+            or (chained and top1_prob < 0.12 and eos_prob >= 0.15)
+        )
+        if should_stop:
+            mode_tag = f"TURN-COMPLETE(eos={int(eos_prob * 100)}%)"
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            log_event(
+                "INFER/BRANCH",
+                "turn complete (natural stop)",
+                req=request_id,
+                mode=mode_tag,
+                eos_prob=round(eos_prob, 2),
+                total_ms=total_ms,
+            )
+            return BranchGenerationResult(
+                request_id=request_id,
+                mode=mode_tag,
+                branches=[],
+                topk_ms=topk_ms,
+                decode_ms=0.0,
+                total_ms=total_ms,
+                max_overlap=0.0,
+                turn_complete=True,
+            )
+
         t_decode0 = time.perf_counter()
         cleaned_branches: list[str] = []
+        ending_map: dict[str, tuple[bool, str]] = {}
+        allow_ending = chained or spoken_words >= 15
         mode_tag = "DIVERGENT"
 
         if top1_prob >= FACT_LOCK_THRESHOLD:
@@ -302,9 +430,16 @@ class BranchEngine:
                 )
             raw_results = await asyncio.gather(*coros)
             for idx, res in enumerate(raw_results):
-                phrase = clean_cut_branch(top1_tok + res["raw_text"], res["hit_limit"])
+                raw_full = top1_tok + res["raw_text"]
+                phrase = clean_cut_branch(raw_full, res["hit_limit"])
                 if not phrase:
                     continue
+                ending_map[phrase.lower()] = _detect_terminal_ending(
+                    raw_full,
+                    stopped_eos=bool(res.get("stopped_eos")),
+                    ended_sentence=bool(res.get("ended_sentence")),
+                    allow_ending=allow_ending,
+                )
                 if not cleaned_branches:
                     cleaned_branches.append(phrase)
                 elif (
@@ -348,8 +483,15 @@ class BranchEngine:
                 )
             )
             for idx, res in enumerate(raw_results):
-                phrase = clean_cut_branch(active[idx][0] + res["raw_text"], res["hit_limit"])
+                raw_full = active[idx][0] + res["raw_text"]
+                phrase = clean_cut_branch(raw_full, res["hit_limit"])
                 if phrase:
+                    ending_map[phrase.lower()] = _detect_terminal_ending(
+                    raw_full,
+                    stopped_eos=bool(res.get("stopped_eos")),
+                    ended_sentence=bool(res.get("ended_sentence")),
+                    allow_ending=allow_ending,
+                )
                     cleaned_branches.append(phrase)
 
             # Pairwise overlap (>65%) or repeat-bug replacement using qualified #4/#5;
@@ -385,9 +527,16 @@ class BranchEngine:
                         branch_idx=i,
                         on_partial=on_partial,
                     )
-                    alt_phrase = clean_cut_branch(alt_tok + alt_res["raw_text"], alt_res["hit_limit"])
+                    alt_raw = alt_tok + alt_res["raw_text"]
+                    alt_phrase = clean_cut_branch(alt_raw, alt_res["hit_limit"])
                     if not alt_phrase or has_word_repeat_bug(alt_phrase):
                         continue
+                    ending_map[alt_phrase.lower()] = _detect_terminal_ending(
+                        alt_raw,
+                        stopped_eos=bool(alt_res.get("stopped_eos")),
+                        ended_sentence=bool(alt_res.get("ended_sentence")),
+                        allow_ending=allow_ending,
+                    )
                     sa = content_word_set(alt_phrase)
                     dup_alt = any(
                         cleaned_branches[j]
@@ -415,13 +564,20 @@ class BranchEngine:
             ok_sp, sp_reason = is_speakable(phrase, allow_single_fact=allow_single)
             if not ok_sp:
                 continue
+            is_end, punct = ending_map.get(phrase.lower(), (False, ""))
+            display_en = (
+                f"{phrase}{punct}"
+                if is_end and punct and not phrase.endswith((".", "!", "?"))
+                else phrase
+            )
             options.append(
                 BranchOption(
                     id=len(options) + 1,
-                    en=phrase,
+                    en=display_en,
                     gloss=self._gloss.lookup(phrase),
                     speakable=ok_sp,
                     speak_reason=sp_reason,
+                    is_ending=is_end,
                 )
             )
 
@@ -440,14 +596,26 @@ class BranchEngine:
             fb_phrase = clean_cut_branch(fb_res["raw_text"], fb_res["hit_limit"])
             ok_fb, _ = is_speakable(fb_phrase, allow_single_fact=False) if fb_phrase else (False, "empty")
             if fb_phrase and ok_fb and not contains_cjk(fb_phrase):
+                fb_end, fb_punct = _detect_terminal_ending(
+                    fb_res["raw_text"],
+                    stopped_eos=bool(fb_res.get("stopped_eos")),
+                    ended_sentence=bool(fb_res.get("ended_sentence")),
+                    allow_ending=allow_ending,
+                )
+                fb_display = (
+                    f"{fb_phrase}{fb_punct}"
+                    if fb_end and fb_punct and not fb_phrase.endswith((".", "!", "?"))
+                    else fb_phrase
+                )
                 mode_tag = f"{mode_tag}+FALLBACK"
                 options.append(
                     BranchOption(
                         id=1,
-                        en=fb_phrase,
+                        en=fb_display,
                         gloss=self._gloss.lookup(fb_phrase),
                         speakable=True,
                         speak_reason="grounded_fallback",
+                        is_ending=fb_end,
                     )
                 )
 
@@ -468,6 +636,12 @@ class BranchEngine:
             total_ms=total_ms,
             overlap=max_ov,
         )
+        for opt in options:
+            log_event(
+                "INFER/BRANCH",
+                f"  [{opt.id}] {opt.en}{' [END]' if opt.is_ending else ''}",
+                gloss=opt.gloss or "-",
+            )
         return BranchGenerationResult(
             request_id=request_id,
             mode=mode_tag,
@@ -485,7 +659,7 @@ class BranchEngine:
         spoken: str,
         slot_id: int,
         max_candidates: int,
-    ) -> tuple[list[tuple[str, float]], float]:
+    ) -> tuple[list[tuple[str, float]], float, float]:
         client = self._get_client()
         t0 = time.perf_counter()
         resp = await client.post(
@@ -519,9 +693,24 @@ class BranchEngine:
         starters: list[tuple[str, float]] = []
         seen: set[str] = set()
         weak_count = 0
+        eos_prob = 0.0
 
         for item in probs:
             tok = str(item.get("token") or item.get("tok_str") or item.get("content") or "")
+            if "prob" in item and item["prob"] is not None:
+                p = float(item["prob"])
+            elif "logprob" in item and item["logprob"] is not None:
+                p = math.exp(float(item["logprob"]))
+            else:
+                p = 0.10
+
+            if _is_eos_token(tok):
+                eos_prob += p
+                continue
+
+            if len(starters) >= max_candidates:
+                continue
+
             cleaned = tok.strip()
             has_digit = any(ch.isdigit() for ch in cleaned)
             min_len = 1 if has_digit else 2
@@ -534,12 +723,6 @@ class BranchEngine:
             norm = cleaned.lower()
             if norm in seen:
                 continue
-            if "prob" in item and item["prob"] is not None:
-                p = float(item["prob"])
-            elif "logprob" in item and item["logprob"] is not None:
-                p = math.exp(float(item["logprob"]))
-            else:
-                p = 0.10
 
             if is_grammar_clash(spoken, norm, p):
                 continue
@@ -554,8 +737,6 @@ class BranchEngine:
             needs_space = bool(prompt) and not prompt[-1].isspace()
             formatted_tok = f" {cleaned}" if needs_space else cleaned
             starters.append((formatted_tok, round(p, 4)))
-            if len(starters) >= max_candidates:
-                break
 
         if not starters:
             c0 = str(data.get("content") or "").strip()
@@ -566,7 +747,7 @@ class BranchEngine:
             else:
                 starters.append((f"{prefix_sp}confirm", 0.10))
 
-        return starters, topk_ms
+        return starters, topk_ms, min(1.0, round(eos_prob, 4))
 
     async def _stream_completion(
         self,
@@ -594,6 +775,8 @@ class BranchEngine:
         tokens: list[str] = []
         hit_limit = False
         early_stopped = False
+        stopped_eos = False
+        ended_sentence = False
         last_partial_words = 0
 
         async with client.stream("POST", "/completion", json=payload, timeout=15.0) as resp:
@@ -618,8 +801,11 @@ class BranchEngine:
                         last_partial_words = len(words)
                         await on_partial(request_id, branch_idx + 1, acc)
 
-                    if len(words) >= 3 and re.search(r"[.;?!]\s*$", acc):
+                    # Never early-stop on decimal dots (e.g. "around 1." before "1 GB VRAM")
+                    if len(words) >= 3 and re.search(r"(?<!\d)\.\s*$|[;?!]\s*$", acc):
                         early_stopped = True
+                        if re.search(r"(?<!\d)\.\s*$|[?!]\s*$", acc):
+                            ended_sentence = True
                         break
                     if len(words) >= 5:
                         last_w = words[-1].strip(".,!?").lower()
@@ -629,10 +815,13 @@ class BranchEngine:
 
                 if chunk.get("stop"):
                     hit_limit = bool(chunk.get("stopped_limit", False))
+                    stopped_eos = bool(chunk.get("stopped_eos", False) or chunk.get("stopped_word", False))
                     break
 
         return {
             "raw_text": "".join(tokens),
             "hit_limit": hit_limit and not early_stopped,
+            "stopped_eos": stopped_eos,
+            "ended_sentence": ended_sentence,
             "n_tokens": len(tokens),
         }

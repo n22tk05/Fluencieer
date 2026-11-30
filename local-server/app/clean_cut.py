@@ -50,6 +50,7 @@ STOP_WORDS: frozenset[str] = WEAK_STARTERS | DANGLING_ENDINGS | {"we", "i", "it"
 
 _CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 _UNMATCHED_OPEN_PAREN_TAIL_RE = re.compile(r"\s*\([^)]*$")
+_SPEAKER_PREFIX_RE = re.compile(r"^(?:Me|Partner|User|Assistant)\s*:\s*", re.IGNORECASE)
 
 
 def contains_cjk(text: str) -> bool:
@@ -77,6 +78,14 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
     6. Cap at 8 words and strip trailing dangling endings.
     """
     text = re.sub(r"\s+", " ", raw_text).strip()
+    # Reject any branch containing dialogue speaker labels (`Me:`, `Partner:`, etc.) anywhere
+    if re.search(r"\b(?:me|partner|user|opponent|assistant|speaker)\s*:", text, re.IGNORECASE):
+        return ""
+    # Reject meta-prompt leakage (e.g. "Let's continue the conversation smoothly")
+    if re.search(r"\bcontinue\s+the\s+(?:conversation|meeting)\b", text, re.IGNORECASE):
+        return ""
+    # Strip raw Markdown backticks / bold markers so spoken teleprompter stays clean
+    text = text.replace("`", "").replace("**", "").strip()
     if not text or contains_cjk(text):
         return ""
 
@@ -84,7 +93,8 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
     if not text:
         return ""
 
-    m_hard = re.search(r"[.;?!]", text)
+    # Split on hard sentence punctuation, but NEVER split inside decimals/IPs/versions (e.g. 1.1 GB, 1.5B, 127.0.0.1)
+    m_hard = re.search(r"(?<!\d)\.(?!\d)|[;?!]", text)
     if m_hard:
         before = text[: m_hard.start()].strip()
         if len(before.split()) >= 2:

@@ -451,20 +451,40 @@ class TranscriptAligner:
                 else:
                     head_score = sim1
 
-            # 2. Anchor-Word Window score: if user mispronounced word #0, still lock cleanly
-            # when they hit a distinctive content word (>= 4 chars, non-stopword) inside the first 5 words!
-            anchor_score = 0.0
-            for spoken_tok in delta_tokens[:5]:
-                if len(spoken_tok) < 4 or spoken_tok in _VOICE_LOCK_STOP_WORDS:
-                    continue
-                for target_tok in b_toks[:5]:
-                    if len(target_tok) < 4 or target_tok in _VOICE_LOCK_STOP_WORDS:
-                        continue
-                    sim = token_similarity(spoken_tok, target_tok) * 0.95
-                    if sim > anchor_score:
-                        anchor_score = sim
+            # 2. Ordered 2-word head-pair tolerance: if user mispronounced word #0
+            # (e.g. "and response checkout" vs "unresponsive checkout button"), still lock cleanly
+            # ONLY when 2 consecutive words near the start (i in 0..1, j in 0..1) match in order.
+            # Never lock on a single topic keyword (e.g. "ARP" / "poisoning") buried mid-sentence!
+            pair_score = 0.0
+            if len(delta_tokens) >= 2 and len(b_toks) >= 2:
+                max_i = min(2, len(delta_tokens) - 1)
+                max_j = min(2, len(b_toks) - 1)
+                for i in range(max_i):
+                    for j in range(max_j):
+                        s1 = token_similarity(delta_tokens[i], b_toks[j])
+                        s2 = token_similarity(delta_tokens[i + 1], b_toks[j + 1])
+                        # Require both words to contribute (prevents 0.0 + 1.0 stopword hijack)
+                        if s1 >= 0.45 and s2 >= 0.70:
+                            score = (s1 + s2) / 2.0
+                            if score > pair_score:
+                                pair_score = score
 
-            scored.append((max(head_score, anchor_score), bid, btext))
+            # 3. 3-consecutive-word substring match anywhere in the branch:
+            # catches cases where STT misheard the first 2-3 words (e.g. "double check creating a hybrid local cloud"
+            # vs "The project is about creating a hybrid local-Cloud") without ever matching a single keyword!
+            triple_score = 0.0
+            if len(delta_tokens) >= 3 and len(b_toks) >= 3:
+                for i in range(len(delta_tokens) - 2):
+                    for j in range(len(b_toks) - 2):
+                        s1 = token_similarity(delta_tokens[i], b_toks[j])
+                        s2 = token_similarity(delta_tokens[i + 1], b_toks[j + 1])
+                        s3 = token_similarity(delta_tokens[i + 2], b_toks[j + 2])
+                        if s1 >= 0.72 and s2 >= 0.72 and s3 >= 0.72:
+                            score = (s1 + s2 + s3) / 3.0
+                            if score > triple_score:
+                                triple_score = score
+
+            scored.append((max(head_score, pair_score, triple_score), bid, btext))
 
         if not scored:
             return None
@@ -501,6 +521,16 @@ class TranscriptAligner:
             return prefix
         if prefix.lower().endswith(locked.lower()):
             return prefix
+        # Trim 1..4 overlapping boundary words (e.g. "...MAC address" + "address to target...")
+        p_raw = prefix.split()
+        l_raw = locked.split()
+        p_norm = [_TOKEN_CLEAN_RE.sub("", w.lower()).strip("-'") for w in p_raw]
+        l_norm = [_TOKEN_CLEAN_RE.sub("", w.lower()).strip("-'") for w in l_raw]
+        max_k = min(4, len(p_norm), len(l_norm))
+        for k in range(max_k, 0, -1):
+            if p_norm[-k:] == l_norm[:k] and all(p_norm[-k:]):
+                tail = " ".join(l_raw[k:]).strip()
+                return f"{prefix} {tail}".strip() if tail else prefix
         return f"{prefix} {locked}"
 
     def _clear_lock(self) -> None:

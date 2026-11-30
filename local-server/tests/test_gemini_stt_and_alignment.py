@@ -578,3 +578,21 @@ def test_voice_lock_immediately_replaces_misheard_suffix_and_preserves_across_ch
     assert chained.voice_locked_text == "with the release"
     assert chained.committed_prefix == "thank you for your help"
     assert chained.display_script == "thank you for your help with the release"
+
+
+def test_voice_lock_does_not_false_lock_different_question_sharing_topic_keyword() -> None:
+    """Asking a different question that mentions a meeting topic ('ARP poisoning') must NOT
+    false-lock onto a branch starting with 'one is about the ARP Poisoning...'."""
+    aligner = TranscriptAligner()
+    aligner.set_offered_branches(
+        [
+            (1, "one is about the ARP Poisoning and the MITM Architecture"),
+            (2, "step is to review the firewall rules"),
+        ],
+        spoken_prefix="Okay, the first",
+    )
+    upd = aligner.process_stt_snapshot(
+        "Okay, the first Do you about the ARP poisoning?", is_final=False
+    )
+    assert upd.voice_locked_branch_id is None
+    assert "one is about" not in upd.display_script
