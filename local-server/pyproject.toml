@@ -17,6 +17,7 @@ dependencies = [
     "PyAudioWPatch>=0.2.12.6; sys_platform == 'win32'",
     "sentencepiece>=0.2.0",
     "pystray>=0.19.5",
+    "pillow>=10.0.0",
     "keyring>=25.0.0",
 ]
 
@@ -30,6 +31,7 @@ dev = [
 
 [project.scripts]
 fluencieer-server = "app.main:cli_main"
+fluencieer-tray = "app.tray:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

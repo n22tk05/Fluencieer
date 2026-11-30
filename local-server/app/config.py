@@ -38,8 +38,13 @@ def get_app_data_dir() -> Path:
 
 
 def get_repo_sandbox_dir() -> Path | None:
-    """Locate `<repo>/sandbox-test` in development checkouts (returns None when frozen)."""
+    """Locate `<repo>/sandbox-test` in dev checkouts or dev-built frozen executables."""
     if getattr(sys, "frozen", False):
+        exe_path = Path(sys.executable).resolve()
+        for parent in exe_path.parents[:5]:
+            candidate = parent / "sandbox-test"
+            if candidate.is_dir():
+                return candidate
         return None
     # app/config.py -> local-server/app/config.py -> repo_root/sandbox-test
     candidate = Path(__file__).resolve().parents[2] / "sandbox-test"
