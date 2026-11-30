@@ -44,6 +44,14 @@ _PROACTIVE_QUESTION_RE = re.compile(
 )
 
 
+_ENDING_PUNCT_RE = re.compile(r"[.!?][\"'\)\]]*$")
+
+
+def _is_ending_branch_text(text: str) -> bool:
+    """Return True if a branch text ends with terminal sentence punctuation (., !, ?)."""
+    return bool(_ENDING_PUNCT_RE.search(text.strip()))
+
+
 def _should_proactively_suggest(opponent_text: str) -> bool:
     """Return True when opponent utterance is a question/prompt worth immediate starter branches."""
     words = re.findall(r"[A-Za-z0-9']+", opponent_text)
@@ -120,6 +128,8 @@ class FluencieerLocalServer:
         self._stop_event = asyncio.Event()
         self._pause_task: asyncio.Task[None] | None = None
         self._pause_gen_seq: int = 0
+        self._turn_completed_by_lock: bool = False
+        self._offered_ending_ids: set[int] = set()
         self._audio_frames_window = 0
         self._audio_bytes_window = 0
         self._audio_log_ts = time.monotonic()
@@ -172,6 +182,8 @@ class FluencieerLocalServer:
         self._user_mic_last_ts = 0.0
         self._user_stt_last_ts = 0.0
         self._stt_started_for_session = False
+        self._turn_completed_by_lock = False
+        self._offered_ending_ids.clear()
         self.aligner.reset_turn()
         self.branch_engine.reset_state()
         self.context.wipe()
@@ -191,7 +203,12 @@ class FluencieerLocalServer:
         # On Voice-Lock, send voice.lock + chain next branches ONLY if locked branch is not a [KẾT CÂU] ending
         if upd.voice_locked_branch_id is not None and upd.voice_locked_text is not None:
             await self._cancel_pause_task()
-            is_ending_lock = upd.voice_locked_text.rstrip().endswith((".", "!", "?"))
+            is_ending_lock = (
+                upd.voice_locked_branch_id in self._offered_ending_ids
+                or _is_ending_branch_text(upd.voice_locked_text)
+            )
+            self._turn_completed_by_lock = is_ending_lock
+            self._offered_ending_ids.clear()
             next_req_id = None if is_ending_lock else self._launch_chained_branch_gen(upd.display_script)
             self.recorder.record_lock(
                 branch_id=upd.voice_locked_branch_id,
@@ -265,6 +282,7 @@ class FluencieerLocalServer:
             )
         elif upd.off_script:
             await self._cancel_pause_task()
+            self._turn_completed_by_lock = False
             log_event(
                 "STREAM/STT",
                 "off.script detected",
@@ -308,6 +326,8 @@ class FluencieerLocalServer:
     async def _on_opponent_transcript(self, ev: OpponentTranscriptEvent) -> None:
         """Handle opponent transcript from WASAPI Loopback (Gemini Live streaming or local Whisper)."""
         if ev.is_final:
+            self._turn_completed_by_lock = False
+            self._offered_ending_ids.clear()
             self.context.add_opponent_turn(ev.text)
             self.recorder.record_opponent(ev.text)
             self.translator.schedule_translate(ev.text)
@@ -479,6 +499,8 @@ class FluencieerLocalServer:
         if msg_type == "turn.opponent":
             await self._cancel_pause_task()
             await self.stt.flush_turn_end()
+            self._turn_completed_by_lock = False
+            self._offered_ending_ids.clear()
             self.aligner.reset_turn()
             self.stt.reset_turn_snapshot(suppress_until_audio=True)
             self.context.set_active_user_utterance("")
@@ -505,6 +527,8 @@ class FluencieerLocalServer:
             await self._cancel_pause_task()
             await self.stt.flush_turn_end()
             self.stt.reset_turn_snapshot(suppress_until_audio=True)
+            self._turn_completed_by_lock = False
+            self._offered_ending_ids.clear()
             self.aligner.reset_turn()
             final_text = payload.get("final_text")
             if final_text and str(final_text).strip():
@@ -560,6 +584,32 @@ class FluencieerLocalServer:
             # Non-blocking dispatch so branch.lock / barge-in / session.end can preempt immediately
             await self._cancel_pause_task()
             request_id = str(payload.get("request_id") or f"req-{envelope.seq or 0}")
+            if self._turn_completed_by_lock:
+                log_event(
+                    "INFER/BRANCH",
+                    "pause.trigger skipped (ending branch already locked)",
+                    req=request_id,
+                )
+                await self.ws_server.send_json(
+                    {
+                        "type": "branch.result",
+                        "seq": envelope.seq,
+                        "payload": {
+                            "request_id": request_id,
+                            "mode": "TURN-COMPLETE",
+                            "branches": [],
+                            "topk_ms": 0.0,
+                            "decode_ms": 0.0,
+                            "total_ms": 0.0,
+                            "max_overlap": 0.0,
+                            "cancelled": False,
+                            "turn_complete": True,
+                            "chained": False,
+                            "proactive": False,
+                        },
+                    }
+                )
+                return
             spoken = str(payload.get("spoken_prefix") or "")
             last_opp = self.context.latest_opponent_turn()
             log_event(
@@ -599,7 +649,13 @@ class FluencieerLocalServer:
                     source="key/click",
                 )
             combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
-            is_ending_lock = locked_text.rstrip().endswith((".", "!", "?"))
+            is_ending_lock = (
+                bool(payload.get("is_ending"))
+                or (isinstance(branch_id_raw, int) and branch_id_raw in self._offered_ending_ids)
+                or _is_ending_branch_text(locked_text)
+            )
+            self._turn_completed_by_lock = is_ending_lock
+            self._offered_ending_ids.clear()
             next_req_id: str | None = None
             if combined:
                 self.context.set_active_user_utterance(combined)
@@ -655,6 +711,8 @@ class FluencieerLocalServer:
             self.opponent_stt.suppress_current_utterance()
             self.translator.cancel_active()
             self.recorder.reset()
+            self._turn_completed_by_lock = False
+            self._offered_ending_ids.clear()
             self.aligner.reset_turn()
             self.context.clear_dialogue()
             self._schedule_prefill_if_sidecar_ready("")
@@ -782,6 +840,7 @@ class FluencieerLocalServer:
                 on_partial=_relay_partial,
             )
             if not result.cancelled and gen_seq == self._pause_gen_seq:
+                self._offered_ending_ids = {b.id for b in result.branches if b.is_ending}
                 self.aligner.set_offered_branches(
                     [(b.id, b.en) for b in result.branches],
                     spoken,

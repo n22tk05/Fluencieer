@@ -198,14 +198,25 @@ function clearSttDegradedGraceTimer(): void {
   }
 }
 
+function isEndingBranchText(text: string): boolean {
+  return /[.!?]["')\]]*$/.test(text.trim());
+}
+
 function armSttPauseFallbackTimer(snapshotText: string): void {
   clearSttPauseFallbackTimer();
+  if (store.snapshot.turnComplete) return;
   const trimmed = snapshotText.trim();
   if (!trimmed) return;
   sttPauseFallbackTimer = window.setTimeout(() => {
     sttPauseFallbackTimer = null;
     const s = store.snapshot;
-    if (s.view !== "live" || s.micMuted || s.livePhase === "branch_locked" || s.branchesVisible) {
+    if (
+      s.view !== "live" ||
+      s.micMuted ||
+      s.livePhase === "branch_locked" ||
+      s.branchesVisible ||
+      s.turnComplete
+    ) {
       return;
     }
     const cur = combineScriptNoDup(s.scriptPrefix, s.lockedText);
@@ -417,6 +428,8 @@ const audioPipeline = new AudioPipeline({
   },
   onSpeculativePause() {
     if (!wsClient.isConnected || store.snapshot.view !== "live") return;
+    // If the user already selected an ending branch (kết câu), never generate more branches for this turn
+    if (store.snapshot.turnComplete) return;
     const spoken = foldLockedIntoPrefix();
     // Never loop pause.trigger when branches are already visible for the exact same spoken prefix
     if (store.snapshot.branchesVisible && lastTriggeredPrefix !== null && spoken === lastTriggeredPrefix) {
@@ -551,7 +564,9 @@ function handleServerMessage(msg: WsServerMsg): void {
     const cleanDelta = displayLive.trim();
     if (cleanDelta && cleanDelta !== lastSttDeltaText) {
       lastSttDeltaText = cleanDelta;
-      armSttPauseFallbackTimer(cleanDelta);
+      if (!store.snapshot.turnComplete) {
+        armSttPauseFallbackTimer(cleanDelta);
+      }
     }
     return;
   }
@@ -561,9 +576,10 @@ function handleServerMessage(msg: WsServerMsg): void {
     clearOffScriptTimer();
     clearSttPauseFallbackTimer();
     lockedBranchConsumed = false;
-    const nextReqId = msg.payload.next_request_id ?? null;
+    const isEnding = Boolean(msg.payload.turn_complete) || isEndingBranchText(msg.payload.text);
+    const nextReqId = isEnding ? null : (msg.payload.next_request_id ?? null);
     // If server immediately chained follow-up branches, mark tier2Revealed=true so they appear right away
-    tier2Revealed = nextReqId !== null;
+    tier2Revealed = !isEnding && nextReqId !== null;
     bufferedBranches = [];
     bufferedMode = "";
     lastTriggeredPrefix = null;
@@ -585,7 +601,7 @@ function handleServerMessage(msg: WsServerMsg): void {
       lockedText: msg.payload.text,
       branchesDimmed: false,
       proactiveReady: false,
-      turnComplete: Boolean(msg.payload.turn_complete),
+      turnComplete: isEnding,
     });
     armBranchHoldTimer();
     return;
@@ -637,7 +653,7 @@ function handleServerMessage(msg: WsServerMsg): void {
     const targetEpoch = msg.payload.turn_epoch;
     const latestText = msg.payload.text;
     // Update continuous script immediately so user sees accurate text from the off-script point onward
-    store.patch({ scriptPrefix: latestText });
+    store.patch({ scriptPrefix: latestText, turnComplete: false });
     if (offScriptDimTimer === null) {
       offScriptDimTimer = window.setTimeout(() => {
         offScriptDimTimer = null;
@@ -857,6 +873,8 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
   bufferedMode = "";
   lastTriggeredPrefix = null;
 
+  const isEnding = Boolean(chosen.is_ending) || isEndingBranchText(chosen.en);
+
   wsClient.sendJson({
     type: "branch.lock",
     seq: wsClient.nextSeq(),
@@ -864,6 +882,7 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
       branch_id: chosen.id,
       text: chosen.en,
       spoken_prefix: continuousPrefix,
+      is_ending: isEnding,
     },
   });
 
@@ -877,7 +896,7 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
     lockedText: chosen.en,
     branchesDimmed: false,
     proactiveReady: false,
-    turnComplete: Boolean(chosen.is_ending),
+    turnComplete: isEnding,
   });
   armBranchHoldTimer();
 }

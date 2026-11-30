@@ -158,7 +158,7 @@ export type WsClientMsg =
   | {
       type: "branch.lock";
       seq: number;
-      payload: { branch_id: number; text: string; spoken_prefix?: string };
+      payload: { branch_id: number; text: string; spoken_prefix?: string; is_ending?: boolean };
     }
   | { type: "stt.prewarm"; seq: number; payload: { start_loopback?: boolean } }
   | { type: "stt.retry"; seq: number; payload: Record<string, never> }
