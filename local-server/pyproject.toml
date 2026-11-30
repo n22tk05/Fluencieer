@@ -13,6 +13,8 @@ dependencies = [
     "pydantic>=2.7.0,<3.0.0",
     "psutil>=6.0.0,<8.0.0",
     "ctranslate2>=4.5.0",
+    "faster-whisper>=1.1.0",
+    "PyAudioWPatch>=0.2.12.6; sys_platform == 'win32'",
     "sentencepiece>=0.2.0",
     "pystray>=0.19.5",
     "keyring>=25.0.0",
