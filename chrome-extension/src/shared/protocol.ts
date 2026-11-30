@@ -12,6 +12,7 @@ export interface BranchOption {
   gloss: string;
   speakable: boolean;
   speak_reason: string;
+  is_ending?: boolean;
 }
 
 export interface MeetStatePayload {
@@ -101,6 +102,10 @@ export interface MeetSpeechActivityMsg {
   };
 }
 
+export interface RequestTabCaptureIdMsg {
+  type: "REQUEST_TAB_CAPTURE_ID";
+}
+
 export type ExtensionMsg =
   | MeetStateMsg
   | CaptionUpdateMsg
@@ -113,11 +118,13 @@ export type ExtensionMsg =
   | RequestMicPermissionMsg
   | MicPermissionGrantedMsg
   | MeetTabClosedMsg
-  | MeetSpeechActivityMsg;
+  | MeetSpeechActivityMsg
+  | RequestTabCaptureIdMsg;
 
 /* ---------------- Local Server WebSocket Protocol ---------------- */
 
 export type WsClientMsg =
+  | { type: "auth.auto" }
   | { type: "auth.pair"; code: string }
   | { type: "auth.token"; token: string }
   | { type: "ping"; seq: number }
@@ -153,8 +160,13 @@ export type WsClientMsg =
       seq: number;
       payload: { branch_id: number; text: string; spoken_prefix?: string };
     }
-  | { type: "stt.prewarm"; seq: number; payload: Record<string, never> }
+  | { type: "stt.prewarm"; seq: number; payload: { start_loopback?: boolean } }
   | { type: "stt.retry"; seq: number; payload: Record<string, never> }
+  | { type: "loopback.start"; seq: number; payload: Record<string, never> }
+  | { type: "loopback.stop"; seq: number; payload: Record<string, never> }
+  | { type: "translation.toggle"; seq: number; payload: { enabled: boolean } }
+  | { type: "session.export"; seq: number; payload: Record<string, never> }
+  | { type: "session.reset"; seq: number; payload: Record<string, never> }
   | { type: "session.end"; seq: number; payload: Record<string, never> };
 
 export type WsServerMsg =
@@ -201,6 +213,8 @@ export type WsServerMsg =
         max_overlap: number;
         cancelled: boolean;
         chained?: boolean;
+        proactive?: boolean;
+        turn_complete?: boolean;
       };
     }
   | {
@@ -211,12 +225,22 @@ export type WsServerMsg =
         turn_epoch?: number;
         abort_ms: number;
         next_request_id?: string | null;
+        turn_complete?: boolean;
       };
     }
   | {
       type: "branch.error";
       seq?: number;
       payload: { request_id: string; code: string };
+    }
+  | {
+      type: "opponent.caption";
+      payload: {
+        speaker: string;
+        text: string;
+        is_final: boolean;
+        latency_ms?: number;
+      };
     }
   | {
       type: "opponent.translation";
@@ -228,10 +252,16 @@ export type WsServerMsg =
       payload: { wipe_ms: number };
     }
   | {
+      type: "session.exported";
+      seq?: number;
+      payload: { filename: string; content: string; saved_path?: string };
+    }
+  | {
       type: "stt.delta";
       payload: {
         turn_epoch: number;
         text: string;
+        live_text?: string;
         is_final: boolean;
         is_first_interim: boolean;
         echo_consumed: boolean;
@@ -246,6 +276,7 @@ export type WsServerMsg =
         prefix?: string;
         display_script?: string;
         next_request_id?: string | null;
+        turn_complete?: boolean;
       };
     }
   | {

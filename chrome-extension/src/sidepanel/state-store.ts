@@ -14,6 +14,13 @@ export type LivePhase =
   | "speaking_pause_fact_locked"
   | "branch_locked";
 
+export interface ConversationEntry {
+  role: "opponent" | "user";
+  speaker: string;
+  text: string;
+  ts: number;
+}
+
 export interface SidePanelState {
   view: PanelView;
   livePhase: LivePhase;
@@ -21,13 +28,11 @@ export interface SidePanelState {
   // Step 1 Gates
   inMeeting: boolean;
   micMuted: boolean;
-  ccEnabled: boolean;
   micGranted: boolean;
   wsStatus: WsConnectionStatus;
   wsStatusMessage: string;
   sttDegraded: boolean;
   sttDegradedMessage: string;
-  domDrift: boolean;
   meetTabCount: number;
   turnEpoch: number;
 
@@ -35,11 +40,13 @@ export interface SidePanelState {
   notesText: string;
   vocabTerms: string[];
 
-  // Opponent Caption
+  // Opponent Caption & Conversation History
   opponentSpeaker: string;
   opponentEn: string;
   opponentVi: string;
   showViTranslation: boolean;
+  loopbackEnabled: boolean;
+  conversationHistory: ConversationEntry[];
 
   // Active Teleprompter
   scriptPrefix: string;
@@ -49,6 +56,8 @@ export interface SidePanelState {
   branches: BranchOption[];
   branchesVisible: boolean;
   branchesDimmed: boolean;
+  proactiveReady: boolean;
+  turnComplete: boolean;
   activeRequestId: string | null;
 }
 
@@ -60,21 +69,21 @@ export function createInitialState(): SidePanelState {
     livePhase: "listening",
     inMeeting: false,
     micMuted: true,
-    ccEnabled: false,
     micGranted: false,
     wsStatus: "disconnected",
-    wsStatusMessage: "Mở ứng dụng Fluencieer Local Server để lấy mã 6 ký tự.",
+    wsStatusMessage: "Đang tự động kết nối Local Server (127.0.0.1)...",
     sttDegraded: false,
     sttDegradedMessage: "",
-    domDrift: false,
     meetTabCount: 0,
     turnEpoch: 0,
     notesText: "",
     vocabTerms: [],
     opponentSpeaker: "Đối phương",
-    opponentEn: "Chờ phụ đề tiếng Anh từ Google Meet...",
+    opponentEn: "Đang lắng nghe đối phương qua Whisper (Local)...",
     opponentVi: "",
     showViTranslation: true,
+    loopbackEnabled: true,
+    conversationHistory: [],
     scriptPrefix: "",
     lockedText: "",
     lockedBranchId: null,
@@ -82,6 +91,8 @@ export function createInitialState(): SidePanelState {
     branches: [],
     branchesVisible: false,
     branchesDimmed: false,
+    proactiveReady: false,
+    turnComplete: false,
     activeRequestId: null,
   };
 }

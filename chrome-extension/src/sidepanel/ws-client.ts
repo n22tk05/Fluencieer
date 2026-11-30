@@ -47,6 +47,13 @@ export class LocalWsClient {
     return this.seqCounter;
   }
 
+  connectAuto(): void {
+    this.pendingPairCode = null;
+    this.intentionalClose = false;
+    this.reconnectAttempt = 0;
+    this.openSocket();
+  }
+
   connectWithPairingCode(rawCode: string): void {
     const cleaned = rawCode.trim().replace(/[-\s]/g, "").toUpperCase();
     if (cleaned.length !== 6) {
@@ -60,10 +67,6 @@ export class LocalWsClient {
   }
 
   retryNow(): void {
-    if (!this.sessionToken && !this.pendingPairCode) {
-      this.callbacks.onStatusChange("disconnected", "Nhập mã 6 ký tự để kết nối.");
-      return;
-    }
     this.clearReconnectTimer();
     this.intentionalClose = false;
     this.reconnectAttempt = 0;
@@ -133,7 +136,7 @@ export class LocalWsClient {
       } else if (this.sessionToken) {
         ws.send(JSON.stringify({ type: "auth.token", token: this.sessionToken } satisfies WsClientMsg));
       } else {
-        ws.close(4401, "Missing credentials");
+        ws.send(JSON.stringify({ type: "auth.auto" } satisfies WsClientMsg));
       }
     };
 
@@ -170,12 +173,10 @@ export class LocalWsClient {
       }
 
       if (event.code === 4401) {
+        // Stale token after local-server restart -> clear token and auto-reconnect cleanly via auth.auto
         this.sessionToken = null;
         this.pendingPairCode = null;
-        this.callbacks.onStatusChange(
-          "disconnected",
-          `Xác thực thất bại (${event.reason || "4401"}). Kiểm tra mã 6 ký tự mới.`
-        );
+        this.scheduleReconnect();
         return;
       }
 
@@ -189,21 +190,25 @@ export class LocalWsClient {
 
       this.callbacks.onStatusChange(
         wasAuth ? "degraded" : "disconnected",
-        wasAuth ? "Mất kết nối Local Server — đang thử kết nối lại..." : "Không kết nối được Local Server (127.0.0.1:8765)."
+        wasAuth
+          ? "Mất kết nối Local Server — đang thử kết nối lại..."
+          : "Đang chờ Fluencieer Local Server (127.0.0.1:8765)..."
       );
-
-      if (this.sessionToken) {
-        const delay = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ?? 8000;
-        this.reconnectAttempt += 1;
-        this.reconnectTimer = window.setTimeout(() => {
-          this.openSocket();
-        }, delay);
-      }
+      this.scheduleReconnect();
     };
 
     ws.onerror = () => {
       /* Close handler transitions state cleanly */
     };
+  }
+
+  private scheduleReconnect(): void {
+    this.clearReconnectTimer();
+    const delay = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ?? 4000;
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.openSocket();
+    }, delay);
   }
 
   private clearReconnectTimer(): void {

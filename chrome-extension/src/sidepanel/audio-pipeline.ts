@@ -33,8 +33,8 @@ const MAX_ONSET_DIP_FRAMES = 2;
 const MIN_RESUME_SPEECH_MS = 180; // Prevent brief noise blips from re-arming pause.trigger loops
 const MAX_RESUME_DIP_FRAMES = 2;
 
-const TIER1_PAUSE_MS = 1350; // Speculative GPU trigger ~150ms before 1.5s reveal
-const DEFAULT_TIER2_REVEAL_MS = 1500; // Reveal branches after 1.5s vocal pause
+const TIER1_PAUSE_MS = 900; // Speculative GPU trigger ~150ms before 1.05s reveal
+const DEFAULT_TIER2_REVEAL_MS = 1050; // Reveal branches after ~1s vocal pause
 const TURN_END_MS = 3500; // End-of-turn silence after pause reveal
 
 export class AudioPipeline {

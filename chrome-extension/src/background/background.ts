@@ -146,6 +146,17 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   }
 });
 
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status !== "complete" || !isMeetUrl(tab.url)) return;
+  void (async () => {
+    const currentBound = await loadBoundTabId();
+    if (currentBound === null || currentBound === tabId) {
+      await setBoundTabId(tabId);
+      chrome.tabs.sendMessage(tabId, { type: "QUERY_MEET_STATE" } satisfies ExtensionMsg).catch(() => {});
+    }
+  })();
+});
+
 chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender, sendResponse) => {
   const senderTabId = sender.tab?.id;
 
@@ -212,9 +223,21 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender, sendResponse
     void (async () => {
       const { tabId, meetTabCount } = await resolveActiveMeetTab();
       if (tabId !== null) {
-        chrome.tabs.sendMessage(tabId, { type: "QUERY_MEET_STATE" }).catch(() => {
-          /* content script may still be initializing */
-        });
+        try {
+          await chrome.tabs.sendMessage(tabId, { type: "QUERY_MEET_STATE" });
+        } catch {
+          // Content script was not injected yet (Meet tab opened before extension load/reload) -> inject live without F5!
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId },
+              files: ["content-meet.js"],
+            });
+            await new Promise((r) => setTimeout(r, 150));
+            await chrome.tabs.sendMessage(tabId, { type: "QUERY_MEET_STATE" }).catch(() => {});
+          } catch {
+            /* ignore if tab navigated away */
+          }
+        }
       } else {
         safeSendToRuntime({
           type: "MEET_STATE",

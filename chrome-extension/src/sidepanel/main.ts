@@ -24,11 +24,102 @@ let bufferedBranches: BranchOption[] = [];
 let bufferedMode = "";
 let lastTriggeredPrefix: string | null = null;
 let emptyPrefixTriggeredForTurn = false;
+let lastRecordedOpponentKey = "";
+let opponentCaptionDirty = false;
+let lockedBranchConsumed = false;
 let offScriptDimTimer: number | null = null;
 let branchHoldTimer: number | null = null;
+let sttPauseFallbackTimer: number | null = null;
+let sttDegradedGraceTimer: number | null = null;
+let lockedCueFoldTimer: number | null = null;
+let lockedCanonicalScript = "";
+let lastSttDeltaText = "";
 
 const OFF_SCRIPT_DEBOUNCE_MS = 240; // FR-12: 200-300ms UI stabilizer before soft-dim
 const BRANCH_HOLD_MS = 12000; // Keep continuous monologue script & branches steady for 12s of silence
+const LOCKED_CUE_FOLD_MS = 4500; // Promote locked cue onto scriptPrefix after user finishes reading or 4.5s
+const STT_PAUSE_FALLBACK_MS = 1150; // Trigger branches if STT has no new words for 1.15s (immune to mic hiss/fan)
+const STT_DEGRADED_GRACE_MS = 4000; // Hide transient 1.5s Gemini 1008 idle reconnects from flashing red banner
+const MAX_HISTORY_TURNS = 40;
+const DEFAULT_OPPONENT_PLACEHOLDER = "Đang lắng nghe đối phương qua Whisper (Local)...";
+
+function normWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f\u1e00-\u1eff']+/gi, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function isProgressiveRevision(prevText: string, nextText: string): boolean {
+  const prevW = normWords(prevText);
+  const nextW = normWords(nextText);
+  if (prevW.length === 0 || nextW.length === 0) return false;
+  if (prevW.join(" ") === nextW.join(" ")) return true;
+  if (nextW.length < Math.max(1, prevW.length - 2)) return false;
+
+  // 1. Strong leading prefix match (first >= 3 words identical -> same ongoing Meet CC turn)
+  const prefixCheck = Math.min(3, prevW.length, nextW.length);
+  if (prefixCheck >= 2 && prevW.slice(0, prefixCheck).join(" ") === nextW.slice(0, prefixCheck).join(" ")) {
+    return true;
+  }
+
+  // 2. Order-tolerant multiset overlap in leading window (immune to 1-2 revised/deleted words!)
+  const windowCounts = new Map<string, number>();
+  const windowLen = Math.min(nextW.length, prevW.length + 5);
+  for (let k = 0; k < windowLen; k++) {
+    const w = nextW[k];
+    if (w) windowCounts.set(w, (windowCounts.get(w) ?? 0) + 1);
+  }
+  let matched = 0;
+  for (const pw of prevW) {
+    const avail = windowCounts.get(pw) ?? 0;
+    if (avail > 0) {
+      matched += 1;
+      windowCounts.set(pw, avail - 1);
+    }
+  }
+  return matched / prevW.length >= 0.65;
+}
+
+function appendConversationTurn(role: "opponent" | "user", speaker: string, text: string): void {
+  const cleaned = text.trim();
+  if (!cleaned || cleaned === DEFAULT_OPPONENT_PLACEHOLDER) return;
+  const cleanSpeaker = speaker.trim() || (role === "user" ? "Bạn" : "Đối phương");
+  const normKey = `${cleanSpeaker.toLowerCase()}::${normWords(cleaned).join(" ")}`;
+
+  // Never re-insert an opponent caption that was already recorded (even after a `Bạn:` turn!)
+  if (role === "opponent") {
+    if (normKey === lastRecordedOpponentKey) {
+      opponentCaptionDirty = false;
+      return;
+    }
+    lastRecordedOpponentKey = normKey;
+    opponentCaptionDirty = false;
+  }
+
+  const prev = store.snapshot.conversationHistory;
+  const last = prev[prev.length - 1];
+
+  if (last && last.role === role && last.speaker.toLowerCase() === cleanSpeaker.toLowerCase()) {
+    if (last.text.toLowerCase() === cleaned.toLowerCase()) {
+      return;
+    }
+    // Same speaker revising/extending the same live Meet CC sentence -> update in-place (no duplicate rows!)
+    if (isProgressiveRevision(last.text, cleaned)) {
+      const updated = [...prev.slice(0, -1), { ...last, text: cleaned, ts: Date.now() }];
+      store.patch({ conversationHistory: updated });
+      return;
+    }
+  }
+
+  const next = [...prev, { role, speaker: cleanSpeaker, text: cleaned, ts: Date.now() }];
+  if (next.length > MAX_HISTORY_TURNS) {
+    next.splice(0, next.length - MAX_HISTORY_TURNS);
+  }
+  store.patch({ conversationHistory: next });
+}
 
 function clearOffScriptTimer(): void {
   if (offScriptDimTimer !== null) {
@@ -50,18 +141,137 @@ function combineScriptNoDup(prefix: string, locked: string): string {
   if (!p) return l;
   if (!l) return p;
   if (p.toLowerCase().endsWith(l.toLowerCase())) return p;
+  // Normalize hyphens & punctuation so "...speech-to-text." + "speech to text..." never duplicates
+  const pWords = normWords(p);
+  const lRaw = l.split(/\s+/);
+  const lNorm = lRaw.map((w) => w.toLowerCase().replace(/[^a-z0-9']+/g, ""));
+  const pFlatTail = pWords.slice(-8).join("");
+  for (let k = Math.min(5, lNorm.length); k >= 1; k--) {
+    const leadFlat = lNorm.slice(0, k).join("");
+    if (leadFlat.length >= 3 && pFlatTail.endsWith(leadFlat)) {
+      const tail = lRaw.slice(k).join(" ").trim();
+      return tail ? `${p} ${tail}` : p;
+    }
+  }
   return `${p} ${l}`;
+}
+
+function clearLockedCueFoldTimer(): void {
+  if (lockedCueFoldTimer !== null) {
+    window.clearTimeout(lockedCueFoldTimer);
+    lockedCueFoldTimer = null;
+  }
+}
+
+function foldLockedCueIntoScript(): void {
+  clearLockedCueFoldTimer();
+  const s = store.snapshot;
+  if (!s.lockedText) return;
+  const promoted = lockedCanonicalScript || combineScriptNoDup(s.scriptPrefix, s.lockedText);
+  lockedCanonicalScript = "";
+  store.patch({
+    scriptPrefix: promoted,
+    lockedText: "",
+    lockedBranchId: null,
+  });
+}
+
+function armLockedCueFoldTimer(delayMs = LOCKED_CUE_FOLD_MS): void {
+  clearLockedCueFoldTimer();
+  lockedCueFoldTimer = window.setTimeout(() => {
+    lockedCueFoldTimer = null;
+    foldLockedCueIntoScript();
+  }, delayMs);
+}
+
+function clearSttPauseFallbackTimer(): void {
+  if (sttPauseFallbackTimer !== null) {
+    window.clearTimeout(sttPauseFallbackTimer);
+    sttPauseFallbackTimer = null;
+  }
+}
+
+function clearSttDegradedGraceTimer(): void {
+  if (sttDegradedGraceTimer !== null) {
+    window.clearTimeout(sttDegradedGraceTimer);
+    sttDegradedGraceTimer = null;
+  }
+}
+
+function armSttPauseFallbackTimer(snapshotText: string): void {
+  clearSttPauseFallbackTimer();
+  const trimmed = snapshotText.trim();
+  if (!trimmed) return;
+  sttPauseFallbackTimer = window.setTimeout(() => {
+    sttPauseFallbackTimer = null;
+    const s = store.snapshot;
+    if (s.view !== "live" || s.micMuted || s.livePhase === "branch_locked" || s.branchesVisible) {
+      return;
+    }
+    const cur = combineScriptNoDup(s.scriptPrefix, s.lockedText);
+    if (!cur || cur === lastTriggeredPrefix || !wsClient.isConnected) return;
+    tier2Revealed = true;
+    bufferedBranches = [];
+    bufferedMode = "";
+    lastTriggeredPrefix = cur;
+    requestCounter += 1;
+    const requestId = `req-${Date.now()}-${requestCounter}`;
+    store.patch({ activeRequestId: requestId });
+    wsClient.sendJson({
+      type: "pause.trigger",
+      seq: wsClient.nextSeq(),
+      payload: { request_id: requestId, spoken_prefix: cur },
+    });
+  }, STT_PAUSE_FALLBACK_MS);
+}
+
+function hasReadFullBranch(liveSpoken: string, lockedBranch: string): boolean {
+  const lockedW = normWords(lockedBranch);
+  const liveW = normWords(liveSpoken);
+  if (lockedW.length === 0 || liveW.length < lockedW.length) return false;
+  // Check trailing window of live speech proportional to the locked branch length
+  const tailWindow = liveW.slice(-(lockedW.length + 5));
+  const tailCounts = new Map<string, number>();
+  for (const w of tailWindow) {
+    tailCounts.set(w, (tailCounts.get(w) ?? 0) + 1);
+  }
+  let matched = 0;
+  for (const lw of lockedW) {
+    const avail = tailCounts.get(lw) ?? 0;
+    if (avail > 0) {
+      matched += 1;
+      tailCounts.set(lw, avail - 1);
+    }
+  }
+  const coverage = matched / lockedW.length;
+  if (coverage < 0.75) return false;
+  // Confirm user actually reached the end of the branch (last 1-2 words present near end of live speech)
+  const endNeed = lockedW.slice(-Math.min(2, lockedW.length));
+  const liveEnd = liveW.slice(-4);
+  return endNeed.some((w) => liveEnd.includes(w));
 }
 
 function finalizeTurnToListening(): void {
   clearOffScriptTimer();
   clearBranchHoldTimer();
+  clearSttPauseFallbackTimer();
+  clearLockedCueFoldTimer();
+  lastSttDeltaText = "";
   tier2Revealed = false;
   bufferedBranches = [];
   bufferedMode = "";
   lastTriggeredPrefix = null;
   emptyPrefixTriggeredForTurn = false;
-  const finalText = combineScriptNoDup(store.snapshot.scriptPrefix, store.snapshot.lockedText);
+  // ONLY promote locked branch text if the user actually finished reading the entire branch;
+  // otherwise keep strictly what the user actually spoke!
+  const finalText = lockedBranchConsumed && lockedCanonicalScript
+    ? lockedCanonicalScript
+    : store.snapshot.scriptPrefix.trim();
+  lockedCanonicalScript = "";
+  lockedBranchConsumed = false;
+  if (finalText) {
+    appendConversationTurn("user", "Bạn", finalText);
+  }
   wsClient.sendJson({
     type: "turn.end",
     seq: wsClient.nextSeq(),
@@ -76,6 +286,8 @@ function finalizeTurnToListening(): void {
     branches: [],
     branchesVisible: false,
     branchesDimmed: false,
+    proactiveReady: false,
+    turnComplete: false,
   });
 }
 
@@ -163,10 +375,14 @@ const audioPipeline = new AudioPipeline({
     chrome.runtime
       .sendMessage({ type: "VAD_SPEECH_START", payload: { ts: Date.now() } } satisfies ExtensionMsg)
       .catch(() => {});
+    // Snapshot the latest unrecorded opponent caption into scrollable history right as user starts speaking
+    const s = store.snapshot;
+    if (opponentCaptionDirty && s.opponentEn && s.opponentEn !== DEFAULT_OPPONENT_PLACEHOLDER) {
+      appendConversationTurn("opponent", s.opponentSpeaker, s.opponentEn);
+    }
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
-    const s = store.snapshot;
     if (s.livePhase === "listening") {
       store.patch({ livePhase: "speaking_active" });
     } else if (s.branchesVisible && s.livePhase !== "branch_locked") {
@@ -289,47 +505,87 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "stt.delta") {
     if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
-    // Whenever a locked branch is highlighted (even after chained follow-up branches reveal!),
-    // ignore consumed echo snapshots so scriptPrefix never duplicates lockedText!
-    if (store.snapshot.lockedText.length > 0 && msg.payload.echo_consumed) {
-      return;
+    const liveSpoken = (msg.payload.live_text ?? msg.payload.text).trim();
+    const hasLocked = store.snapshot.lockedText.length > 0;
+
+    if (hasLocked) {
+      // ONLY overwrite scriptPrefix with the locked branch once the user has genuinely read ALL of it;
+      // otherwise strictly follow the user's real live spoken words!
+      if (liveSpoken && hasReadFullBranch(liveSpoken, store.snapshot.lockedText)) {
+        lockedBranchConsumed = true;
+        const promoted = lockedCanonicalScript || combineScriptNoDup(liveSpoken, store.snapshot.lockedText);
+        lockedCanonicalScript = "";
+        store.patch({
+          turnEpoch: msg.payload.turn_epoch,
+          scriptPrefix: promoted,
+          lockedText: "",
+          lockedBranchId: null,
+          proactiveReady: false,
+        });
+        return;
+      }
+      if (msg.payload.echo_consumed) {
+        if (liveSpoken) {
+          store.patch({
+            turnEpoch: msg.payload.turn_epoch,
+            scriptPrefix: liveSpoken,
+          });
+        }
+        return;
+      }
+      // User moved off-script without finishing the locked branch -> discard locked cue & follow user's real voice
+      lockedBranchConsumed = false;
+      lockedCanonicalScript = "";
     }
-    // Preserve active offScriptDimTimer so streaming interims don't starve the 240ms debounce;
-    // clear lockedText when server folds post-lock continuation (echo_consumed=false).
-    // Immediately reveal live script card if user started speaking from listening phase.
+
+    const displayLive = liveSpoken || msg.payload.text;
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
-      scriptPrefix: msg.payload.text,
-      ...(store.snapshot.livePhase === "listening" && msg.payload.text.trim().length > 0
+      scriptPrefix: displayLive,
+      proactiveReady: false,
+      ...(store.snapshot.livePhase === "listening" && displayLive.trim().length > 0
         ? { livePhase: "speaking_active" }
         : {}),
-      ...(!msg.payload.echo_consumed && store.snapshot.lockedText
-        ? { lockedText: "", lockedBranchId: null }
-        : {}),
+      ...(hasLocked ? { lockedText: "", lockedBranchId: null } : {}),
     });
+    const cleanDelta = displayLive.trim();
+    if (cleanDelta && cleanDelta !== lastSttDeltaText) {
+      lastSttDeltaText = cleanDelta;
+      armSttPauseFallbackTimer(cleanDelta);
+    }
     return;
   }
 
   if (msg.type === "voice.lock") {
     if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
     clearOffScriptTimer();
+    clearSttPauseFallbackTimer();
+    lockedBranchConsumed = false;
     const nextReqId = msg.payload.next_request_id ?? null;
     // If server immediately chained follow-up branches, mark tier2Revealed=true so they appear right away
     tier2Revealed = nextReqId !== null;
     bufferedBranches = [];
     bufferedMode = "";
     lastTriggeredPrefix = null;
+    // Keep live scriptPrefix moving with user's voice; store canonical merged text for clean promotion later
+    const basePrefix =
+      typeof msg.payload.prefix === "string" && msg.payload.prefix.trim().length > 0
+        ? msg.payload.prefix
+        : lockedCanonicalScript || store.snapshot.scriptPrefix;
+    lockedCanonicalScript =
+      typeof msg.payload.display_script === "string" && msg.payload.display_script.trim().length > 0
+        ? msg.payload.display_script
+        : combineScriptNoDup(basePrefix, msg.payload.text);
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
       livePhase: "branch_locked",
       activeRequestId: nextReqId,
       branchesVisible: false,
-      ...(typeof msg.payload.prefix === "string"
-        ? { scriptPrefix: msg.payload.prefix }
-        : {}),
       lockedBranchId: msg.payload.branch_id,
       lockedText: msg.payload.text,
       branchesDimmed: false,
+      proactiveReady: false,
+      turnComplete: Boolean(msg.payload.turn_complete),
     });
     armBranchHoldTimer();
     return;
@@ -337,11 +593,23 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "branch.locked") {
     const nextReqId = msg.payload.next_request_id ?? null;
+    const isTurnComplete = Boolean(msg.payload.turn_complete);
     const serverEpoch =
       typeof msg.payload.turn_epoch === "number"
         ? Math.max(store.snapshot.turnEpoch, msg.payload.turn_epoch)
         : store.snapshot.turnEpoch;
-    if (nextReqId) {
+    if (isTurnComplete) {
+      tier2Revealed = false;
+      bufferedBranches = [];
+      bufferedMode = "";
+      store.patch({
+        turnEpoch: serverEpoch,
+        activeRequestId: null,
+        branches: [],
+        branchesVisible: false,
+        turnComplete: true,
+      });
+    } else if (nextReqId) {
       tier2Revealed = true;
       bufferedBranches = [];
       bufferedMode = "";
@@ -401,16 +669,26 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "stt.degraded") {
     const code = msg.payload.code;
+    clearSttDegradedGraceTimer();
+    if (!msg.payload.degraded) {
+      store.patch({ sttDegraded: false, sttDegradedMessage: "" });
+      return;
+    }
     const msgVi =
       code === "STT_API_KEY_MISSING"
         ? "Chưa cấu hình GEMINI_API_KEY — đang ở chế độ giới hạn (phụ đề & phím 1/2/3 vẫn hoạt động)."
         : code === "STT_RATE_LIMITED_429"
           ? "Gemini Live STT đang giới hạn tần suất (429) — nhấn Thử lại hoặc dùng phím 1/2/3."
           : "Mất kết nối Gemini Live STT — đang ở chế độ giới hạn (phụ đề & phím 1/2/3 vẫn hoạt động).";
-    store.patch({
-      sttDegraded: msg.payload.degraded,
-      sttDegradedMessage: msg.payload.degraded ? msgVi : "",
-    });
+    // Transient 60s idle 1008 closes recover in ~1.5s; delay showing red banner by 4s to avoid UI flicker
+    if (code === "STT_WS_CLOSED") {
+      sttDegradedGraceTimer = window.setTimeout(() => {
+        sttDegradedGraceTimer = null;
+        store.patch({ sttDegraded: true, sttDegradedMessage: msgVi });
+      }, STT_DEGRADED_GRACE_MS);
+    } else {
+      store.patch({ sttDegraded: true, sttDegradedMessage: msgVi });
+    }
     return;
   }
 
@@ -458,10 +736,47 @@ function handleServerMessage(msg: WsServerMsg): void {
   }
 
   if (msg.type === "branch.result") {
-    if (msg.payload.request_id !== store.snapshot.activeRequestId) return;
-    if (msg.payload.cancelled || msg.payload.branches.length === 0) return;
+    const isProactive = Boolean(msg.payload.proactive);
+    if (!isProactive && msg.payload.request_id !== store.snapshot.activeRequestId) return;
+    if (msg.payload.cancelled) return;
+    if (isProactive) {
+      // Only show proactive opening branches if user is not already mid-sentence
+      if (audioPipeline.isActivelySpeaking || store.snapshot.scriptPrefix.trim().length > 0) {
+        return;
+      }
+      if (msg.payload.branches.length === 0) return;
+      const isFactLocked = msg.payload.mode.startsWith("FACT-LOCKED");
+      bufferedMode = msg.payload.mode;
+      bufferedBranches = msg.payload.branches;
+      tier2Revealed = true;
+      store.patch({
+        livePhase: isFactLocked ? "speaking_pause_fact_locked" : "speaking_pause_divergent",
+        activeRequestId: msg.payload.request_id,
+        branchMode: msg.payload.mode,
+        branches: msg.payload.branches,
+        branchesVisible: true,
+        branchesDimmed: false,
+        proactiveReady: true,
+        turnComplete: false,
+      });
+      return;
+    }
+    if (msg.payload.turn_complete && msg.payload.branches.length === 0) {
+      bufferedBranches = [];
+      bufferedMode = msg.payload.mode;
+      store.patch({
+        branches: [],
+        branchesVisible: false,
+        branchesDimmed: false,
+        turnComplete: true,
+        lockedBranchId: null,
+      });
+      return;
+    }
+    if (msg.payload.branches.length === 0) return;
     bufferedMode = msg.payload.mode;
     bufferedBranches = msg.payload.branches;
+    store.patch({ turnComplete: false });
 
     // Chained follow-up branches after branch.lock / voice.lock reveal immediately
     if (msg.payload.chained || tier2Revealed) {
@@ -481,8 +796,44 @@ function handleServerMessage(msg: WsServerMsg): void {
     return;
   }
 
+  if (msg.type === "opponent.caption") {
+    emptyPrefixTriggeredForTurn = false;
+    opponentCaptionDirty = true;
+    if (store.snapshot.livePhase !== "listening" && !audioPipeline.isActivelySpeaking) {
+      finalizeTurnToListening();
+    }
+    const speakerLabel =
+      store.snapshot.opponentSpeaker && store.snapshot.opponentSpeaker !== "Đối phương"
+        ? store.snapshot.opponentSpeaker
+        : msg.payload.speaker || "Đối phương";
+    store.patch({
+      opponentSpeaker: speakerLabel,
+      opponentEn: msg.payload.text,
+      ...(!msg.payload.is_final && !isProgressiveRevision(store.snapshot.opponentEn, msg.payload.text)
+        ? { opponentVi: "" }
+        : {}),
+    });
+    if (msg.payload.is_final) {
+      appendConversationTurn("opponent", speakerLabel, msg.payload.text);
+    }
+    return;
+  }
+
   if (msg.type === "opponent.translation") {
     store.patch({ opponentVi: msg.payload.text_vi });
+    return;
+  }
+
+  if (msg.type === "session.exported") {
+    const blob = new Blob([msg.payload.content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = msg.payload.filename || "fluencieer-session.txt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return;
   }
 }
@@ -493,11 +844,14 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
   const chosen = s.branches.find((b) => b.id === branchIndex) ?? s.branches[branchIndex - 1];
   if (!chosen) return;
 
-  // Fold any previously locked phrase into continuous scriptPrefix before highlighting the newly locked branch
-  const continuousPrefix = combineScriptNoDup(s.scriptPrefix, s.lockedText);
+  // Fold any previously locked phrase into continuous scriptPrefix before showing the new locked cue strip
+  const continuousPrefix = lockedCanonicalScript || combineScriptNoDup(s.scriptPrefix, s.lockedText);
+  lockedCanonicalScript = combineScriptNoDup(continuousPrefix, chosen.en);
 
   // Clear in-flight request & hide key relay immediately so late partials/double-presses cannot race (D-09)
   clearOffScriptTimer();
+  clearSttPauseFallbackTimer();
+  lockedBranchConsumed = false;
   tier2Revealed = false;
   bufferedBranches = [];
   bufferedMode = "";
@@ -518,10 +872,12 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
     livePhase: "branch_locked",
     activeRequestId: null,
     branchesVisible: false,
-    scriptPrefix: continuousPrefix,
+    // Keep live scriptPrefix steady while user reads the locked cue strip underneath (no sudden overwrite!)
     lockedBranchId: chosen.id,
     lockedText: chosen.en,
     branchesDimmed: false,
+    proactiveReady: false,
+    turnComplete: Boolean(chosen.is_ending),
   });
   armBranchHoldTimer();
 }
@@ -541,12 +897,14 @@ async function ensureMicAccess(): Promise<void> {
 
 /* ---------------- Wire DOM Events ---------------- */
 
-const inputPairCode = document.getElementById("input-pair-code") as HTMLInputElement;
-const btnPairConnect = document.getElementById("btn-pair-connect") as HTMLButtonElement;
 const btnRetryWs = document.getElementById("btn-retry-ws") as HTMLButtonElement;
+const btnRefreshGates = document.getElementById("btn-refresh-gates") as HTMLButtonElement;
 const btnGrantMic = document.getElementById("btn-grant-mic") as HTMLButtonElement;
 const btnStartLive = document.getElementById("btn-start-live") as HTMLButtonElement;
 const btnBackSetup = document.getElementById("btn-back-setup") as HTMLButtonElement;
+const btnExportTxt = document.getElementById("btn-export-txt") as HTMLButtonElement;
+const btnResetSession = document.getElementById("btn-reset-session") as HTMLButtonElement;
+const btnToggleLoopback = document.getElementById("btn-toggle-loopback") as HTMLButtonElement;
 const btnToggleVi = document.getElementById("btn-toggle-vi") as HTMLButtonElement;
 const btnRebind = document.getElementById("btn-rebind") as HTMLButtonElement;
 const btnMicPill = document.getElementById("btn-mic-pill") as HTMLButtonElement;
@@ -554,21 +912,51 @@ const inputNotesFile = document.getElementById("input-notes-file") as HTMLInputE
 const inputNotesText = document.getElementById("input-notes-text") as HTMLTextAreaElement;
 const btnApplyNotes = document.getElementById("btn-apply-notes") as HTMLButtonElement;
 
-btnPairConnect.addEventListener("click", () => {
-  wsClient.connectWithPairingCode(inputPairCode.value);
-});
-
-inputPairCode.addEventListener("keydown", (ev) => {
-  if (ev.key === "Enter") {
-    wsClient.connectWithPairingCode(inputPairCode.value);
+function resetConversationView(notifyServer: boolean): void {
+  clearOffScriptTimer();
+  clearBranchHoldTimer();
+  clearSttPauseFallbackTimer();
+  clearSttDegradedGraceTimer();
+  lastSttDeltaText = "";
+  tier2Revealed = false;
+  bufferedBranches = [];
+  bufferedMode = "";
+  lastTriggeredPrefix = null;
+  emptyPrefixTriggeredForTurn = false;
+  lastRecordedOpponentKey = "";
+  opponentCaptionDirty = false;
+  lockedBranchConsumed = false;
+  store.patch({
+    opponentSpeaker: "Đối phương",
+    opponentEn: DEFAULT_OPPONENT_PLACEHOLDER,
+    opponentVi: "",
+    conversationHistory: [],
+    livePhase: "listening",
+    activeRequestId: null,
+    scriptPrefix: "",
+    lockedText: "",
+    lockedBranchId: null,
+    branches: [],
+    branchesVisible: false,
+    branchesDimmed: false,
+  });
+  if (notifyServer && wsClient.isConnected) {
+    wsClient.sendJson({ type: "session.reset", seq: wsClient.nextSeq(), payload: {} });
   }
-});
+}
 
 btnRetryWs.addEventListener("click", () => {
   if (!wsClient.isConnected) {
     wsClient.retryNow();
   } else if (store.snapshot.sttDegraded) {
     wsClient.sendJson({ type: "stt.retry", seq: wsClient.nextSeq(), payload: {} });
+  }
+});
+
+btnRefreshGates.addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "QUERY_MEET_STATE" } satisfies ExtensionMsg).catch(() => {});
+  if (!wsClient.isConnected) {
+    wsClient.retryNow();
   }
 });
 
@@ -588,16 +976,56 @@ btnStartLive.addEventListener("click", () => {
     void ensureMicAccess();
   }
   if (wsClient.isConnected) {
-    wsClient.sendJson({ type: "stt.prewarm", seq: wsClient.nextSeq(), payload: {} });
+    wsClient.sendJson({
+      type: "stt.prewarm",
+      seq: wsClient.nextSeq(),
+      payload: { start_loopback: store.snapshot.loopbackEnabled },
+    });
   }
 });
 
 btnBackSetup.addEventListener("click", () => {
+  if (wsClient.isConnected) {
+    wsClient.sendJson({ type: "loopback.stop", seq: wsClient.nextSeq(), payload: {} });
+  }
   store.patch({ view: "setup" });
 });
 
+btnExportTxt.addEventListener("click", () => {
+  if (wsClient.isConnected) {
+    wsClient.sendJson({ type: "session.export", seq: wsClient.nextSeq(), payload: {} });
+  }
+});
+
+btnResetSession.addEventListener("click", () => {
+  resetConversationView(true);
+});
+
+btnToggleLoopback.addEventListener("click", () => {
+  const next = !store.snapshot.loopbackEnabled;
+  store.patch({ loopbackEnabled: next });
+  if (wsClient.isConnected) {
+    wsClient.sendJson({
+      type: next ? "loopback.start" : "loopback.stop",
+      seq: wsClient.nextSeq(),
+      payload: {},
+    });
+  }
+});
+
 btnToggleVi.addEventListener("click", () => {
-  store.patch({ showViTranslation: !store.snapshot.showViTranslation });
+  const next = !store.snapshot.showViTranslation;
+  store.patch({
+    showViTranslation: next,
+    ...(!next ? { opponentVi: "" } : {}),
+  });
+  if (wsClient.isConnected) {
+    wsClient.sendJson({
+      type: "translation.toggle",
+      seq: wsClient.nextSeq(),
+      payload: { enabled: next },
+    });
+  }
 });
 
 btnRebind.addEventListener("click", () => {
@@ -674,16 +1102,12 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
       store.patch({
         inMeeting: p.inMeeting,
         micMuted: true,
-        ccEnabled: p.ccEnabled,
-        domDrift: p.domDrift,
         meetTabCount: p.meetTabCount ?? store.snapshot.meetTabCount,
       });
     } else {
       store.patch({
         inMeeting: p.inMeeting,
         micMuted: false,
-        ccEnabled: p.ccEnabled,
-        domDrift: p.domDrift,
         meetTabCount: p.meetTabCount ?? store.snapshot.meetTabCount,
       });
     }
@@ -698,21 +1122,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
   }
 
   if (rawMsg.type === "CAPTION_UPDATE") {
-    emptyPrefixTriggeredForTurn = false;
-    // D-15: Opponent speaking clears stale user pause/locked turn (even when mic stays unmuted)
-    if (store.snapshot.livePhase !== "listening" && !audioPipeline.isActivelySpeaking) {
-      finalizeTurnToListening();
-    }
-    store.patch({
-      opponentSpeaker: rawMsg.payload.speaker || "Đối phương",
-      opponentEn: rawMsg.payload.text,
-    });
-    if (rawMsg.payload.isFinal) {
-      wsClient.sendJson({
-        type: "turn.opponent",
-        payload: { text: rawMsg.payload.text },
-      });
-    }
+    // Opponent transcript is sourced exclusively from Local CPU faster-whisper (`opponent.caption`).
     return;
   }
 
@@ -735,6 +1145,8 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     bufferedMode = "";
     lastTriggeredPrefix = null;
     emptyPrefixTriggeredForTurn = false;
+    lastRecordedOpponentKey = "";
+    opponentCaptionDirty = false;
     audioPipeline.setMeetMuted(true);
     void audioPipeline.stop();
     sendSessionEnd();
@@ -744,16 +1156,15 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
       view: "setup",
       inMeeting: false,
       micMuted: true,
-      ccEnabled: false,
-      domDrift: false,
       sttDegraded: false,
       sttDegradedMessage: "",
       turnEpoch: 0,
       notesText: "",
       vocabTerms: [],
       opponentSpeaker: "Đối phương",
-      opponentEn: "Chờ phụ đề tiếng Anh từ Google Meet...",
+      opponentEn: DEFAULT_OPPONENT_PLACEHOLDER,
       opponentVi: "",
+      conversationHistory: [],
       livePhase: "listening",
       activeRequestId: null,
       scriptPrefix: "",
@@ -774,6 +1185,9 @@ window.addEventListener("pagehide", () => {
   void audioPipeline.stop();
   wsClient.disconnect();
 });
+
+// Auto-connect to Local Server immediately (0-click auth.auto via validated extension Origin)
+wsClient.connectAuto();
 
 // Initial Meet state query & auto-check existing one-time mic permission (FR-1)
 chrome.runtime.sendMessage({ type: "QUERY_MEET_STATE" } satisfies ExtensionMsg).catch(() => {});
