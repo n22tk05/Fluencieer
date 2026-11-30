@@ -95,6 +95,12 @@ class AuthManager:
             return None
         return state.code
 
+    def issue_auto_session_token(self) -> str:
+        """Issue a fresh 256-bit session token directly for a validated chrome-extension Origin."""
+        token = secrets.token_hex(32)
+        self._active_session_token = token
+        return token
+
     def exchange_pairing_code(self, candidate: str) -> tuple[str | None, str]:
         """Exchange a 6-char pairing code for a 256-bit session token.
 

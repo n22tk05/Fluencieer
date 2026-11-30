@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import re
 import signal
 import sys
 import time
@@ -19,12 +21,35 @@ from app.config import ServerConfig
 from app.context_manager import ContextManager
 from app.diagnostics import DiagnosticsBuffer
 from app.downloader import AssetDownloader
-from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent
+from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent, resolve_gemini_api_key
 from app.gloss_trie import GlossTrie
+from app.opponent_stt import (
+    GeminiOpponentStt,
+    LocalOpponentStt,
+    OPPONENT_PCM_CHANNEL_BYTE,
+    OpponentTranscriptEvent,
+)
 from app.runtime_log import log_event
+from app.session_recorder import SessionRecorder
 from app.sidecar import LlamaSidecarManager
+from app.translator_gemini import GeminiFlashTranslator, TranslationResult
 from app.vocab_extractor import extract_context_from_notes
+from app.wasapi_loopback import WasapiLoopbackCapture
 from app.ws_server import ClientEnvelope, LocalWebSocketServer
+
+
+_PROACTIVE_QUESTION_RE = re.compile(
+    r"\?|\b(?:what|how|why|when|where|who|which|can you|could you|would you|do you|did you|are you|is it|tell me|explain|describe|introduce|walk me through|want to ask|curious|wonder)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_proactively_suggest(opponent_text: str) -> bool:
+    """Return True when opponent utterance is a question/prompt worth immediate starter branches."""
+    words = re.findall(r"[A-Za-z0-9']+", opponent_text)
+    if len(words) < 5:
+        return False
+    return bool(_PROACTIVE_QUESTION_RE.search(opponent_text)) or len(words) >= 10
 
 
 class FluencieerLocalServer:
@@ -61,6 +86,26 @@ class FluencieerLocalServer:
             on_transcript=self._on_stt_transcript,
             on_degraded_change=self._on_stt_degraded,
         )
+        opp_mode = os.environ.get("FLUENCIEER_OPPONENT_STT", "gemini").strip().lower()
+        if opp_mode == "whisper" or not resolve_gemini_api_key():
+            self.opponent_stt: LocalOpponentStt | GeminiOpponentStt = LocalOpponentStt(
+                self.diagnostics,
+                on_transcript=self._on_opponent_transcript,
+            )
+        else:
+            self.opponent_stt = GeminiOpponentStt(
+                self.diagnostics,
+                on_transcript=self._on_opponent_transcript,
+            )
+        self._user_mic_last_ts: float = 0.0
+        self._user_stt_last_ts: float = 0.0
+        self._loopback_duck_sec: float = 1.25  # Suppress loopback while user speaks + 1.25s Meet echo tail
+        self.loopback = WasapiLoopbackCapture(on_pcm=self._on_loopback_pcm)
+        self.translator = GeminiFlashTranslator(
+            self.diagnostics,
+            on_translation=self._on_opponent_translation,
+        )
+        self.recorder = SessionRecorder()
         self._stt_started_for_session = False
         self._kv_dirty = False
         self._stt_start_task: asyncio.Task[bool] | None = None
@@ -117,6 +162,15 @@ class FluencieerLocalServer:
         await self._cancel_pause_task()
         await self._cancel_stt_start_task()
         await self.stt.stop()
+        await self.loopback.stop()
+        self.translator.wipe()
+        self.recorder.reset()
+        if isinstance(self.opponent_stt, GeminiOpponentStt):
+            await self.opponent_stt.stop()
+        else:
+            self.opponent_stt.wipe()
+        self._user_mic_last_ts = 0.0
+        self._user_stt_last_ts = 0.0
         self._stt_started_for_session = False
         self.aligner.reset_turn()
         self.branch_engine.reset_state()
@@ -128,17 +182,25 @@ class FluencieerLocalServer:
         return round((time.perf_counter() - t0) * 1000.0, 2)
 
     async def _on_stt_transcript(self, ev: SttTranscriptEvent) -> None:
+        if ev.text.strip():
+            self._user_stt_last_ts = time.monotonic()
         upd = self.aligner.process_stt_snapshot(ev.text, is_final=ev.is_final)
         self.context.set_active_user_utterance(upd.display_script)
         self._schedule_prefill_if_sidecar_ready(upd.display_script)
 
-        # On Voice-Lock, send voice.lock + immediately chain follow-up branches based on the locked script
+        # On Voice-Lock, send voice.lock + chain next branches ONLY if locked branch is not a [KẾT CÂU] ending
         if upd.voice_locked_branch_id is not None and upd.voice_locked_text is not None:
             await self._cancel_pause_task()
-            next_req_id = self._launch_chained_branch_gen(upd.display_script)
+            is_ending_lock = upd.voice_locked_text.rstrip().endswith((".", "!", "?"))
+            next_req_id = None if is_ending_lock else self._launch_chained_branch_gen(upd.display_script)
+            self.recorder.record_lock(
+                branch_id=upd.voice_locked_branch_id,
+                text=upd.voice_locked_text,
+                source="voice-lock",
+            )
             log_event(
                 "STREAM/STT",
-                "voice.lock matched -> chaining next branches",
+                "voice.lock matched -> turn complete" if is_ending_lock else "voice.lock matched -> chaining next branches",
                 epoch=upd.turn_epoch,
                 branch_id=upd.voice_locked_branch_id,
                 next_req=next_req_id,
@@ -153,11 +215,20 @@ class FluencieerLocalServer:
                         "prefix": upd.committed_prefix if upd.committed_prefix is not None else "",
                         "display_script": upd.display_script,
                         "next_request_id": next_req_id,
+                        "turn_complete": is_ending_lock,
                     },
                 }
             )
             return
 
+        if ev.is_first_interim:
+            last_opp = self.context.latest_opponent_turn()
+            log_event(
+                "STREAM/CC",
+                "user turn started (latest opponent context)",
+                epoch=upd.turn_epoch,
+                last_opponent=last_opp or "(none)",
+            )
         log_event(
             "STREAM/STT",
             "stt.delta",
@@ -173,6 +244,7 @@ class FluencieerLocalServer:
                 "payload": {
                     "turn_epoch": upd.turn_epoch,
                     "text": upd.display_script,
+                    "live_text": ev.text,
                     "is_final": ev.is_final,
                     "is_first_interim": ev.is_first_interim,
                     "echo_consumed": upd.echo_consumed,
@@ -221,7 +293,65 @@ class FluencieerLocalServer:
             }
         )
 
+    async def _on_opponent_translation(self, res: TranslationResult) -> None:
+        self.recorder.record_translation(res.text_vi, res.latency_ms)
+        await self.ws_server.send_json(
+            {
+                "type": "opponent.translation",
+                "payload": {
+                    "text_vi": res.text_vi,
+                    "latency_ms": res.latency_ms,
+                },
+            }
+        )
+
+    async def _on_opponent_transcript(self, ev: OpponentTranscriptEvent) -> None:
+        """Handle opponent transcript from WASAPI Loopback (Gemini Live streaming or local Whisper)."""
+        if ev.is_final:
+            self.context.add_opponent_turn(ev.text)
+            self.recorder.record_opponent(ev.text)
+            self.translator.schedule_translate(ev.text)
+            # Check real user STT activity (not ambient mic hiss) so proactive starters reliably fire!
+            user_idle = (time.monotonic() - self._user_stt_last_ts) >= 1.5
+            if user_idle and _should_proactively_suggest(ev.text) and self.sidecar.pid is not None:
+                self._launch_proactive_starters(ev.text)
+            else:
+                self._schedule_prefill_if_sidecar_ready("")
+        await self.ws_server.send_json(
+            {
+                "type": "opponent.caption",
+                "payload": {
+                    "speaker": "Đối phương",
+                    "text": ev.text,
+                    "is_final": ev.is_final,
+                    "latency_ms": ev.latency_ms,
+                },
+            }
+        )
+
+    async def _on_loopback_pcm(self, pcm_bytes: bytes) -> None:
+        """Gate WASAPI loopback while local user is speaking (+1.25s WebRTC echo tail)."""
+        if (time.monotonic() - self._user_mic_last_ts) < self._loopback_duck_sec:
+            return
+        await self.opponent_stt.push_pcm(pcm_bytes)
+
     async def _handle_ws_binary(self, pcm_bytes: bytes, _ws: ServerConnection) -> None:
+        # Channel 0x02: Google Meet tab audio -> local CPU Whisper opponent STT (0 bytes leave 127.0.0.1)
+        if (
+            len(pcm_bytes) > 1
+            and pcm_bytes[0] == OPPONENT_PCM_CHANNEL_BYTE
+            and (len(pcm_bytes) - 1) % 2 == 0
+        ):
+            await self._on_loopback_pcm(pcm_bytes[1:])
+            return
+
+        # User mic PCM arrived -> duck loopback & cancel any in-flight opponent translation
+        now_mono = time.monotonic()
+        if (now_mono - self._user_mic_last_ts) >= self._loopback_duck_sec:
+            self.opponent_stt.suppress_current_utterance()
+            self.translator.cancel_active()
+        self._user_mic_last_ts = now_mono
+
         if not self._stt_started_for_session:
             self._launch_stt_start_background()
         await self.stt.send_pcm_chunk(pcm_bytes)
@@ -277,10 +407,19 @@ class FluencieerLocalServer:
             vocab = payload.get("vocab")
             overlay = payload.get("gloss_overlay")
 
+            chunks_indexed = self.context.ingest_document(notes) if notes else 0
+
             if notes and (not summary or vocab is None):
                 extracted = extract_context_from_notes(notes)
                 if not summary:
-                    summary = extracted.summary
+                    # Layer 1: Try 1-shot local Qwen2.5 1.5B factual summary when sidecar is warm;
+                    # falls back cleanly to TF-IDF extractive summary if sidecar is offline or notes are short.
+                    llm_summary = (
+                        await self.branch_engine.summarize_notes_local(notes)
+                        if self.sidecar.pid is not None
+                        else None
+                    )
+                    summary = llm_summary or extracted.summary
                 if vocab is None:
                     vocab = extracted.vocab
 
@@ -295,6 +434,8 @@ class FluencieerLocalServer:
 
             # FR-4/FR-5 two-tier vocab: Pinned Prefix keeps <= 80 terms, Gemini Live gets up to 1,000
             self.stt.update_vocabulary(raw_vocab[:1000] if raw_vocab is not None else kept_vocab)
+            self.opponent_stt.update_vocabulary(kept_vocab)
+            self.translator.update_context(summary, kept_vocab)
             self._schedule_prefill_if_sidecar_ready("")
             await self.ws_server.send_json(
                 {
@@ -304,6 +445,7 @@ class FluencieerLocalServer:
                         "summary_tokens": summary_tokens,
                         "vocab_count": len(kept_vocab),
                         "vocab": kept_vocab,
+                        "chunks_indexed": chunks_indexed,
                         "context_version": self.context.version,
                     },
                 }
@@ -318,6 +460,8 @@ class FluencieerLocalServer:
             if isinstance(overlay, dict):
                 self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
             self.stt.update_vocabulary(raw_vocab[:1000] if raw_vocab is not None else kept_vocab)
+            self.opponent_stt.update_vocabulary(kept_vocab)
+            self.translator.update_vocabulary(kept_vocab)
             self._schedule_prefill_if_sidecar_ready()
             await self.ws_server.send_json(
                 {
@@ -334,11 +478,18 @@ class FluencieerLocalServer:
 
         if msg_type == "turn.opponent":
             await self._cancel_pause_task()
+            await self.stt.flush_turn_end()
             self.aligner.reset_turn()
-            self.stt.reset_turn_snapshot()
+            self.stt.reset_turn_snapshot(suppress_until_audio=True)
             self.context.set_active_user_utterance("")
-            text = str(payload.get("text") or "")
+            text = str(payload.get("text") or "").strip()
             self.context.add_opponent_turn(text)
+            log_event(
+                "STREAM/CC",
+                "opponent caption committed",
+                window_tokens=self.context.window_tokens,
+                text=text,
+            )
             self._schedule_prefill_if_sidecar_ready("")
             return
 
@@ -356,6 +507,8 @@ class FluencieerLocalServer:
             self.stt.reset_turn_snapshot(suppress_until_audio=True)
             self.aligner.reset_turn()
             final_text = payload.get("final_text")
+            if final_text and str(final_text).strip():
+                self.recorder.record_user_turn(str(final_text))
             evicted = self.context.commit_user_turn(
                 str(final_text) if final_text is not None else None
             )
@@ -375,6 +528,26 @@ class FluencieerLocalServer:
         if msg_type == "stt.prewarm":
             if not self._stt_started_for_session:
                 self._launch_stt_start_background()
+            self.opponent_stt.ensure_loaded_background()
+            start_loopback = payload.get("start_loopback", True) is not False
+            if start_loopback and not self.loopback.is_running:
+                await self.loopback.start()
+            return
+
+        if msg_type == "loopback.start":
+            self.opponent_stt.ensure_loaded_background()
+            if not self.loopback.is_running:
+                await self.loopback.start()
+            return
+
+        if msg_type == "loopback.stop":
+            await self.loopback.stop()
+            self.opponent_stt.suppress_current_utterance()
+            return
+
+        if msg_type == "translation.toggle":
+            enabled = payload.get("enabled", True) is not False
+            self.translator.set_enabled(enabled)
             return
 
         if msg_type == "stt.retry":
@@ -388,7 +561,14 @@ class FluencieerLocalServer:
             await self._cancel_pause_task()
             request_id = str(payload.get("request_id") or f"req-{envelope.seq or 0}")
             spoken = str(payload.get("spoken_prefix") or "")
-            log_event("INFER/BRANCH", "pause.trigger received", req=request_id, prefix_chars=len(spoken))
+            last_opp = self.context.latest_opponent_turn()
+            log_event(
+                "INFER/BRANCH",
+                "pause.trigger received",
+                req=request_id,
+                prefix_chars=len(spoken),
+                last_opponent=last_opp or "(none)",
+            )
             self.context.set_active_user_utterance(spoken)
             self._kv_dirty = True
             prompt = self.context.build_completion_prompt(spoken)
@@ -413,14 +593,21 @@ class FluencieerLocalServer:
             branch_id_raw = payload.get("branch_id")
             if isinstance(branch_id_raw, int) and locked_text:
                 self.aligner.lock_branch_manual(branch_id_raw, locked_text, spoken)
+                self.recorder.record_lock(
+                    branch_id=branch_id_raw,
+                    text=locked_text,
+                    source="key/click",
+                )
             combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
+            is_ending_lock = locked_text.rstrip().endswith((".", "!", "?"))
             next_req_id: str | None = None
             if combined:
                 self.context.set_active_user_utterance(combined)
-                next_req_id = self._launch_chained_branch_gen(combined)
+                if not is_ending_lock:
+                    next_req_id = self._launch_chained_branch_gen(combined)
             log_event(
                 "INFER/BRANCH",
-                "branch.lock -> chaining next branches",
+                "branch.lock -> turn complete" if is_ending_lock else "branch.lock -> chaining next branches",
                 branch_id=branch_id_raw,
                 epoch=self.aligner.turn_epoch,
                 abort_ms=abort_ms,
@@ -435,9 +622,43 @@ class FluencieerLocalServer:
                         "turn_epoch": self.aligner.turn_epoch,
                         "abort_ms": abort_ms,
                         "next_request_id": next_req_id,
+                        "turn_complete": is_ending_lock,
                     },
                 }
             )
+            return
+
+        if msg_type == "session.export":
+            content = self.recorder.export_text()
+            fname = (
+                self.recorder.file_path.name
+                if self.recorder.file_path is not None
+                else f"fluencieer-session-{int(time.time())}.txt"
+            )
+            await self.ws_server.send_json(
+                {
+                    "type": "session.exported",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "filename": fname,
+                        "content": content,
+                        "saved_path": str(self.recorder.file_path or ""),
+                    },
+                }
+            )
+            return
+
+        if msg_type == "session.reset":
+            await self._cancel_pause_task()
+            await self.stt.flush_turn_end()
+            self.stt.reset_turn_snapshot(suppress_until_audio=True)
+            self.opponent_stt.suppress_current_utterance()
+            self.translator.cancel_active()
+            self.recorder.reset()
+            self.aligner.reset_turn()
+            self.context.clear_dialogue()
+            self._schedule_prefill_if_sidecar_ready("")
+            log_event("SESSION", "dialogue reset (notes & vocab preserved)")
             return
 
         if msg_type == "session.end":
@@ -462,6 +683,35 @@ class FluencieerLocalServer:
                 await self.sidecar.stop()
             raise
         return self.auth.generate_pairing_code()
+
+    def _launch_proactive_starters(self, opponent_text: str) -> str | None:
+        """Proactively generate 1-3 opening answer branches right after opponent asks a question."""
+        if self.sidecar.pid is None:
+            return None
+        self._kv_dirty = True
+        self._pause_gen_seq += 1
+        gen_seq = self._pause_gen_seq
+        request_id = f"proactive-{int(time.time() * 1000)}-{gen_seq}"
+        prompt = self.context.build_completion_prompt("")
+        log_event(
+            "INFER/BRANCH",
+            "proactive starter triggered after opponent question",
+            req=request_id,
+            opponent=opponent_text[:90],
+        )
+        self._pause_task = asyncio.create_task(
+            self._run_pause_task(
+                gen_seq=gen_seq,
+                seq=None,
+                request_id=request_id,
+                prompt=prompt,
+                spoken="",
+                chained=False,
+                proactive=True,
+            ),
+            name=f"ws-proactive-{request_id}",
+        )
+        return request_id
 
     def _launch_chained_branch_gen(self, combined_script: str) -> str | None:
         """Immediately launch follow-up branch generation after a branch is locked (key or voice)."""
@@ -494,6 +744,7 @@ class FluencieerLocalServer:
         prompt: str,
         spoken: str,
         chained: bool = False,
+        proactive: bool = False,
     ) -> None:
         t_start = time.perf_counter()
         first_partial_logged = False
@@ -527,6 +778,7 @@ class FluencieerLocalServer:
                 request_id=request_id,
                 prompt=prompt,
                 spoken_prefix=spoken,
+                chained=chained,
                 on_partial=_relay_partial,
             )
             if not result.cancelled and gen_seq == self._pause_gen_seq:
@@ -535,8 +787,18 @@ class FluencieerLocalServer:
                     spoken,
                     preserve_lock=chained,
                 )
+                if result.branches:
+                    self.recorder.record_branches(
+                        mode=result.mode,
+                        total_ms=result.total_ms,
+                        branches=[(b.id, b.en, b.is_ending) for b in result.branches],
+                        proactive=proactive,
+                        chained=chained,
+                        spoken_prefix=spoken,
+                    )
                 payload_dict = result.to_dict()
                 payload_dict["chained"] = chained
+                payload_dict["proactive"] = proactive
                 await self.ws_server.send_json(
                     {
                         "type": "branch.result",
@@ -564,6 +826,9 @@ class FluencieerLocalServer:
         await self._cancel_pause_task()
         await self._cancel_stt_start_task()
         await self.stt.stop()
+        await self.loopback.stop()
+        await self.translator.close()
+        await self.opponent_stt.stop()
         self.branch_engine.reset_state()
         self.context.wipe()
         await self.ws_server.stop()

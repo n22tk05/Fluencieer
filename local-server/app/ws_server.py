@@ -247,6 +247,22 @@ class LocalWebSocketServer:
             return False
 
         msg_type = raw_obj.get("type") if isinstance(raw_obj, dict) else None
+        if msg_type == "auth.auto":
+            token = self._auth.issue_auto_session_token()
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "auth.ok",
+                        "token": token,
+                        "protocol_version": PROTOCOL_VERSION,
+                    },
+                    separators=(",", ":"),
+                )
+            )
+            self._diagnostics.record("WS_AUTH_AUTO_OK")
+            log_event("WS", "client auto-authenticated via validated extension origin")
+            return True
+
         if msg_type == "auth.pair":
             try:
                 pair_msg = AuthPairMessage.model_validate(raw_obj)
