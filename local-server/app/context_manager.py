@@ -20,10 +20,13 @@ import re
 import time
 from dataclasses import dataclass
 
+from app.doc_retriever import LocalDocumentRetriever
+
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a live English teleprompter completing the speaker's exact next words in a meeting. "
-    "Continue naturally from the speaker's unfinished sentence using only verified meeting facts. "
-    "Never invent names, dates, numbers, or symptoms. Keep replies concise and speakable."
+    "You are an English speaker in a technical meeting answering the partner's latest question directly. "
+    "Use concrete facts from the notes and retrieved excerpts to explain mechanisms clearly in spoken English. "
+    "Never invent names, dates, or numbers. Never output speaker labels like Me: or Partner:, "
+    "markdown backticks, or meta-phrases like 'continue the conversation'. Keep phrasing natural and concise."
 )
 
 # Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 4 chars)
@@ -34,6 +37,31 @@ _NORM_SENT_RE = re.compile(r"[a-z0-9]+")
 
 def _sentence_key(text: str) -> str:
     return " ".join(_NORM_SENT_RE.findall(text.lower()))
+
+
+def _is_progressive_revision(prev_text: str, next_text: str) -> bool:
+    """Return True if `next_text` extends or revises `prev_text` (live Meet CC growing sentence)."""
+    prev_w = _NORM_SENT_RE.findall(prev_text.lower())
+    next_w = _NORM_SENT_RE.findall(next_text.lower())
+    if not prev_w or not next_w:
+        return False
+    if prev_w == next_w:
+        return True
+    if len(next_w) < max(1, len(prev_w) - 2):
+        return False
+    prefix_k = min(3, len(prev_w), len(next_w))
+    if prefix_k >= 2 and prev_w[:prefix_k] == next_w[:prefix_k]:
+        return True
+    window = next_w[: min(len(next_w), len(prev_w) + 5)]
+    counts: dict[str, int] = {}
+    for w in window:
+        counts[w] = counts.get(w, 0) + 1
+    matched = 0
+    for pw in prev_w:
+        if counts.get(pw, 0) > 0:
+            matched += 1
+            counts[pw] -= 1
+    return (matched / len(prev_w)) >= 0.65
 
 
 def split_completed_sentences(text: str) -> tuple[list[str], str]:
@@ -124,6 +152,9 @@ class ContextManager:
         self._turns: list[DialogueTurn] = []
         self._active_user_buf = bytearray()
         self._promoted_sentence_keys: set[str] = set()
+        self._retriever = LocalDocumentRetriever()
+        self._cached_excerpt_turn: str = ""
+        self._cached_excerpt: str = ""
         self._version: int = 0
 
     @property
@@ -137,6 +168,36 @@ class ContextManager:
     @property
     def window_tokens(self) -> int:
         return sum(t.token_count for t in self._turns)
+
+    def latest_opponent_turn(self) -> str:
+        """Return the most recent opponent caption stored in the Sliding Window (or '')."""
+        for turn in reversed(self._turns):
+            if turn.role == "opponent":
+                return turn.text
+        return ""
+
+    def clear_dialogue(self) -> None:
+        """Reset conversation turns & active utterance while keeping document summary, chunks & vocab."""
+        for turn in self._turns:
+            self._zero_buf(turn.text_buf)
+        self._turns.clear()
+        self._zero_buf(self._active_user_buf)
+        self._promoted_sentence_keys.clear()
+        self._cached_excerpt_turn = ""
+        self._cached_excerpt = ""
+        self._version += 1
+
+    def ingest_document(self, raw_notes: str) -> int:
+        """Index full meeting notes into local RAM Micro-RAG chunks (< 5ms, FR-15 zero-filled on wipe)."""
+        count = self._retriever.ingest(raw_notes)
+        self._cached_excerpt_turn = ""
+        self._cached_excerpt = ""
+        self._version += 1
+        return count
+
+    @property
+    def document_chunk_count(self) -> int:
+        return self._retriever.chunk_count
 
     def set_summary(self, summary: str) -> int:
         """Set meeting summary (<= 200 tokens); returns estimated token count."""
@@ -182,6 +243,17 @@ class ContextManager:
         cleaned = re.sub(r"\s+", " ", text).strip()
         if not cleaned:
             return
+        # If Google Meet CC sends progressive updates of the same ongoing opponent sentence
+        # (e.g. "Okay." -> "Okay not to see you." -> "Okay, so not to see you."), update in-place!
+        if self._turns and self._turns[-1].role == "opponent":
+            last_turn = self._turns[-1]
+            if _is_progressive_revision(last_turn.text, cleaned):
+                last_turn.zero_fill()
+                last_turn.text_buf.extend(cleaned.encode("utf-8"))
+                last_turn.token_count = estimate_tokens(cleaned) + 4
+                last_turn.ts_monotonic = time.monotonic()
+                self._version += 1
+                return
         self._turns.append(
             DialogueTurn(
                 role="opponent",
@@ -309,9 +381,19 @@ class ContextManager:
         # Strip trailing spaces so Qwen2.5 BPE `Ġword` tokens align cleanly without double spaces
         spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
 
+        # Retrieve top 1-2 factual document sections (< 2ms BM25) anchored to the current turn,
+        # and place it AFTER `Conversation so far:` so Pinned Prefix + dialogue history keep 100% KV reuse!
+        opp_turn = self.latest_opponent_turn()
+        if opp_turn != self._cached_excerpt_turn or not self._cached_excerpt:
+            seed_spoken = " ".join(spoken_clean.split()[:12])
+            query = f"{opp_turn} {seed_spoken}".strip()
+            self._cached_excerpt_turn = opp_turn
+            self._cached_excerpt = self._retriever.retrieve(query, max_chunks=2, max_tokens=200)
+        excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}" if self._cached_excerpt else ""
+
         return (
             f"<|im_start|>system\n{pinned}<|im_end|>\n"
-            f"<|im_start|>user\nConversation so far:\n{transcript_block}\n"
+            f"<|im_start|>user\nConversation so far:\n{transcript_block}{excerpt_block}\n"
             f"Continue Me's current sentence naturally.<|im_end|>\n"
             f"<|im_start|>assistant\n{spoken_clean}"
         )
@@ -324,6 +406,9 @@ class ContextManager:
         self._zero_buf(self._active_user_buf)
         self._vocab_terms.clear()
         self._promoted_sentence_keys.clear()
+        self._retriever.wipe()
+        self._cached_excerpt_turn = ""
+        self._cached_excerpt = ""
         for turn in self._turns:
             turn.zero_fill()
         self._turns.clear()

@@ -101,3 +101,41 @@ def test_completed_sentences_auto_promote_to_sliding_window_without_duplication(
     ctx.commit_user_turn(full_monologue + " cut latency to 110ms.")
     user_turns = [t.text for t in ctx._turns if t.role == "user"]
     assert user_turns.count("Let me share a quick update on our sprint progress.") == 1
+
+
+def test_micro_rag_retrieves_relevant_document_section_fast_and_wipes_cleanly() -> None:
+    doc = """
+    # ARP Poisoning
+    An attacker sends forged ARP replies on the LAN to associate their MAC address with the gateway IP,
+    silently intercepting traffic between victims and the router.
+
+    # Cisco Defense
+    Enable DHCP Snooping and Dynamic ARP Inspection (DAI) on access switch ports so untrusted ports
+    drop spoofed ARP packets that do not match the DHCP binding table.
+
+    # Live Attack Demonstration
+    Run arpspoof between client 10.0.0.5 and gateway 10.0.0.1 while verifying packet capture in Wireshark.
+    """
+    ctx = ContextManager()
+    chunks = ctx.ingest_document(doc)
+    assert chunks >= 3
+
+    # Query about Cisco Defense -> retrieves DAI & DHCP Snooping section in < 2ms
+    ctx.add_opponent_turn("How does Cisco Defense stop this attack?")
+    t0 = time.perf_counter()
+    prompt_def = ctx.build_completion_prompt("On our switches we enable")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 5.0
+    assert "Relevant Document Context:" in prompt_def
+    assert "Dynamic ARP Inspection" in prompt_def
+    assert "DHCP Snooping" in prompt_def
+
+    # Switch topic to ARP Poisoning -> dynamically pulls ARP mechanism instead of bare headings
+    ctx.add_opponent_turn("Can you explain ARP Poisoning first?")
+    prompt_arp = ctx.build_completion_prompt("In ARP Poisoning an attacker")
+    assert "forged ARP replies" in prompt_arp
+
+    # FR-15 zero-fill wipe clears all document chunks completely
+    ctx.wipe()
+    assert ctx.document_chunk_count == 0
+    assert "Dynamic ARP Inspection" not in ctx.build_completion_prompt("On our switches")
