@@ -70,9 +70,8 @@ FLUENCIEER_EXTENSION_ID=<DAN_EXTENSION_ID_32_KY_TU>
 # FLUENCIEER_OPPONENT_STT=gemini
 ```
 
-### Bước 5 — Khởi chạy Local Server (chọn 1 trong 2 cách)
+### Bước 5 — Khởi chạy Local Server
 
-#### Cách A — Chạy từ Terminal (phù hợp phát triển & xem log thời gian thực)
 ```powershell
 cd local-server
 .venv\Scripts\python.exe -m app.main
@@ -82,20 +81,6 @@ Terminal sẽ hiển thị khi sẵn sàng:
 [HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1588.6 vram_mb=1077.00 ...
 [Fluencieer] WS listening on ws://127.0.0.1:8765 | Pairing code: XXXXXX
 ```
-
-#### Cách B — Chạy ứng dụng khay hệ thống (System Tray, không cửa sổ Terminal) hoặc đóng gói `.exe`
-- **Chạy trực tiếp chế độ Tray:**
-  ```powershell
-  cd local-server
-  .venv\Scripts\pythonw.exe -m app.tray
-  ```
-- **Đóng gói thành `Fluencieer.exe` & bộ cài Windows (tùy chọn):**
-  ```powershell
-  cd local-server
-  .venv\Scripts\pip.exe install pyinstaller
-  .venv\Scripts\pyinstaller.exe packaging\Fluencieer.spec --noconfirm
-  ```
-  Sau đó mở [`local-server/packaging/Fluencieer-Setup.iss`](local-server/packaging/Fluencieer-Setup.iss) bằng **Inno Setup 6** để tạo `Fluencieer-Setup.exe`. Khi người dùng gỡ cài đặt qua **Uninstall** trong Windows, bộ cài tự động chạy `Fluencieer.exe --cleanup-all` để tắt tiến trình nền, xóa khóa khởi động cùng Windows, xóa API key trong Windows Credential Manager và dọn sạch `%LOCALAPPDATA%\Fluencieer`.
 
 ### Bước 6 — Kết nối & sử dụng trên Google Meet
 
@@ -112,7 +97,6 @@ Terminal sẽ hiển thị khi sẵn sàng:
 ### Xử lý sự cố thường gặp
 - **PowerShell báo lỗi không chạy được `Activate.ps1`:** Chạy kèm `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& <đường_dẫn_Activate.ps1>)`.
 - **Side Panel chưa nhận tab Meet sau khi reload Extension:** Bấm nút **Làm mới** ngay trên màn hình chuẩn bị (không cần F5 trang Meet).
-- **Chạy `Fluencieer.exe` không thấy giao diện:** Ứng dụng chạy ẩn dưới **khay hệ thống (System Tray)** góc dưới phải màn hình (bấm mũi tên `^` cạnh đồng hồ Windows); xem log chi tiết tại `%LOCALAPPDATA%\Fluencieer\tray.log`.
 
 ---
 
