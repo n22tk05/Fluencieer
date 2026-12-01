@@ -5,6 +5,117 @@
 
 ---
 
+## Hướng dẫn cài đặt & khởi chạy chi tiết (Windows)
+
+### Yêu cầu hệ thống
+- **Hệ điều hành:** Windows 10 / 11 64-bit (hỗ trợ Windows WASAPI Loopback để nghe âm thanh đối phương không cần popup chia sẻ tab).
+- **GPU:** NVIDIA hỗ trợ CUDA, tối thiểu **4 GB VRAM** (đã xác minh thực tế trên RTX 3050 4 GB dùng ~1.1 GB VRAM).
+- **Phần mềm nền:** **Python 3.11+** (khuyên dùng [`uv`](https://docs.astral.sh/uv/)), **Node.js 20+**, **Google Chrome `>= 116`**.
+- **API Key:** `GEMINI_API_KEY` (Google AI Studio) cho Gemini Live STT & dịch tiếng Việt có ngữ cảnh (có thể bỏ trống nếu chỉ chạy Local LLM ở chế độ giới hạn).
+
+### Bước 1 — Clone mã nguồn & cài đặt môi trường Python (Local Server)
+
+Mở **Windows PowerShell** tại thư mục dự án:
+
+```powershell
+git clone https://github.com/n22tk05/Fluencieer.git
+cd Fluencieer\local-server
+
+# Tạo môi trường ảo Python 3.11+ (dùng uv hoặc python -m venv)
+uv venv .venv --python 3.11
+uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+```
+
+> **Lưu ý khi kích hoạt `.venv` trên PowerShell:** Nếu Windows chặn chạy `Activate.ps1` do Execution Policy, dùng lệnh cấp quyền tạm cho phiên hiện tại:
+> ```powershell
+> (Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& .\local-server\.venv\Scripts\Activate.ps1)
+> ```
+> *(Nếu bạn chạy bằng môi trường `sandbox-test\.venv`, thay đường dẫn thành `.\sandbox-test\.venv\Scripts\Activate.ps1`.)*
+
+### Bước 2 — Kiểm tra / tải model GPU cục bộ (`Qwen2.5 1.5B` + `llama-server.exe`)
+
+```powershell
+cd local-server
+.venv\Scripts\python.exe -m app.main --check-assets
+```
+- Nếu máy đã có sẵn `sandbox-test/` chứa `llama-server.exe` và `qwen2.5-1.5b-instruct-q4_k_m.gguf`, server sẽ **tự động nhận diện** mà không tải lại.
+- Nếu chưa có, ứng dụng sẽ tự động tải về `%LOCALAPPDATA%\Fluencieer\` (hỗ trợ resume HTTP Range & kiểm tra mã băm SHA-256).
+
+### Bước 3 — Build và nạp Chrome Extension (MV3)
+
+```powershell
+cd chrome-extension
+npm install
+npm run typecheck
+npm run build
+```
+
+1. Mở trình duyệt Chrome, truy cập `chrome://extensions`.
+2. Bật công tắc **Developer mode** (góc trên bên phải).
+3. Bấm **Load unpacked** → chọn thư mục **`chrome-extension\dist`**.
+4. Copy chuỗi **ID (32 ký tự)** của tiện ích vừa nạp (để điền vào `.env` ở Bước 4).
+
+### Bước 4 — Cấu hình biến môi trường (`local-server/.env`)
+
+Copy file mẫu [`local-server/.env.example`](local-server/.env.example) thành `local-server/.env` (file này đã được `.gitignore` bảo vệ) và điền thông tin:
+
+```env
+# Bắt buộc nếu muốn dùng Gemini Live STT & dịch tiếng Việt đối phương
+GEMINI_API_KEY=<DAN_GEMINI_API_KEY_CUA_BAN>
+
+# Khuyên dùng: khóa chặt Origin chỉ cho phép đúng Extension ID này kết nối WS
+FLUENCIEER_EXTENSION_ID=<DAN_EXTENSION_ID_32_KY_TU>
+
+# Tùy chọn: dùng "whisper" để nhận diện giọng đối phương 100% offline trên CPU (mặc định: gemini)
+# FLUENCIEER_OPPONENT_STT=gemini
+```
+
+### Bước 5 — Khởi chạy Local Server (chọn 1 trong 2 cách)
+
+#### Cách A — Chạy từ Terminal (phù hợp phát triển & xem log thời gian thực)
+```powershell
+cd local-server
+.venv\Scripts\python.exe -m app.main
+```
+Terminal sẽ hiển thị khi sẵn sàng:
+```text
+[HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1588.6 vram_mb=1077.00 ...
+[Fluencieer] WS listening on ws://127.0.0.1:8765 | Pairing code: XXXXXX
+```
+
+#### Cách B — Chạy ứng dụng khay hệ thống (System Tray, không cửa sổ Terminal) hoặc đóng gói `.exe`
+- **Chạy trực tiếp chế độ Tray:**
+  ```powershell
+  cd local-server
+  .venv\Scripts\pythonw.exe -m app.tray
+  ```
+- **Đóng gói thành `Fluencieer.exe` & bộ cài Windows (tùy chọn):**
+  ```powershell
+  cd local-server
+  .venv\Scripts\pip.exe install pyinstaller
+  .venv\Scripts\pyinstaller.exe packaging\Fluencieer.spec --noconfirm
+  ```
+  Sau đó mở [`local-server/packaging/Fluencieer-Setup.iss`](local-server/packaging/Fluencieer-Setup.iss) bằng **Inno Setup 6** để tạo `Fluencieer-Setup.exe`. Khi người dùng gỡ cài đặt qua **Uninstall** trong Windows, bộ cài tự động chạy `Fluencieer.exe --cleanup-all` để tắt tiến trình nền, xóa khóa khởi động cùng Windows, xóa API key trong Windows Credential Manager và dọn sạch `%LOCALAPPDATA%\Fluencieer`.
+
+### Bước 6 — Kết nối & sử dụng trên Google Meet
+
+1. Mở một phòng **Google Meet** trên Chrome.
+2. Bấm biểu tượng **Fluencieer** trên thanh công cụ Chrome để mở **Side Panel**.
+3. Extension sẽ **tự động kết nối 0-click** (`auth.auto`) tới `ws://127.0.0.1:8765` (không cần nhập mã 6 ký tự).
+4. Bấm **Cấp quyền Micro** (chỉ cần 1 lần), dán hoặc tải file ghi chú `.txt / .md` nếu muốn AI bám sát tài liệu cuộc họp → bấm **Vào chế độ Live**.
+5. Trong lúc họp:
+   - Giọng đối phương được thu trực tiếp qua **Windows WASAPI Loopback** (bật/tắt nhanh bằng nút `Nghe: Bật/Tắt`, dịch tiếng Việt bằng nút `Dịch VI: Bật/Tắt`).
+   - Khi bạn ngập ngừng, 1–3 nhánh tiếng Anh hiện ra tức thì → chọn nhánh bằng cách **đọc theo (Voice-Lock)**, nhấn phím **`1 / 2 / 3`**, hoặc **click chuột**.
+   - Chọn nhánh có nhãn **`Kết câu ✓`** để kết thúc trọn câu mà không sinh thêm nhánh thừa.
+   - Bấm **`Lưu .txt`** để tải biên bản hội thoại, **`Reset`** để làm mới phiên, hoặc **`Làm mới`** nếu vừa mở tab Meet mới.
+
+### Xử lý sự cố thường gặp
+- **PowerShell báo lỗi không chạy được `Activate.ps1`:** Chạy kèm `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& <đường_dẫn_Activate.ps1>)`.
+- **Side Panel chưa nhận tab Meet sau khi reload Extension:** Bấm nút **Làm mới** ngay trên màn hình chuẩn bị (không cần F5 trang Meet).
+- **Chạy `Fluencieer.exe` không thấy giao diện:** Ứng dụng chạy ẩn dưới **khay hệ thống (System Tray)** góc dưới phải màn hình (bấm mũi tên `^` cạnh đồng hồ Windows); xem log chi tiết tại `%LOCALAPPDATA%\Fluencieer\tray.log`.
+
+---
+
 ## 1. Tính năng hiện tại (Phases 1–4)
 
 - **Gợi ý 1–3 nhánh động siêu nhanh (`P50 = 113.96 ms`, first partial `40.41 ms` trên RTX 3050):**
@@ -134,50 +245,7 @@ flowchart TB
 
 ---
 
-## 5. Hướng dẫn cài đặt & khởi chạy nhanh (Windows PowerShell)
-
-### Yêu cầu hệ thống
-- Windows 10/11 64-bit, GPU NVIDIA hỗ trợ CUDA `>= 4 GB VRAM` (đã xác minh trên RTX 3050 4 GB).
-- **Python 3.11+** (khuyên dùng `uv`), **Node.js 20+**, **Google Chrome `>= 116`**.
-
-### Bước 1 — Build và nạp Chrome Extension
-```powershell
-cd chrome-extension
-npm install
-npm run typecheck
-npm run build
-```
-1. Mở `chrome://extensions` -> bật **Developer mode** -> bấm **Load unpacked** -> chọn thư mục **`chrome-extension\dist`**.
-2. Copy chuỗi **ID (32 ký tự)** của tiện ích vừa nạp.
-
-### Bước 2 — Cấu hình `local-server/.env`
-Copy [local-server/.env.example](file:///C:/Users/ADMIN/Desktop/TK/local-server/.env.example) thành `local-server/.env` (đã nằm trong `.gitignore`) và điền:
-```env
-FLUENCIEER_EXTENSION_ID=<DAN_EXTENSION_ID_32_KY_TU>
-GEMINI_API_KEY=<KHOA_GEMINI_LIVE_STT_TUY_CHON>
-```
-
-### Bước 3 — Cài đặt và chạy Local Server
-```powershell
-cd local-server
-uv venv .venv --python 3.11
-uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
-.venv\Scripts\python.exe -m app.main
-```
-Terminal sẽ in log khởi động GPU cùng mã ghép nối 6 ký tự:
-```text
-[HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1913.14 vram_mb=1077.00 ...
-[Fluencieer] WS listening on ws://127.0.0.1:8765 | Pairing code: XXXXXX
-```
-
-### Bước 4 — Sử dụng trên Google Meet
-1. Mở một phòng Google Meet và bật phụ đề tiếng Anh (**CC**).
-2. Bấm icon **Fluencieer** trên thanh công cụ Chrome để mở Side Panel.
-3. Nhập mã **6 ký tự**, cấp quyền Mic, dán/tải ghi chú `.txt/.md` nếu cần -> bấm **Vào chế độ Live**.
-
----
-
-## 6. Kiểm thử, Benchmark & Demo E2E trên máy
+## 5. Kiểm thử, Benchmark & Demo E2E trên máy
 
 ```powershell
 # Chạy toàn bộ unit & WS integration tests (Phases 1-4)
@@ -208,7 +276,7 @@ local-server\.venv\Scripts\python.exe local-server\scripts\demo_voice_cut.py --f
 
 ---
 
-## 7. Lộ trình phát triển (Roadmap)
+## 6. Lộ trình phát triển (Roadmap)
 
 | Phase | Milestone | Nội dung chính | Trạng thái |
 |---|---|---|---|
@@ -221,6 +289,6 @@ local-server\.venv\Scripts\python.exe local-server\scripts\demo_voice_cut.py --f
 
 ---
 
-## 8. Bản quyền
+## 7. Bản quyền
 
 Dự án được phát triển và phân phối nội bộ bởi nhóm **Fluencieer**.
