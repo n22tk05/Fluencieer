@@ -48,7 +48,21 @@
       </section>
 
       <section class="card">
-        <div class="card-title">Ngữ cảnh cuộc họp (.txt / .md / ghi chú)</div>
+        <div class="card-title">Ngữ cảnh cuộc họp (.txt / .md / GitHub Issue-PR)</div>
+        <div class="github-row">
+          <input
+            id="input-github-url"
+            class="input-url"
+            type="url"
+            placeholder="https://github.com/owner/repo/issues/123"
+            aria-label="Link GitHub Issue hoặc Pull Request"
+          />
+          <button id="btn-fetch-github" class="btn-secondary" type="button">Tải GitHub</button>
+        </div>
+        <div id="github-status-row" class="github-status hidden" data-tone="info" role="status" aria-live="polite">
+          <span id="github-status-text"></span>
+          <button id="btn-github-paste-fallback" class="btn-inline hidden" type="button">Dán thủ công</button>
+        </div>
         <div class="row-actions">
           <label class="btn-secondary file-label">
             Tải file .txt/.md

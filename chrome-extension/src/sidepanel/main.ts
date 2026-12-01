@@ -27,6 +27,7 @@ let emptyPrefixTriggeredForTurn = false;
 let lastRecordedOpponentKey = "";
 let opponentCaptionDirty = false;
 let lockedBranchConsumed = false;
+let isFetchingGithub = false;
 let offScriptDimTimer: number | null = null;
 let branchHoldTimer: number | null = null;
 let sttPauseFallbackTimer: number | null = null;
@@ -371,6 +372,16 @@ const wsClient = new LocalWsClient({
       wsStatus: status,
       wsStatusMessage: reason ?? defaultMsg[status],
     });
+    if (status !== "connected" && isFetchingGithub) {
+      isFetchingGithub = false;
+      btnFetchGithub.disabled = false;
+      btnFetchGithub.textContent = "Tải GitHub";
+      showGithubStatus(
+        "err",
+        "Mất kết nối Local Server khi đang tải GitHub — thử lại hoặc bấm Dán thủ công.",
+        true
+      );
+    }
   },
   onMessage(msg: WsServerMsg) {
     handleServerMessage(msg);
@@ -852,6 +863,37 @@ function handleServerMessage(msg: WsServerMsg): void {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return;
   }
+
+  if (msg.type === "github.fetched") {
+    isFetchingGithub = false;
+    btnFetchGithub.disabled = false;
+    btnFetchGithub.textContent = "Tải GitHub";
+    const p = msg.payload;
+    if (p.ok && typeof p.notes === "string") {
+      inputNotesText.value = p.notes;
+      inputGithubUrl.value = "";
+      store.patch({
+        notesText: p.notes,
+        ...(Array.isArray(p.vocab) ? { vocabTerms: p.vocab } : {}),
+      });
+      const kindLabel = p.kind === "pr" ? "PR" : "Issue";
+      const labelNum = p.number ? `${kindLabel} #${p.number}` : "GitHub";
+      const comments = p.comment_count ?? 0;
+      const vocabCount = p.vocab_count ?? 0;
+      showGithubStatus(
+        "ok",
+        `Đã tải ${labelNum} (${comments} bình luận · ${vocabCount} từ vựng).`,
+        false
+      );
+    } else {
+      showGithubStatus(
+        "err",
+        p.message_vi || "Không thể tải GitHub Issue/PR. Bấm Dán thủ công để nhập trực tiếp.",
+        Boolean(p.fallback_paste ?? true)
+      );
+    }
+    return;
+  }
 }
 
 function lockBranch(branchIndex: 1 | 2 | 3): void {
@@ -930,6 +972,18 @@ const btnMicPill = document.getElementById("btn-mic-pill") as HTMLButtonElement;
 const inputNotesFile = document.getElementById("input-notes-file") as HTMLInputElement;
 const inputNotesText = document.getElementById("input-notes-text") as HTMLTextAreaElement;
 const btnApplyNotes = document.getElementById("btn-apply-notes") as HTMLButtonElement;
+const inputGithubUrl = document.getElementById("input-github-url") as HTMLInputElement;
+const btnFetchGithub = document.getElementById("btn-fetch-github") as HTMLButtonElement;
+const githubStatusRow = document.getElementById("github-status-row") as HTMLElement;
+const githubStatusText = document.getElementById("github-status-text") as HTMLElement;
+const btnGithubPasteFallback = document.getElementById("btn-github-paste-fallback") as HTMLButtonElement;
+
+function showGithubStatus(tone: "info" | "ok" | "err", text: string, showPasteFallback: boolean): void {
+  githubStatusRow.dataset.tone = tone;
+  githubStatusText.textContent = text;
+  githubStatusRow.classList.toggle("hidden", !text);
+  btnGithubPasteFallback.classList.toggle("hidden", !showPasteFallback);
+}
 
 function resetConversationView(notifyServer: boolean): void {
   clearOffScriptTimer();
@@ -1049,6 +1103,61 @@ btnToggleVi.addEventListener("click", () => {
 
 btnRebind.addEventListener("click", () => {
   chrome.runtime.sendMessage({ type: "REBIND_MEET_TAB" } satisfies ExtensionMsg).catch(() => {});
+});
+
+function triggerGithubFetch(): void {
+  if (isFetchingGithub || btnFetchGithub.disabled) return;
+  const url = inputGithubUrl.value.trim();
+  if (!url) {
+    showGithubStatus("err", "Vui lòng dán link GitHub Issue hoặc Pull Request.", false);
+    inputGithubUrl.focus();
+    return;
+  }
+  if (!wsClient.isConnected) {
+    showGithubStatus(
+      "err",
+      "Local Server chưa kết nối — hãy mở server hoặc bấm Dán thủ công.",
+      true
+    );
+    return;
+  }
+  isFetchingGithub = true;
+  btnFetchGithub.disabled = true;
+  btnFetchGithub.textContent = "Đang tải...";
+  showGithubStatus("info", "Đang tải ngữ cảnh từ GitHub API...", false);
+  wsClient.sendJson({
+    type: "github.fetch",
+    seq: wsClient.nextSeq(),
+    payload: {
+      url,
+      existing_notes: inputNotesText.value.trim(),
+    },
+  });
+}
+
+btnFetchGithub.addEventListener("click", triggerGithubFetch);
+inputGithubUrl.addEventListener("keydown", (ev: KeyboardEvent) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    triggerGithubFetch();
+  }
+});
+
+btnGithubPasteFallback.addEventListener("click", () => {
+  showGithubStatus("info", "Dán nội dung Issue/PR vào ô dưới rồi bấm Áp dụng ngữ cảnh.", false);
+  inputNotesText.focus();
+  if (navigator.clipboard?.readText) {
+    void navigator.clipboard
+      .readText()
+      .then((clip) => {
+        const cleaned = clip.trim();
+        if (cleaned && !inputNotesText.value.trim()) {
+          inputNotesText.value = cleaned;
+          store.patch({ notesText: cleaned });
+        }
+      })
+      .catch(() => {});
+  }
 });
 
 inputNotesFile.addEventListener("change", () => {
@@ -1171,6 +1280,11 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     sendSessionEnd();
     inputNotesText.value = "";
     inputNotesFile.value = "";
+    inputGithubUrl.value = "";
+    isFetchingGithub = false;
+    btnFetchGithub.disabled = false;
+    btnFetchGithub.textContent = "Tải GitHub";
+    showGithubStatus("info", "", false);
     store.patch({
       view: "setup",
       inMeeting: false,

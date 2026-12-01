@@ -165,6 +165,7 @@ export type WsClientMsg =
   | { type: "loopback.start"; seq: number; payload: Record<string, never> }
   | { type: "loopback.stop"; seq: number; payload: Record<string, never> }
   | { type: "translation.toggle"; seq: number; payload: { enabled: boolean } }
+  | { type: "github.fetch"; seq: number; payload: { url: string; existing_notes?: string } }
   | { type: "session.export"; seq: number; payload: Record<string, never> }
   | { type: "session.reset"; seq: number; payload: Record<string, never> }
   | { type: "session.end"; seq: number; payload: Record<string, never> };
@@ -304,6 +305,28 @@ export type WsServerMsg =
   | {
       type: "sidecar.status";
       payload: { state: "unhealthy" | "recovered" | "exhausted" };
+    }
+  | {
+      type: "github.fetched";
+      seq?: number;
+      payload: {
+        ok: boolean;
+        repo?: string;
+        kind?: string;
+        number?: number;
+        title?: string;
+        comment_count?: number;
+        notes?: string;
+        summary_tokens?: number;
+        vocab_count?: number;
+        vocab?: string[];
+        chunks_indexed?: number;
+        context_version?: number;
+        latency_ms?: number;
+        error_code?: string;
+        message_vi?: string;
+        fallback_paste?: boolean;
+      };
     }
   | {
       type: "diagnostics.summary";

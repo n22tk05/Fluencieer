@@ -22,6 +22,7 @@ from app.context_manager import ContextManager
 from app.diagnostics import DiagnosticsBuffer
 from app.downloader import AssetDownloader
 from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent, resolve_gemini_api_key
+from app.github_context import GitHubContextFetcher
 from app.gloss_trie import GlossTrie
 from app.opponent_stt import (
     GeminiOpponentStt,
@@ -113,6 +114,7 @@ class FluencieerLocalServer:
             self.diagnostics,
             on_translation=self._on_opponent_translation,
         )
+        self.github_fetcher = GitHubContextFetcher(self.diagnostics)
         self.recorder = SessionRecorder()
         self._stt_started_for_session = False
         self._kv_dirty = False
@@ -467,6 +469,86 @@ class FluencieerLocalServer:
                         "vocab": kept_vocab,
                         "chunks_indexed": chunks_indexed,
                         "context_version": self.context.version,
+                    },
+                }
+            )
+            return
+
+        if msg_type == "github.fetch":
+            url = str(payload.get("url") or "").strip()
+            existing_notes = str(payload.get("existing_notes") or "").strip()
+            # FR-4 Egress Allowlist: GitHub REST fetch is strictly Pre-Meeting only
+            if self._stt_started_for_session or self.loopback.is_running:
+                await self.ws_server.send_json(
+                    {
+                        "type": "github.fetched",
+                        "seq": envelope.seq,
+                        "payload": {
+                            "ok": False,
+                            "error_code": "GITHUB_BLOCKED_IN_LIVE",
+                            "message_vi": (
+                                "Chỉ cho phép tải GitHub Issue/PR trước cuộc họp (chế độ Chuẩn bị). "
+                                "Bạn có thể dán nội dung thủ công vào ô ghi chú."
+                            ),
+                            "fallback_paste": True,
+                            "latency_ms": 0.0,
+                        },
+                    }
+                )
+                return
+
+            res = await self.github_fetcher.fetch(url)
+            if not res.ok:
+                await self.ws_server.send_json(
+                    {
+                        "type": "github.fetched",
+                        "seq": envelope.seq,
+                        "payload": {
+                            "ok": False,
+                            "error_code": res.error_code,
+                            "message_vi": res.message_vi,
+                            "fallback_paste": res.fallback_paste,
+                            "latency_ms": res.latency_ms,
+                        },
+                    }
+                )
+                return
+
+            combined_notes = (
+                f"{existing_notes}\n\n{res.notes}".strip() if existing_notes else res.notes
+            )
+            chunks_indexed = self.context.ingest_document(combined_notes)
+            extracted = extract_context_from_notes(combined_notes)
+            llm_summary = (
+                await self.branch_engine.summarize_notes_local(combined_notes)
+                if self.sidecar.pid is not None
+                else None
+            )
+            summary = llm_summary or extracted.summary
+            summary_tokens = self.context.set_summary(summary)
+            kept_vocab = self.context.set_vocab(extracted.vocab)
+            self.stt.update_vocabulary(extracted.vocab[:1000])
+            self.opponent_stt.update_vocabulary(kept_vocab)
+            self.translator.update_context(summary, kept_vocab)
+            self._schedule_prefill_if_sidecar_ready("")
+            await self.ws_server.send_json(
+                {
+                    "type": "github.fetched",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "ok": True,
+                        "repo": res.repo,
+                        "kind": res.kind,
+                        "number": res.number,
+                        "title": res.title,
+                        "comment_count": res.comment_count,
+                        "notes": combined_notes,
+                        "summary_tokens": summary_tokens,
+                        "vocab_count": len(kept_vocab),
+                        "vocab": kept_vocab,
+                        "chunks_indexed": chunks_indexed,
+                        "context_version": self.context.version,
+                        "latency_ms": res.latency_ms,
                     },
                 }
             )
