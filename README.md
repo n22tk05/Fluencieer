@@ -13,54 +13,41 @@
 - **Phần mềm nền:** **Python 3.11+** (khuyên dùng [`uv`](https://docs.astral.sh/uv/)), **Node.js 20+**, **Google Chrome `>= 116`**.
 - **API Key:** `GEMINI_API_KEY` (Google AI Studio) cho Gemini Live STT & dịch tiếng Việt có ngữ cảnh (có thể bỏ trống nếu chỉ chạy Local LLM ở chế độ giới hạn).
 
-### Bước 1 — Clone mã nguồn & cài đặt môi trường Python (Local Server)
+### Bước 1 — Clone mã nguồn & cài đặt môi trường (1 lần duy nhất)
 
-Mở **Windows PowerShell** tại thư mục dự án:
+Mở **Windows PowerShell**:
 
 ```powershell
 git clone https://github.com/n22tk05/Fluencieer.git
-cd Fluencieer\local-server
+cd Fluencieer
 
-# Tạo môi trường ảo Python 3.11+ (dùng uv hoặc python -m venv)
-uv venv .venv --python 3.11
-uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
-```
-
-> **Lưu ý khi kích hoạt `.venv` trên PowerShell:** Nếu Windows chặn chạy `Activate.ps1` do Execution Policy, dùng lệnh cấp quyền tạm cho phiên hiện tại:
-> ```powershell
-> (Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& .\local-server\.venv\Scripts\Activate.ps1)
-> ```
-> *(Nếu bạn chạy bằng môi trường `sandbox-test\.venv`, thay đường dẫn thành `.\sandbox-test\.venv\Scripts\Activate.ps1`.)*
-
-### Bước 2 — Kiểm tra / tải model GPU cục bộ (`Qwen2.5 1.5B` + `llama-server.exe`)
-
-```powershell
+# 1. Cài đặt Local Server (Python 3.11+)
 cd local-server
-.venv\Scripts\python.exe -m app.main --check-assets
-```
-- Nếu máy đã có sẵn `sandbox-test/` chứa `llama-server.exe` và `qwen2.5-1.5b-instruct-q4_k_m.gguf`, server sẽ **tự động nhận diện** mà không tải lại.
-- Nếu chưa có, ứng dụng sẽ tự động tải về `%LOCALAPPDATA%\Fluencieer\` (hỗ trợ resume HTTP Range & kiểm tra mã băm SHA-256).
+python -m venv .venv
+.venv\Scripts\pip.exe install -e ".[dev]"
 
-### Bước 3 — Build và nạp Chrome Extension (MV3)
-
-```powershell
-cd chrome-extension
+# 2. Build Chrome Extension (Node.js 20+)
+cd ..\chrome-extension
 npm install
-npm run typecheck
 npm run build
 ```
 
-1. Mở trình duyệt Chrome, truy cập `chrome://extensions`.
+> *(Nếu máy có sẵn `uv`, có thể thay 2 lệnh Python bằng `uv venv .venv --python 3.11` và `uv pip install --python .venv\Scripts\python.exe -e ".[dev]"` cho nhanh hơn.)*  
+> *(Nếu muốn kích hoạt `.venv` trực tiếp trên PowerShell mà bị chặn Execution Policy, dùng: `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& .\local-server\.venv\Scripts\Activate.ps1)`.)*
+
+### Bước 2 — Nạp Chrome Extension vào trình duyệt
+
+1. Mở Chrome → truy cập `chrome://extensions`.
 2. Bật công tắc **Developer mode** (góc trên bên phải).
 3. Bấm **Load unpacked** → chọn thư mục **`chrome-extension\dist`**.
-4. Copy chuỗi **ID (32 ký tự)** của tiện ích vừa nạp (để điền vào `.env` ở Bước 4).
+4. Copy chuỗi **ID (32 ký tự)** của tiện ích vừa nạp.
 
-### Bước 4 — Cấu hình biến môi trường (`local-server/.env`)
+### Bước 3 — Tạo file cấu hình `local-server/.env`
 
-Copy file mẫu [`local-server/.env.example`](local-server/.env.example) thành `local-server/.env` (file này đã được `.gitignore` bảo vệ) và điền thông tin:
+Copy file mẫu [`local-server/.env.example`](local-server/.env.example) thành `local-server/.env` và điền:
 
 ```env
-# Bắt buộc nếu muốn dùng Gemini Live STT & dịch tiếng Việt đối phương
+# Bắt buộc để dùng Gemini Live STT & dịch tiếng Việt đối phương
 GEMINI_API_KEY=<DAN_GEMINI_API_KEY_CUA_BAN>
 
 # Khuyên dùng: khóa chặt Origin chỉ cho phép đúng Extension ID này kết nối WS
@@ -70,33 +57,28 @@ FLUENCIEER_EXTENSION_ID=<DAN_EXTENSION_ID_32_KY_TU>
 # FLUENCIEER_OPPONENT_STT=gemini
 ```
 
-### Bước 5 — Khởi chạy Local Server
+### Bước 4 — Chạy Local Server & dùng ngay trên Google Meet
 
 ```powershell
-cd local-server
+cd Fluencieer\local-server
 .venv\Scripts\python.exe -m app.main
 ```
-Terminal sẽ hiển thị khi sẵn sàng:
-```text
-[HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1588.6 vram_mb=1077.00 ...
-[Fluencieer] WS listening on ws://127.0.0.1:8765 | Pairing code: XXXXXX
-```
 
-### Bước 6 — Kết nối & sử dụng trên Google Meet
-
-1. Mở một phòng **Google Meet** trên Chrome.
-2. Bấm biểu tượng **Fluencieer** trên thanh công cụ Chrome để mở **Side Panel**.
-3. Extension sẽ **tự động kết nối 0-click** (`auth.auto`) tới `ws://127.0.0.1:8765` (không cần nhập mã 6 ký tự).
-4. Bấm **Cấp quyền Micro** (chỉ cần 1 lần), dán hoặc tải file ghi chú `.txt / .md` nếu muốn AI bám sát tài liệu cuộc họp → bấm **Vào chế độ Live**.
-5. Trong lúc họp:
-   - Giọng đối phương được thu trực tiếp qua **Windows WASAPI Loopback** (bật/tắt nhanh bằng nút `Nghe: Bật/Tắt`, dịch tiếng Việt bằng nút `Dịch VI: Bật/Tắt`).
-   - Khi bạn ngập ngừng, 1–3 nhánh tiếng Anh hiện ra tức thì → chọn nhánh bằng cách **đọc theo (Voice-Lock)**, nhấn phím **`1 / 2 / 3`**, hoặc **click chuột**.
-   - Chọn nhánh có nhãn **`Kết câu ✓`** để kết thúc trọn câu mà không sinh thêm nhánh thừa.
-   - Bấm **`Lưu .txt`** để tải biên bản hội thoại, **`Reset`** để làm mới phiên, hoặc **`Làm mới`** nếu vừa mở tab Meet mới.
+- **Lần chạy đầu tiên:** Server **tự động tải và xác thực SHA-256** toàn bộ tài nguyên cần thiết (`llama-server.exe`, DLL CUDA 12.4 và model `Qwen2.5 1.5B Q4_K_M`, tổng ~1.8 GB) vào `%LOCALAPPDATA%\Fluencieer\` (hỗ trợ tải tiếp nếu rớt mạng). Từ lần thứ 2 trở đi khởi động chỉ mất **~1.6 giây**.
+- Khi terminal hiện dòng sau là đã sẵn sàng:
+  ```text
+  [HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1588.6 vram_mb=1077.00 ...
+  [Fluencieer] WS listening on ws://127.0.0.1:8765 | Pairing code: XXXXXX
+  ```
+- **Trên Google Meet:**
+  1. Mở một phòng **Google Meet** trên Chrome → bấm biểu tượng **Fluencieer** để mở **Side Panel** (tự động kết nối 0-click tới `127.0.0.1:8765`).
+  2. Bấm **Cấp quyền Micro** (1 lần), dán/tải file ghi chú `.txt / .md` nếu cần ngữ cảnh → bấm **Vào chế độ Live**.
+  3. Giọng đối phương được thu trực tiếp qua **Windows WASAPI Loopback** (`Nghe: Bật/Tắt`, `Dịch VI: Bật/Tắt`); chọn nhánh bằng cách **đọc theo (Voice-Lock)**, nhấn phím **`1 / 2 / 3`**, hoặc **click chuột**. Chọn nhánh có nhãn **`Kết câu ✓`** để dừng sinh thêm nhánh cho lượt đó.
 
 ### Xử lý sự cố thường gặp
-- **PowerShell báo lỗi không chạy được `Activate.ps1`:** Chạy kèm `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& <đường_dẫn_Activate.ps1>)`.
+- **PowerShell báo lỗi không chạy được `Activate.ps1`:** Chạy kèm `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& .\local-server\.venv\Scripts\Activate.ps1)`.
 - **Side Panel chưa nhận tab Meet sau khi reload Extension:** Bấm nút **Làm mới** ngay trên màn hình chuẩn bị (không cần F5 trang Meet).
+- **Muốn tải trước model mà chưa bật server:** Chạy `.venv\Scripts\python.exe -m app.main --download-assets`.
 
 ---
 

@@ -962,10 +962,57 @@ async def _run_warm_branch_benchmark(config: ServerConfig) -> int:
         await app.stop()
 
 
+async def _ensure_runtime_assets_cli(config: ServerConfig) -> None:
+    """Auto-download & verify missing runtime/model assets on first run with CLI progress."""
+    diag = DiagnosticsBuffer()
+    dl = AssetDownloader(config, diag)
+    missing = dl.missing_assets()
+    if not missing:
+        return
+
+    total_mb = sum(spec.size_bytes for spec in missing) / (1024 * 1024)
+    print(
+        f"[Fluencieer] First-run setup: downloading {len(missing)} asset(s) (~{total_mb:.0f} MB) "
+        f"into {config.bin_dir.parent} (resumable + SHA-256 verified)...",
+        flush=True,
+    )
+    last_print_ts = 0.0
+
+    async def _on_progress(ev: Any) -> None:
+        nonlocal last_print_ts
+        now = time.monotonic()
+        if ev.status == "downloading":
+            if (now - last_print_ts) < 0.35:
+                return
+            last_print_ts = now
+            pct = (ev.downloaded_bytes / max(1, ev.total_bytes)) * 100.0
+            dl_mb = ev.downloaded_bytes / (1024 * 1024)
+            tot_mb = ev.total_bytes / (1024 * 1024)
+            print(
+                f"\r[Fluencieer] Downloading {ev.asset_id}: {pct:5.1f}% ({dl_mb:.1f} / {tot_mb:.1f} MB)",
+                end="",
+                flush=True,
+            )
+        elif ev.status == "verifying":
+            print(f"\n[Fluencieer] Verifying SHA-256 for {ev.asset_id}...", flush=True)
+        elif ev.status == "extracting":
+            print(f"[Fluencieer] Extracting {ev.asset_id}...", flush=True)
+        elif ev.status == "completed":
+            print(f"[Fluencieer] Ready: {ev.asset_id}", flush=True)
+
+    await dl.ensure_all(on_progress=_on_progress, verify_existing=False)
+    print("[Fluencieer] All runtime & model assets are ready.", flush=True)
+
+
 async def _async_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fluencieer Local Server")
     parser.add_argument("--no-sidecar", action="store_true", help="Start WS server without llama-server")
     parser.add_argument("--check-assets", action="store_true", help="Report asset resolution & exit")
+    parser.add_argument(
+        "--download-assets",
+        action="store_true",
+        help="Download and verify missing runtime/model assets & exit",
+    )
     parser.add_argument("--print-config", action="store_true", help="Print resolved config & exit")
     parser.add_argument(
         "--probe-code",
@@ -1022,6 +1069,13 @@ async def _async_main(argv: Sequence[str] | None = None) -> int:
         missing = [spec.id for spec in dl.missing_assets()]
         print(json.dumps({"missing_assets": missing, "ready": len(missing) == 0}, indent=2))
         return 0 if not missing else 2
+
+    if args.download_assets:
+        await _ensure_runtime_assets_cli(config)
+        return 0
+
+    if not args.no_sidecar:
+        await _ensure_runtime_assets_cli(config)
 
     app = FluencieerLocalServer(config)
     loop = asyncio.get_running_loop()
