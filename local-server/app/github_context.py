@@ -28,10 +28,14 @@ from app.runtime_log import log_event
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_TIMEOUT_SEC = 5.0
 MAX_COMMENTS = 25
-MAX_OUTPUT_CHARS = 12000
+MAX_LIST_ISSUES = 25
+MAX_OUTPUT_CHARS = 16000
 
-_GITHUB_PATH_RE = re.compile(
+_GITHUB_ITEM_PATH_RE = re.compile(
     r"^/(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?P<repo>[A-Za-z0-9_.-]{1,100})/(?P<kind>issues|pull)/(?P<number>[1-9]\d{0,9})/?$"
+)
+_GITHUB_LIST_PATH_RE = re.compile(
+    r"^/(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?P<repo>[A-Za-z0-9_.-]{1,100})/(?P<kind>issues|pulls)/?$"
 )
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`([^`\n]{1,80})`")
@@ -48,8 +52,8 @@ _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 class ParsedGitHubRef:
     owner: str
     repo: str
-    kind: str  # "issue" | "pr"
-    number: int
+    kind: str  # "issue" | "pr" | "issues_list" | "pulls_list"
+    number: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +66,7 @@ class GitHubFetchResult:
     state: str = ""
     labels: tuple[str, ...] = ()
     comment_count: int = 0
+    issue_count: int = 0
     notes: str = ""
     latency_ms: float = 0.0
     error_code: str = ""
@@ -87,7 +92,7 @@ def resolve_github_token() -> str | None:
 
 
 def parse_github_url(url: str) -> ParsedGitHubRef | None:
-    """Parse strictly `https://github.com/{owner}/{repo}/(issues|pull)/{number}`."""
+    """Parse strictly `https://github.com/{owner}/{repo}/issues[/{num}]` or `/pull/{num}` or `/pulls`."""
     raw = url.strip()
     if not raw:
         return None
@@ -97,20 +102,36 @@ def parse_github_url(url: str) -> ParsedGitHubRef | None:
         return None
     if parsed.scheme != "https" or parsed.netloc.lower() not in {"github.com", "www.github.com"}:
         return None
-    match = _GITHUB_PATH_RE.fullmatch(parsed.path)
-    if not match:
-        return None
-    owner = match.group("owner")
-    repo = match.group("repo")
-    if repo in {".", ".."} or ".." in repo:
-        return None
-    kind = "pr" if match.group("kind") == "pull" else "issue"
-    return ParsedGitHubRef(
-        owner=owner,
-        repo=repo,
-        kind=kind,
-        number=int(match.group("number")),
-    )
+
+    item_match = _GITHUB_ITEM_PATH_RE.fullmatch(parsed.path)
+    if item_match:
+        owner = item_match.group("owner")
+        repo = item_match.group("repo")
+        if repo in {".", ".."} or ".." in repo:
+            return None
+        kind = "pr" if item_match.group("kind") == "pull" else "issue"
+        return ParsedGitHubRef(
+            owner=owner,
+            repo=repo,
+            kind=kind,
+            number=int(item_match.group("number")),
+        )
+
+    list_match = _GITHUB_LIST_PATH_RE.fullmatch(parsed.path)
+    if list_match:
+        owner = list_match.group("owner")
+        repo = list_match.group("repo")
+        if repo in {".", ".."} or ".." in repo:
+            return None
+        kind = "pulls_list" if list_match.group("kind") == "pulls" else "issues_list"
+        return ParsedGitHubRef(
+            owner=owner,
+            repo=repo,
+            kind=kind,
+            number=0,
+        )
+
+    return None
 
 
 def clean_github_markdown(text: str) -> str:
@@ -140,14 +161,7 @@ def _is_bot_comment(comment: dict[str, Any]) -> bool:
     return user_type == "bot" or login.endswith("[bot]")
 
 
-def _format_github_notes(
-    ref: ParsedGitHubRef,
-    issue_data: dict[str, Any],
-    comments_data: list[dict[str, Any]],
-) -> tuple[str, str, str, tuple[str, ...], int]:
-    title = str(issue_data.get("title") or "").strip()
-    state = str(issue_data.get("state") or "").strip()
-    raw_labels = issue_data.get("labels") or []
+def _extract_labels(raw_labels: Any) -> list[str]:
     labels: list[str] = []
     if isinstance(raw_labels, list):
         for item in raw_labels:
@@ -155,6 +169,18 @@ def _format_github_notes(
                 labels.append(str(item["name"]).strip())
             elif isinstance(item, str) and item.strip():
                 labels.append(item.strip())
+    return labels
+
+
+def _format_github_notes(
+    ref: ParsedGitHubRef,
+    issue_data: dict[str, Any],
+    comments_data: list[dict[str, Any]],
+    sub_issues_data: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, str, tuple[str, ...], int, int]:
+    title = str(issue_data.get("title") or "").strip()
+    state = str(issue_data.get("state") or "").strip()
+    labels = _extract_labels(issue_data.get("labels"))
 
     body = clean_github_markdown(str(issue_data.get("body") or ""))
     kind_label = "PR" if ref.kind == "pr" else "Issue"
@@ -167,6 +193,23 @@ def _format_github_notes(
         sections.append(f"Labels: {', '.join(labels[:10])}")
     if body:
         sections.append(f"Description:\n{body}")
+
+    sub_lines: list[str] = []
+    for sub in (sub_issues_data or [])[:MAX_LIST_ISSUES]:
+        if not isinstance(sub, dict):
+            continue
+        sub_num = sub.get("number")
+        sub_title = str(sub.get("title") or "").strip()
+        sub_state = str(sub.get("state") or "").strip()
+        sub_body = clean_github_markdown(str(sub.get("body") or ""))
+        if not sub_title:
+            continue
+        line = f"- #{sub_num} [{sub_state}] {sub_title}" if sub_num else f"- {sub_title}"
+        if sub_body:
+            line += f"\n  {sub_body[:400]}"
+        sub_lines.append(line)
+    if sub_lines:
+        sections.append("Sub-issues:\n" + "\n".join(sub_lines))
 
     comment_lines: list[str] = []
     for comment in comments_data[:MAX_COMMENTS]:
@@ -185,7 +228,56 @@ def _format_github_notes(
     full_notes = "\n\n".join(sections).strip()
     if len(full_notes) > MAX_OUTPUT_CHARS:
         full_notes = full_notes[:MAX_OUTPUT_CHARS].rstrip()
-    return full_notes, title, state, tuple(labels), len(comment_lines)
+    return full_notes, title, state, tuple(labels), len(comment_lines), 1 + len(sub_lines)
+
+
+def _format_github_issues_list(
+    ref: ParsedGitHubRef,
+    items: list[dict[str, Any]],
+) -> tuple[str, str, tuple[str, ...], int]:
+    is_pulls = ref.kind == "pulls_list"
+    filtered: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        has_pr = "pull_request" in item
+        if is_pulls and not has_pr:
+            continue
+        if not is_pulls and has_pr:
+            continue
+        filtered.append(item)
+    # Fallback if /issues contains only PRs
+    if not filtered and not is_pulls:
+        filtered = [i for i in items if isinstance(i, dict)]
+
+    filtered = filtered[:MAX_LIST_ISSUES]
+    kind_title = "Pull Requests" if is_pulls else "Issues"
+    header = f"GitHub {kind_title} ({ref.owner}/{ref.repo}) — {len(filtered)} mục"
+    sections: list[str] = [header]
+    all_labels: list[str] = []
+    seen_labels: set[str] = set()
+
+    for item in filtered:
+        num = item.get("number")
+        title = str(item.get("title") or "").strip()
+        state = str(item.get("state") or "").strip()
+        labels = _extract_labels(item.get("labels"))
+        for lb in labels:
+            if lb.lower() not in seen_labels:
+                seen_labels.add(lb.lower())
+                all_labels.append(lb)
+        body = clean_github_markdown(str(item.get("body") or ""))
+        label_str = f" | Labels: {', '.join(labels[:5])}" if labels else ""
+        block = f"### #{num} [{state}] {title}{label_str}"
+        if body:
+            block += f"\n{body[:500]}"
+        sections.append(block)
+
+    full_notes = "\n\n".join(sections).strip()
+    if len(full_notes) > MAX_OUTPUT_CHARS:
+        full_notes = full_notes[:MAX_OUTPUT_CHARS].rstrip()
+    summary_title = f"{len(filtered)} {kind_title} ({ref.owner}/{ref.repo})"
+    return full_notes, summary_title, tuple(all_labels[:15]), len(filtered)
 
 
 def _error_for_status(status_code: int) -> tuple[str, str]:
@@ -236,8 +328,8 @@ class GitHubContextFetcher:
                 ok=False,
                 error_code="INVALID_GITHUB_URL",
                 message_vi=(
-                    "URL không hợp lệ. Vui lòng dán đúng link dạng "
-                    "https://github.com/owner/repo/issues/123 hoặc /pull/45."
+                    "URL không hợp lệ. Dán link dạng "
+                    "https://github.com/owner/repo/issues hoặc /issues/123 hoặc /pull/45."
                 ),
                 fallback_paste=True,
             )
@@ -252,21 +344,33 @@ class GitHubContextFetcher:
         if auth_token:
             headers["Authorization"] = f"Bearer {auth_token}"
 
-        issue_url = f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues/{ref.number}"
-        comments_url = f"{issue_url}/comments?per_page={MAX_COMMENTS}"
+        is_list = ref.kind in {"issues_list", "pulls_list"}
+        if is_list:
+            primary_url = (
+                f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues"
+                f"?state=all&per_page={MAX_LIST_ISSUES}"
+            )
+            comments_url: str | None = None
+            sub_issues_url: str | None = None
+        else:
+            primary_url = f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues/{ref.number}"
+            comments_url = f"{primary_url}/comments?per_page={MAX_COMMENTS}"
+            sub_issues_url = (
+                f"{primary_url}/sub_issues?per_page={MAX_LIST_ISSUES}" if ref.kind == "issue" else None
+            )
 
         try:
             if self._external_client is not None:
-                issue_resp, comments_resp = await self._request_pair(
-                    self._external_client, issue_url, comments_url, headers
+                primary_resp, comments_resp, sub_resp = await self._request_bundle(
+                    self._external_client, primary_url, comments_url, sub_issues_url, headers
                 )
             else:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(self._timeout_sec),
                     follow_redirects=False,
                 ) as client:
-                    issue_resp, comments_resp = await self._request_pair(
-                        client, issue_url, comments_url, headers
+                    primary_resp, comments_resp, sub_resp = await self._request_bundle(
+                        client, primary_url, comments_url, sub_issues_url, headers
                     )
         except httpx.TimeoutException:
             self._diagnostics.record("GITHUB_FETCH_FAILED", error_code="GITHUB_TIMEOUT")
@@ -294,12 +398,12 @@ class GitHubContextFetcher:
             )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        if issue_resp.status_code != 200:
-            code, msg = _error_for_status(issue_resp.status_code)
+        if primary_resp.status_code != 200:
+            code, msg = _error_for_status(primary_resp.status_code)
             self._diagnostics.record(
                 "GITHUB_FETCH_FAILED",
                 error_code=code,
-                http_status=issue_resp.status_code,
+                http_status=primary_resp.status_code,
             )
             return GitHubFetchResult(
                 ok=False,
@@ -313,7 +417,7 @@ class GitHubContextFetcher:
             )
 
         try:
-            issue_data = issue_resp.json() if issue_resp.content else {}
+            primary_data = primary_resp.json() if primary_resp.content else ([] if is_list else {})
         except (ValueError, TypeError):
             self._diagnostics.record("GITHUB_FETCH_FAILED", error_code="GITHUB_INVALID_RESPONSE")
             return GitHubFetchResult(
@@ -327,6 +431,32 @@ class GitHubContextFetcher:
                 fallback_paste=True,
             )
 
+        if is_list:
+            items = primary_data if isinstance(primary_data, list) else []
+            notes, title, labels, issue_count = _format_github_issues_list(ref, items)
+            self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
+            log_event(
+                "PREP/GITHUB",
+                "fetched repo issues list",
+                repo=f"{ref.owner}/{ref.repo}",
+                issues=issue_count,
+                chars=len(notes),
+                latency_ms=elapsed_ms,
+            )
+            return GitHubFetchResult(
+                ok=True,
+                repo=f"{ref.owner}/{ref.repo}",
+                kind=ref.kind,
+                number=0,
+                title=title,
+                state="all",
+                labels=labels,
+                comment_count=0,
+                issue_count=issue_count,
+                notes=notes,
+                latency_ms=elapsed_ms,
+            )
+
         comments_data: list[dict[str, Any]] = []
         if comments_resp is not None and comments_resp.status_code == 200 and comments_resp.content:
             try:
@@ -336,8 +466,20 @@ class GitHubContextFetcher:
             except (ValueError, TypeError):
                 comments_data = []
 
-        notes, title, state, labels, comment_count = _format_github_notes(
-            ref, issue_data if isinstance(issue_data, dict) else {}, comments_data
+        sub_issues_data: list[dict[str, Any]] = []
+        if sub_resp is not None and sub_resp.status_code == 200 and sub_resp.content:
+            try:
+                raw_subs = sub_resp.json()
+                if isinstance(raw_subs, list):
+                    sub_issues_data = raw_subs
+            except (ValueError, TypeError):
+                sub_issues_data = []
+
+        notes, title, state, labels, comment_count, issue_count = _format_github_notes(
+            ref,
+            primary_data if isinstance(primary_data, dict) else {},
+            comments_data,
+            sub_issues_data,
         )
         self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
         log_event(
@@ -345,6 +487,7 @@ class GitHubContextFetcher:
             "fetched issue/pr context",
             repo=f"{ref.owner}/{ref.repo}",
             number=ref.number,
+            issues=issue_count,
             comments=comment_count,
             chars=len(notes),
             latency_ms=elapsed_ms,
@@ -358,24 +501,42 @@ class GitHubContextFetcher:
             state=state,
             labels=labels,
             comment_count=comment_count,
+            issue_count=issue_count,
             notes=notes,
             latency_ms=elapsed_ms,
         )
 
-    async def _request_pair(
+    async def _request_bundle(
         self,
         client: httpx.AsyncClient,
-        issue_url: str,
-        comments_url: str,
+        primary_url: str,
+        comments_url: str | None,
+        sub_issues_url: str | None,
         headers: dict[str, str],
-    ) -> tuple[httpx.Response, httpx.Response | None]:
-        issue_res, comments_res = await asyncio.gather(
-            client.get(issue_url, headers=headers),
-            client.get(comments_url, headers=headers),
-            return_exceptions=True,
-        )
-        if isinstance(issue_res, BaseException):
-            raise issue_res
-        if isinstance(comments_res, BaseException):
-            return issue_res, None
-        return issue_res, comments_res
+    ) -> tuple[httpx.Response, httpx.Response | None, httpx.Response | None]:
+        tasks = [client.get(primary_url, headers=headers)]
+        if comments_url:
+            tasks.append(client.get(comments_url, headers=headers))
+        if sub_issues_url:
+            tasks.append(client.get(sub_issues_url, headers=headers))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        primary_res = results[0]
+        if isinstance(primary_res, BaseException):
+            raise primary_res
+
+        idx = 1
+        comments_resp: httpx.Response | None = None
+        if comments_url:
+            c_res = results[idx]
+            idx += 1
+            if isinstance(c_res, httpx.Response):
+                comments_resp = c_res
+
+        sub_resp: httpx.Response | None = None
+        if sub_issues_url:
+            s_res = results[idx]
+            if isinstance(s_res, httpx.Response):
+                sub_resp = s_res
+
+        return primary_res, comments_resp, sub_resp

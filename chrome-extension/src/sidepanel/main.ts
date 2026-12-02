@@ -876,15 +876,22 @@ function handleServerMessage(msg: WsServerMsg): void {
         notesText: p.notes,
         ...(Array.isArray(p.vocab) ? { vocabTerms: p.vocab } : {}),
       });
-      const kindLabel = p.kind === "pr" ? "PR" : "Issue";
-      const labelNum = p.number ? `${kindLabel} #${p.number}` : "GitHub";
-      const comments = p.comment_count ?? 0;
       const vocabCount = p.vocab_count ?? 0;
-      showGithubStatus(
-        "ok",
-        `Đã tải ${labelNum} (${comments} bình luận · ${vocabCount} từ vựng).`,
-        false
-      );
+      if (p.kind === "issues_list" || p.kind === "pulls_list") {
+        const count = p.issue_count ?? 0;
+        const label = p.kind === "pulls_list" ? "PR" : "Issue";
+        showGithubStatus("ok", `Đã tải ${count} ${label} · ${vocabCount} từ vựng.`, false);
+      } else {
+        const kindLabel = p.kind === "pr" ? "PR" : "Issue";
+        const labelNum = p.number ? `${kindLabel} #${p.number}` : "GitHub";
+        const comments = p.comment_count ?? 0;
+        const subSuffix = (p.issue_count ?? 1) > 1 ? ` · ${(p.issue_count ?? 1) - 1} sub-issue` : "";
+        showGithubStatus(
+          "ok",
+          `Đã tải ${labelNum} (${comments} bình luận${subSuffix} · ${vocabCount} từ vựng).`,
+          false
+        );
+      }
     } else {
       showGithubStatus(
         "err",

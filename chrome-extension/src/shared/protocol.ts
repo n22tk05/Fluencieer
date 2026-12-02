@@ -316,6 +316,7 @@ export type WsServerMsg =
         number?: number;
         title?: string;
         comment_count?: number;
+        issue_count?: number;
         notes?: string;
         summary_tokens?: number;
         vocab_count?: number;

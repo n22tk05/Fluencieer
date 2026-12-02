@@ -542,6 +542,7 @@ class FluencieerLocalServer:
                         "number": res.number,
                         "title": res.title,
                         "comment_count": res.comment_count,
+                        "issue_count": res.issue_count,
                         "notes": combined_notes,
                         "summary_tokens": summary_tokens,
                         "vocab_count": len(kept_vocab),
