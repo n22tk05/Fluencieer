@@ -29,7 +29,7 @@ __pycache__/
 Makefile
 *.md
 !README.md
-/sandbox-test/audio_samples
+/sandbox-test/
 .env
 *bin
 *models
@@ -40,4 +40,7 @@ docs
 .pytest_cache
 node_modules
 chrome-extension/dist/
+local-server/build/
+local-server/dist/
+local-server/session_logs/
 *.egg-info/
