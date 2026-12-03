@@ -987,7 +987,8 @@ const btnGithubPasteFallback = document.getElementById("btn-github-paste-fallbac
 
 function showGithubStatus(tone: "info" | "ok" | "err", text: string, showPasteFallback: boolean): void {
   githubStatusRow.dataset.tone = tone;
-  githubStatusText.textContent = text;
+  githubStatusRow.setAttribute("role", tone === "err" ? "alert" : "status");
+  githubStatusText.textContent = tone === "err" && text ? `Cảnh báo: ${text}` : text;
   githubStatusRow.classList.toggle("hidden", !text);
   btnGithubPasteFallback.classList.toggle("hidden", !showPasteFallback);
 }

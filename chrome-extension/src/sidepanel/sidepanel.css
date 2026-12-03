@@ -243,9 +243,10 @@ body {
 }
 
 .github-status[data-tone="err"] {
-  background: var(--warn-soft);
-  color: var(--warn);
-  border-color: #fde68a;
+  background: var(--err-soft);
+  color: var(--err);
+  border-color: #fecaca;
+  font-weight: 500;
 }
 
 .input-mono {

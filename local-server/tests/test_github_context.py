@@ -119,8 +119,10 @@ async def test_fetch_public_issue_filters_bots_and_formats_notes() -> None:
     ],
 )
 async def test_fetch_error_codes_return_vietnamese_fallback_paste(
-    status_code: int, expected_code: str
+    status_code: int, expected_code: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("app.github_context.resolve_github_token", lambda: None)
+
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status_code, content=b'{"message": "error"}')
 
@@ -133,6 +135,25 @@ async def test_fetch_error_codes_return_vietnamese_fallback_paste(
     assert res.error_code == expected_code
     assert res.fallback_paste is True
     assert "Dán thủ công" in res.message_vi
+
+
+@pytest.mark.asyncio
+async def test_fetch_404_with_pat_reports_repo_no_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.github_context.resolve_github_token", lambda: "github_pat_valid_but_wrong_scope")
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, content=b'{"message": "Not Found"}')
+
+    diag = DiagnosticsBuffer()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        fetcher = GitHubContextFetcher(diag, client=client)
+        res = await fetcher.fetch("https://github.com/n22tk05/ProfinK/issues")
+
+    assert res.ok is False
+    assert res.error_code == "GITHUB_REPO_NO_ACCESS"
+    assert "PAT" in res.message_vi
+    assert "n22tk05/ProfinK" in res.message_vi
+    assert res.fallback_paste is True
 
 
 def test_parse_github_url_rejects_path_traversal_and_zero_number() -> None:

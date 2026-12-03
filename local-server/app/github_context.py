@@ -280,21 +280,32 @@ def _format_github_issues_list(
     return full_notes, summary_title, tuple(all_labels[:15]), len(filtered)
 
 
-def _error_for_status(status_code: int) -> tuple[str, str]:
+def _error_for_status(
+    status_code: int,
+    *,
+    repo: str = "",
+    has_token: bool = False,
+) -> tuple[str, str]:
+    repo_label = f" '{repo}'" if repo else ""
     if status_code == 401:
         return (
             "GITHUB_UNAUTHORIZED",
-            "GitHub token không hợp lệ hoặc đã hết hạn (401). Bạn có thể bấm Dán thủ công bên dưới.",
+            "GitHub token không hợp lệ hoặc đã hết hạn (401). Kiểm tra lại GITHUB_TOKEN hoặc bấm Dán thủ công.",
         )
     if status_code == 403:
         return (
             "GITHUB_FORBIDDEN",
-            "Không có quyền truy cập repo private hoặc đã chạm giới hạn GitHub API (403). Bấm Dán thủ công để tiếp tục ngay.",
+            f"Không thể đọc repo{repo_label} (403) — PAT thiếu quyền Issues/Pull requests (Read-only) hoặc chạm giới hạn API. Bấm Dán thủ công để tiếp tục ngay.",
         )
     if status_code == 404:
+        if has_token:
+            return (
+                "GITHUB_REPO_NO_ACCESS",
+                f"Không thể truy cập repo{repo_label} (404) — PAT hiện tại chưa thấy repo private này (hãy bật Repository access + quyền Issues: Read-only cho PAT) hoặc URL sai. Bấm Dán thủ công để nhập trực tiếp.",
+            )
         return (
             "GITHUB_NOT_FOUND",
-            "Không tìm thấy Issue/PR (404) — có thể URL sai hoặc repo đang ở chế độ private. Bấm Dán thủ công để nhập trực tiếp.",
+            f"Không tìm thấy repo/Issue{repo_label} (404) — nếu là repo private, hãy thêm GITHUB_TOKEN (PAT có quyền Issues: Read-only) vào .env hoặc bấm Dán thủ công.",
         )
     if status_code == 429:
         return (
@@ -303,7 +314,7 @@ def _error_for_status(status_code: int) -> tuple[str, str]:
         )
     return (
         f"GITHUB_HTTP_{status_code}",
-        f"GitHub trả về lỗi HTTP {status_code}. Bạn có thể bấm Dán thủ công để nhập nội dung.",
+        f"GitHub trả về lỗi HTTP {status_code} khi tải{repo_label}. Bạn có thể bấm Dán thủ công để nhập nội dung.",
     )
 
 
@@ -399,7 +410,11 @@ class GitHubContextFetcher:
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if primary_resp.status_code != 200:
-            code, msg = _error_for_status(primary_resp.status_code)
+            code, msg = _error_for_status(
+                primary_resp.status_code,
+                repo=f"{ref.owner}/{ref.repo}",
+                has_token=bool(auth_token),
+            )
             self._diagnostics.record(
                 "GITHUB_FETCH_FAILED",
                 error_code=code,
