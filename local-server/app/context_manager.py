@@ -25,8 +25,15 @@ from app.doc_retriever import LocalDocumentRetriever
 DEFAULT_SYSTEM_PROMPT = (
     "You are an English speaker in a technical meeting answering the partner's latest question directly. "
     "Use concrete facts from the notes and retrieved excerpts to explain mechanisms clearly in spoken English. "
-    "Never invent names, dates, or numbers. Never output speaker labels like Me: or Partner:, "
-    "markdown backticks, or meta-phrases like 'continue the conversation'. Keep phrasing natural and concise."
+    "Never invent names, dates, or numbers, and never repeat ideas already stated in this turn. "
+    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases like 'continue the conversation'. "
+    "Keep phrasing natural and concise."
+)
+
+CASUAL_SYSTEM_PROMPT = (
+    "You are an English speaker in a live conversation answering the partner's latest question directly and naturally. "
+    "Keep phrasing concise, move the topic forward, and never repeat ideas you already stated in this turn. "
+    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases like 'continue the conversation'."
 )
 
 # Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 4 chars)
@@ -145,6 +152,7 @@ class ContextManager:
         self._window_hard_limit = window_hard_limit
         self._evict_block_tokens = evict_block_tokens
 
+        self._custom_system_prompt = system_prompt != DEFAULT_SYSTEM_PROMPT
         self._system_buf = bytearray(truncate_to_tokens(system_prompt, max_system_tokens).encode("utf-8"))
         self._summary_buf = bytearray()
         self._vocab_terms: list[str] = []
@@ -345,11 +353,20 @@ class ContextManager:
 
     def build_pinned_prefix(self) -> str:
         """Construct the stable Pinned Prefix (system -> summary -> vocab)."""
-        parts: list[str] = [self._system_buf.decode("utf-8", errors="replace")]
         summary = self._summary_buf.decode("utf-8", errors="replace").strip()
+        vocab = self._vocab_buf.decode("utf-8", errors="replace").strip()
+        if (
+            not self._custom_system_prompt
+            and not summary
+            and not vocab
+            and self._retriever.chunk_count == 0
+        ):
+            system_text = truncate_to_tokens(CASUAL_SYSTEM_PROMPT, self._max_system)
+        else:
+            system_text = self._system_buf.decode("utf-8", errors="replace")
+        parts: list[str] = [system_text]
         if summary:
             parts.append(f"Meeting Notes: {summary}")
-        vocab = self._vocab_buf.decode("utf-8", errors="replace").strip()
         if vocab:
             parts.append(f"Key Terms: {vocab}")
         return "\n".join(parts)
