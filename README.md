@@ -68,7 +68,7 @@ cd Fluencieer\local-server
 - Khi terminal hiện dòng sau là đã sẵn sàng:
   ```text
   [HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1588.6 vram_mb=1077.00 ...
-  [Fluencieer] WS listening on ws://127.0.0.1:8765 | Pairing code: XXXXXX
+  [Fluencieer] Local Server ready on ws://127.0.0.1:8765 (auto-connect enabled)
   ```
 - **Trên Google Meet:**
   1. Mở một phòng **Google Meet** trên Chrome → bấm biểu tượng **Fluencieer** để mở **Side Panel** (tự động kết nối 0-click tới `127.0.0.1:8765`).
