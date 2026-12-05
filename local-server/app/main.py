@@ -31,6 +31,7 @@ from app.opponent_stt import (
     OpponentTranscriptEvent,
 )
 from app.runtime_log import log_event
+from app.secrets_store import SecretsStore, SecretsStoreError
 from app.session_recorder import SessionRecorder
 from app.sidecar import LlamaSidecarManager
 from app.translator_gemini import GeminiFlashTranslator, TranslationResult
@@ -115,6 +116,7 @@ class FluencieerLocalServer:
             on_translation=self._on_opponent_translation,
         )
         self.github_fetcher = GitHubContextFetcher(self.diagnostics)
+        self.secrets = SecretsStore()
         self.recorder = SessionRecorder()
         self._stt_started_for_session = False
         self._kv_dirty = False
@@ -767,6 +769,89 @@ class FluencieerLocalServer:
             )
             return
 
+        if msg_type == "secrets.status":
+            await self.ws_server.send_json(
+                {
+                    "type": "secrets.status",
+                    "seq": envelope.seq,
+                    "payload": self.secrets.get_status(),
+                }
+            )
+            return
+
+        if msg_type == "secrets.set":
+            name = str(payload.get("name") or "").strip()
+            value = str(payload.get("value") or "")
+            try:
+                self.secrets.set_secret(name, value)
+            except SecretsStoreError as exc:
+                await self.ws_server.send_json(
+                    {
+                        "type": "secrets.updated",
+                        "seq": envelope.seq,
+                        "payload": {
+                            "ok": False,
+                            "name": name,
+                            "message_vi": str(exc),
+                            "status": self.secrets.get_status(),
+                        },
+                    }
+                )
+                return
+
+            log_event("AUTH/SECRETS", "secret saved to OS keychain", key=name)
+            if name == "gemini_api_key" and self._stt_started_for_session:
+                await self._cancel_stt_start_task()
+                await self.stt.stop()
+                self._launch_stt_start_background()
+            await self.ws_server.send_json(
+                {
+                    "type": "secrets.updated",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "ok": True,
+                        "name": name,
+                        "message_vi": "Đã lưu an toàn vào Windows Credential Manager.",
+                        "status": self.secrets.get_status(),
+                    },
+                }
+            )
+            return
+
+        if msg_type == "secrets.delete":
+            name = str(payload.get("name") or "").strip()
+            try:
+                self.secrets.delete_secret(name)
+            except SecretsStoreError as exc:
+                await self.ws_server.send_json(
+                    {
+                        "type": "secrets.updated",
+                        "seq": envelope.seq,
+                        "payload": {
+                            "ok": False,
+                            "name": name,
+                            "message_vi": str(exc),
+                            "status": self.secrets.get_status(),
+                        },
+                    }
+                )
+                return
+
+            log_event("AUTH/SECRETS", "secret removed from OS keychain", key=name)
+            await self.ws_server.send_json(
+                {
+                    "type": "secrets.updated",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "ok": True,
+                        "name": name,
+                        "message_vi": "Đã xóa khỏi Windows Credential Manager.",
+                        "status": self.secrets.get_status(),
+                    },
+                }
+            )
+            return
+
         if msg_type == "session.export":
             content = self.recorder.export_text()
             fname = (
@@ -977,10 +1062,10 @@ class FluencieerLocalServer:
         await self.sidecar.stop()
 
     async def run_forever(self, *, enable_sidecar: bool = True) -> None:
-        code = await self.start(enable_sidecar=enable_sidecar)
+        await self.start(enable_sidecar=enable_sidecar)
         print(
-            f"[Fluencieer] WS listening on ws://{self.config.ws_host}:{self.ws_server.bound_port} "
-            f"| Pairing code: {code}",
+            f"[Fluencieer] Local Server ready on ws://{self.config.ws_host}:{self.ws_server.bound_port} "
+            f"(auto-connect enabled)",
             flush=True,
         )
         await self._stop_event.wait()

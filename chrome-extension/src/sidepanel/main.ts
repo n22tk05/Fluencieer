@@ -8,7 +8,13 @@
  * - Chrome runtime IPC (Meet state, opponent captions, 1/2/3 key relay, tab close teardown)
  */
 
-import type { BranchOption, ExtensionMsg, WsServerMsg } from "../shared/protocol";
+import type {
+  BranchOption,
+  ExtensionMsg,
+  SecretKeyName,
+  SecretsStatusMap,
+  WsServerMsg,
+} from "../shared/protocol";
 import { AudioPipeline } from "./audio-pipeline";
 import { SidePanelRenderer } from "./renderer";
 import { StateStore } from "./state-store";
@@ -363,7 +369,7 @@ store.subscribe((state) => {
 const wsClient = new LocalWsClient({
   onStatusChange(status, reason) {
     const defaultMsg: Record<typeof status, string> = {
-      disconnected: "Mở ứng dụng Fluencieer Local Server để lấy mã 6 ký tự.",
+      disconnected: "Mở Fluencieer Local Server — tiện ích sẽ tự động kết nối.",
       connecting: "Đang kết nối Local Server...",
       connected: "Đã kết nối Local Server (127.0.0.1).",
       degraded: "Mất kết nối Local Server — đang thử kết nối lại...",
@@ -372,6 +378,10 @@ const wsClient = new LocalWsClient({
       wsStatus: status,
       wsStatusMessage: reason ?? defaultMsg[status],
     });
+    if (status !== "connected") {
+      btnSaveGeminiKey.disabled = false;
+      btnSaveGithubPat.disabled = false;
+    }
     if (status !== "connected" && isFetchingGithub) {
       isFetchingGithub = false;
       btnFetchGithub.disabled = false;
@@ -516,6 +526,11 @@ function handleServerMessage(msg: WsServerMsg): void {
         payload: { vocab: store.snapshot.vocabTerms },
       });
     }
+    wsClient.sendJson({
+      type: "secrets.status",
+      seq: wsClient.nextSeq(),
+      payload: {},
+    });
     return;
   }
 
@@ -901,6 +916,30 @@ function handleServerMessage(msg: WsServerMsg): void {
     }
     return;
   }
+
+  if (msg.type === "secrets.status") {
+    applySecretsStatus(msg.payload);
+    return;
+  }
+
+  if (msg.type === "secrets.updated") {
+    btnSaveGeminiKey.disabled = false;
+    btnSaveGithubPat.disabled = false;
+    if (msg.payload.status) {
+      applySecretsStatus(msg.payload.status);
+    }
+    if (msg.payload.ok) {
+      if (msg.payload.name === "gemini_api_key") {
+        inputGeminiKey.value = "";
+      } else if (msg.payload.name === "github_pat") {
+        inputGithubPat.value = "";
+      }
+      showSecretsStatus("ok", msg.payload.message_vi || "Đã cập nhật key an toàn.");
+    } else {
+      showSecretsStatus("err", msg.payload.message_vi || "Không thể lưu API key.");
+    }
+    return;
+  }
 }
 
 function lockBranch(branchIndex: 1 | 2 | 3): void {
@@ -984,6 +1023,74 @@ const btnFetchGithub = document.getElementById("btn-fetch-github") as HTMLButton
 const githubStatusRow = document.getElementById("github-status-row") as HTMLElement;
 const githubStatusText = document.getElementById("github-status-text") as HTMLElement;
 const btnGithubPasteFallback = document.getElementById("btn-github-paste-fallback") as HTMLButtonElement;
+const secretsSummaryBadge = document.getElementById("secrets-summary-badge") as HTMLElement;
+const badgeGeminiKey = document.getElementById("badge-gemini-key") as HTMLElement;
+const badgeGithubPat = document.getElementById("badge-github-pat") as HTMLElement;
+const inputGeminiKey = document.getElementById("input-gemini-key") as HTMLInputElement;
+const inputGithubPat = document.getElementById("input-github-pat") as HTMLInputElement;
+const btnSaveGeminiKey = document.getElementById("btn-save-gemini-key") as HTMLButtonElement;
+const btnDelGeminiKey = document.getElementById("btn-del-gemini-key") as HTMLButtonElement;
+const btnSaveGithubPat = document.getElementById("btn-save-github-pat") as HTMLButtonElement;
+const btnDelGithubPat = document.getElementById("btn-del-github-pat") as HTMLButtonElement;
+const secretsStatusMsg = document.getElementById("secrets-status-msg") as HTMLElement;
+
+function showSecretsStatus(tone: "info" | "ok" | "err", text: string): void {
+  secretsStatusMsg.dataset.tone = tone;
+  secretsStatusMsg.setAttribute("role", tone === "err" ? "alert" : "status");
+  secretsStatusMsg.textContent = text;
+  secretsStatusMsg.classList.toggle("hidden", !text);
+}
+
+function renderSecretBadge(
+  badgeEl: HTMLElement,
+  delBtn: HTMLButtonElement,
+  source: "keychain" | "env" | "none"
+): void {
+  badgeEl.dataset.state = source;
+  badgeEl.textContent =
+    source === "keychain" ? "Keychain ✓" : source === "env" ? ".env ✓" : "Chưa cài";
+  delBtn.classList.toggle("hidden", source !== "keychain");
+}
+
+function applySecretsStatus(status: SecretsStatusMap): void {
+  renderSecretBadge(badgeGeminiKey, btnDelGeminiKey, status.gemini_api_key.source);
+  renderSecretBadge(badgeGithubPat, btnDelGithubPat, status.github_pat.source);
+  const geminiReady = status.gemini_api_key.configured;
+  secretsSummaryBadge.dataset.state = geminiReady ? status.gemini_api_key.source : "none";
+  secretsSummaryBadge.textContent = geminiReady ? "Gemini ✓" : "Chưa có Key";
+}
+
+function submitSecretSave(name: SecretKeyName, inputEl: HTMLInputElement, saveBtn: HTMLButtonElement): void {
+  const val = inputEl.value.trim();
+  if (!val) {
+    showSecretsStatus("err", "Vui lòng nhập giá trị API key trước khi lưu.");
+    inputEl.focus();
+    return;
+  }
+  if (!wsClient.isConnected) {
+    showSecretsStatus("err", "Local Server chưa kết nối — không thể lưu vào Windows Keychain.");
+    return;
+  }
+  saveBtn.disabled = true;
+  showSecretsStatus("info", "Đang lưu vào Windows Credential Manager...");
+  wsClient.sendJson({
+    type: "secrets.set",
+    seq: wsClient.nextSeq(),
+    payload: { name, value: val },
+  });
+}
+
+function submitSecretDelete(name: SecretKeyName): void {
+  if (!wsClient.isConnected) {
+    showSecretsStatus("err", "Local Server chưa kết nối.");
+    return;
+  }
+  wsClient.sendJson({
+    type: "secrets.delete",
+    seq: wsClient.nextSeq(),
+    payload: { name },
+  });
+}
 
 function showGithubStatus(tone: "info" | "ok" | "err", text: string, showPasteFallback: boolean): void {
   githubStatusRow.dataset.tone = tone;
@@ -1151,6 +1258,28 @@ inputGithubUrl.addEventListener("keydown", (ev: KeyboardEvent) => {
   }
 });
 
+btnSaveGeminiKey.addEventListener("click", () =>
+  submitSecretSave("gemini_api_key", inputGeminiKey, btnSaveGeminiKey)
+);
+inputGeminiKey.addEventListener("keydown", (ev: KeyboardEvent) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    submitSecretSave("gemini_api_key", inputGeminiKey, btnSaveGeminiKey);
+  }
+});
+btnDelGeminiKey.addEventListener("click", () => submitSecretDelete("gemini_api_key"));
+
+btnSaveGithubPat.addEventListener("click", () =>
+  submitSecretSave("github_pat", inputGithubPat, btnSaveGithubPat)
+);
+inputGithubPat.addEventListener("keydown", (ev: KeyboardEvent) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    submitSecretSave("github_pat", inputGithubPat, btnSaveGithubPat);
+  }
+});
+btnDelGithubPat.addEventListener("click", () => submitSecretDelete("github_pat"));
+
 btnGithubPasteFallback.addEventListener("click", () => {
   showGithubStatus("info", "Dán nội dung Issue/PR vào ô dưới rồi bấm Áp dụng ngữ cảnh.", false);
   inputNotesText.focus();
@@ -1289,6 +1418,8 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     inputNotesText.value = "";
     inputNotesFile.value = "";
     inputGithubUrl.value = "";
+    inputGeminiKey.value = "";
+    inputGithubPat.value = "";
     isFetchingGithub = false;
     btnFetchGithub.disabled = false;
     btnFetchGithub.textContent = "Tải GitHub";
