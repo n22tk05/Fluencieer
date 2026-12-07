@@ -78,55 +78,6 @@
         ></textarea>
         <div id="vocab-chips" class="chips-wrap" aria-label="Từ vựng cuộc họp"></div>
       </section>
-
-      <details id="settings-drawer" class="card settings-card">
-        <summary class="settings-summary">
-          <span class="card-title">Cài đặt API Key (BYOK · Windows Keychain)</span>
-          <span id="secrets-summary-badge" class="secret-badge" data-state="none">Đang kiểm tra...</span>
-        </summary>
-        <div class="settings-body">
-          <div class="secret-field">
-            <div class="secret-head">
-              <label for="input-gemini-key" class="secret-label">Gemini API Key (STT &amp; Dịch VI)</label>
-              <span id="badge-gemini-key" class="secret-badge" data-state="none">Chưa cài</span>
-            </div>
-            <div class="github-row">
-              <input
-                id="input-gemini-key"
-                class="input-url"
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="AIzaSy..."
-              />
-              <button id="btn-save-gemini-key" class="btn-secondary" type="button">Lưu</button>
-              <button id="btn-del-gemini-key" class="btn-chip hidden" type="button" title="Xóa khỏi Windows Keychain">Xóa</button>
-            </div>
-          </div>
-
-          <div class="secret-field">
-            <div class="secret-head">
-              <label for="input-github-pat" class="secret-label">GitHub PAT (tùy chọn · Repo private)</label>
-              <span id="badge-github-pat" class="secret-badge" data-state="none">Chưa cài</span>
-            </div>
-            <div class="github-row">
-              <input
-                id="input-github-pat"
-                class="input-url"
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="github_pat_..."
-              />
-              <button id="btn-save-github-pat" class="btn-secondary" type="button">Lưu</button>
-              <button id="btn-del-github-pat" class="btn-chip hidden" type="button" title="Xóa khỏi Windows Keychain">Xóa</button>
-            </div>
-          </div>
-
-          <div id="secrets-status-msg" class="github-status hidden" data-tone="info" role="status" aria-live="polite"></div>
-          <p class="helper-text">Key gửi qua loopback 127.0.0.1 và lưu trực tiếp trong Windows Credential Manager (0 secret trong Chrome).</p>
-        </div>
-      </details>
     </main>
 
     <!-- VIEW 2: Live Teleprompter (States 2-6, <= 560px) -->

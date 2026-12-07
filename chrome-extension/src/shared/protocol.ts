@@ -6,15 +6,6 @@
  * - local-server ws://127.0.0.1 protocol
  */
 
-export type SecretKeyName = "gemini_api_key" | "github_pat";
-
-export interface SecretEntryStatus {
-  configured: boolean;
-  source: "keychain" | "env" | "none";
-}
-
-export type SecretsStatusMap = Record<SecretKeyName, SecretEntryStatus>;
-
 export interface BranchOption {
   id: number;
   en: string;
@@ -175,9 +166,6 @@ export type WsClientMsg =
   | { type: "loopback.stop"; seq: number; payload: Record<string, never> }
   | { type: "translation.toggle"; seq: number; payload: { enabled: boolean } }
   | { type: "github.fetch"; seq: number; payload: { url: string; existing_notes?: string } }
-  | { type: "secrets.status"; seq: number; payload: Record<string, never> }
-  | { type: "secrets.set"; seq: number; payload: { name: SecretKeyName; value: string } }
-  | { type: "secrets.delete"; seq: number; payload: { name: SecretKeyName } }
   | { type: "session.export"; seq: number; payload: Record<string, never> }
   | { type: "session.reset"; seq: number; payload: Record<string, never> }
   | { type: "session.end"; seq: number; payload: Record<string, never> };
@@ -339,21 +327,6 @@ export type WsServerMsg =
         error_code?: string;
         message_vi?: string;
         fallback_paste?: boolean;
-      };
-    }
-  | {
-      type: "secrets.status";
-      seq?: number;
-      payload: SecretsStatusMap;
-    }
-  | {
-      type: "secrets.updated";
-      seq?: number;
-      payload: {
-        ok: boolean;
-        name: string;
-        message_vi?: string;
-        status?: SecretsStatusMap;
       };
     }
   | {
