@@ -833,15 +833,19 @@ function handleServerMessage(msg: WsServerMsg): void {
       store.snapshot.opponentSpeaker && store.snapshot.opponentSpeaker !== "Đối phương"
         ? store.snapshot.opponentSpeaker
         : msg.payload.speaker || "Đối phương";
+    const hints = Array.isArray(msg.payload.context_hints) ? msg.payload.context_hints : [];
+    const isFreshTurn =
+      !msg.payload.is_final && !isProgressiveRevision(store.snapshot.opponentEn, msg.payload.text);
     store.patch({
       opponentSpeaker: speakerLabel,
       opponentEn: msg.payload.text,
-      ...(!msg.payload.is_final && !isProgressiveRevision(store.snapshot.opponentEn, msg.payload.text)
-        ? { opponentVi: "" }
-        : {}),
+      ...(isFreshTurn ? { opponentVi: "", opponentHints: hints } : {}),
+      ...(hints.length > 0 || msg.payload.is_final ? { opponentHints: hints } : {}),
     });
     if (msg.payload.is_final) {
-      appendConversationTurn("opponent", speakerLabel, msg.payload.text);
+      const topHint = hints[0];
+      const hintSuffix = topHint ? ` (${topHint.label})` : "";
+      appendConversationTurn("opponent", speakerLabel, `${msg.payload.text}${hintSuffix}`);
     }
     return;
   }
@@ -1011,6 +1015,7 @@ function resetConversationView(notifyServer: boolean): void {
     opponentSpeaker: "Đối phương",
     opponentEn: DEFAULT_OPPONENT_PLACEHOLDER,
     opponentVi: "",
+    opponentHints: [],
     conversationHistory: [],
     livePhase: "listening",
     activeRequestId: null,
@@ -1305,6 +1310,7 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
       opponentSpeaker: "Đối phương",
       opponentEn: DEFAULT_OPPONENT_PLACEHOLDER,
       opponentVi: "",
+      opponentHints: [],
       conversationHistory: [],
       livePhase: "listening",
       activeRequestId: null,

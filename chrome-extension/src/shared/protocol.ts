@@ -6,6 +6,11 @@
  * - local-server ws://127.0.0.1 protocol
  */
 
+export interface ContextHint {
+  label: string;
+  snippet: string;
+}
+
 export interface BranchOption {
   id: number;
   en: string;
@@ -241,6 +246,7 @@ export type WsServerMsg =
         text: string;
         is_final: boolean;
         latency_ms?: number;
+        context_hints?: ContextHint[];
       };
     }
   | {

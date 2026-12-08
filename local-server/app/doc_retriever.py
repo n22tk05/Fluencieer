@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 
 _HEADING_RE = re.compile(r"^(?:#{1,6}\s+.+|(?:\d+\.)+\s+[A-Z].+|[A-Z][A-Za-z0-9 /\-]{2,60}:)$")
 _TERM_RE = re.compile(r"[a-z0-9][a-z0-9\-_/.']{1,30}")
+_REF_ID_RE = re.compile(r"(?:#|bug\s*#?|issue\s*#?|pr\s*#?|ticket\s*#?)(\d{1,6})\b", re.IGNORECASE)
+_LABEL_TAIL_RE = re.compile(r"\s*\|\s*Labels:.*$", re.IGNORECASE)
 _STOP_TERMS = frozenset(
     {
         "the", "and", "for", "that", "this", "with", "from", "have", "will", "would",
@@ -39,6 +41,43 @@ def _est_tokens(text: str) -> int:
     if not text:
         return 0
     return max(int(len(text.split()) * 1.35), int(len(text) / 3.8), 1)
+
+
+def _best_matching_line(body: str, q_terms: set[str], q_refs: set[str]) -> str:
+    """Pick the single line/sentence inside a chunk body that best matches the query."""
+    candidates: list[str] = []
+    for raw_ln in body.splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        # Further split long multi-sentence paragraphs cleanly
+        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9#])", ln) if p.strip()]
+        candidates.extend(parts or [ln])
+    if not candidates:
+        return ""
+    if len(candidates) == 1:
+        return candidates[0]
+
+    best_line = candidates[0]
+    best_hits = -1
+    for cand in candidates:
+        c_terms = set(_extract_terms(cand))
+        hits = len(c_terms & q_terms)
+        if q_refs and (set(_REF_ID_RE.findall(cand)) & q_refs):
+            hits += 3
+        if hits > best_hits:
+            best_hits = hits
+            best_line = cand
+    return best_line
+
+
+@dataclass(frozen=True, slots=True)
+class ContextHint:
+    """Compact context tag surfaced beside opponent captions (e.g. `(Bug #1: Lỗi timeout)`)."""
+
+    label: str
+    snippet: str
+    score: float
 
 
 @dataclass(slots=True)
@@ -123,14 +162,14 @@ class LocalDocumentRetriever:
         for heading, lines in sections:
             buf_lines: list[str] = []
             for ln in lines:
-                candidate = " ".join(buf_lines + [ln])
+                candidate = "\n".join(buf_lines + [ln])
                 if buf_lines and _est_tokens(f"{heading} {candidate}") > self._max_chunk_tokens:
-                    self._add_chunk(heading, " ".join(buf_lines))
+                    self._add_chunk(heading, "\n".join(buf_lines))
                     buf_lines = [ln]
                 else:
                     buf_lines.append(ln)
             if buf_lines:
-                self._add_chunk(heading, " ".join(buf_lines))
+                self._add_chunk(heading, "\n".join(buf_lines))
 
         if self._chunks:
             self._avg_len = max(
@@ -212,6 +251,84 @@ class LocalDocumentRetriever:
                 break
 
         return "\n".join(chosen)
+
+    def retrieve_hints(
+        self,
+        query: str,
+        *,
+        max_hints: int = 2,
+        min_score: float = 0.65,
+    ) -> list[ContextHint]:
+        """Return 1-2 compact context tags matching an opponent's utterance (< 2ms BM25)."""
+        if not self._chunks or not query or not query.strip():
+            return []
+
+        q_terms = set(_extract_terms(query))
+        q_refs = set(_REF_ID_RE.findall(query))
+        if not q_terms and not q_refs:
+            return []
+
+        n_docs = len(self._chunks)
+        k1 = 1.2
+        b = 0.5
+        effective_min = min_score if n_docs > 2 else min(min_score, 0.45)
+        scored: list[tuple[float, int, DocumentChunk]] = []
+
+        for idx, chunk in enumerate(self._chunks):
+            score = 0.0
+            matched_terms = 0
+            for term in q_terms:
+                tf = chunk.term_freq.get(term, 0)
+                if tf == 0:
+                    continue
+                matched_terms += 1
+                df = self._df.get(term, 0)
+                idf = math.log(((n_docs - df + 0.5) / (df + 0.5)) + 1.0)
+                denom = tf + k1 * (1.0 - b + b * (chunk.doc_len / self._avg_len))
+                score += idf * ((tf * (k1 + 1.0)) / max(denom, 1e-6))
+
+            # Strong boost when opponent mentions an explicit issue/bug number present in chunk heading
+            ref_matched = False
+            if q_refs and chunk.heading:
+                h_refs = set(_REF_ID_RE.findall(chunk.heading))
+                if q_refs & h_refs:
+                    score += 3.0
+                    matched_terms += 1
+                    ref_matched = True
+
+            # Precision gate: require >=2 matched terms, an explicit #ref match, or a strong single high-IDF term
+            passes_gate = (
+                ref_matched
+                or (matched_terms >= 2 and score >= effective_min)
+                or (matched_terms == 1 and score >= 1.1)
+            )
+            if passes_gate:
+                scored.append((score, idx, chunk))
+
+        if not scored:
+            return []
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        hints: list[ContextHint] = []
+        seen_labels: set[str] = set()
+        for score, _idx, chunk in scored:
+            best_line = _best_matching_line(chunk.body, q_terms, q_refs)
+            raw_label = _LABEL_TAIL_RE.sub("", chunk.heading).strip()
+            if not raw_label:
+                raw_label = best_line or chunk.body.strip()
+            if len(raw_label) > 72:
+                raw_label = raw_label[:69].rstrip() + "..."
+            norm_key = raw_label.lower()
+            if not norm_key or norm_key in seen_labels:
+                continue
+            seen_labels.add(norm_key)
+            snippet = best_line or chunk.body.strip()
+            if len(snippet) > 160:
+                snippet = snippet[:157].rstrip() + "..."
+            hints.append(ContextHint(label=raw_label, snippet=snippet, score=round(score, 3)))
+            if len(hints) >= max_hints:
+                break
+        return hints
 
     def wipe(self) -> None:
         """FR-15 zero-retention wipe: overwrite all chunk bytearrays with 0x00."""

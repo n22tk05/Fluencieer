@@ -327,11 +327,19 @@ class FluencieerLocalServer:
 
     async def _on_opponent_transcript(self, ev: OpponentTranscriptEvent) -> None:
         """Handle opponent transcript from WASAPI Loopback (Gemini Live streaming or local Whisper)."""
+        context_hints: list[dict[str, str]] = []
         if ev.is_final:
+            context_hints = self.context.retrieve_context_hints(ev.text, max_hints=2)
             self._turn_completed_by_lock = False
             self._offered_ending_ids.clear()
             self.context.add_opponent_turn(ev.text)
             self.recorder.record_opponent(ev.text)
+            if context_hints:
+                log_event(
+                    "STREAM/CC",
+                    "context hints matched opponent turn",
+                    hints=[h["label"] for h in context_hints],
+                )
             self.translator.schedule_translate(ev.text)
             # Check real user STT activity (not ambient mic hiss) so proactive starters reliably fire!
             user_idle = (time.monotonic() - self._user_stt_last_ts) >= 1.5
@@ -347,6 +355,7 @@ class FluencieerLocalServer:
                     "text": ev.text,
                     "is_final": ev.is_final,
                     "latency_ms": ev.latency_ms,
+                    "context_hints": context_hints,
                 },
             }
         )

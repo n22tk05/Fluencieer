@@ -2,7 +2,7 @@
  * Side Panel reactive state store covering all 6 UX states from `docs/design-guidelines.md`.
  */
 
-import type { BranchOption } from "../shared/protocol";
+import type { BranchOption, ContextHint } from "../shared/protocol";
 import type { WsConnectionStatus } from "./ws-client";
 
 export type PanelView = "setup" | "live";
@@ -44,6 +44,7 @@ export interface SidePanelState {
   opponentSpeaker: string;
   opponentEn: string;
   opponentVi: string;
+  opponentHints: ContextHint[];
   showViTranslation: boolean;
   loopbackEnabled: boolean;
   conversationHistory: ConversationEntry[];
@@ -81,6 +82,7 @@ export function createInitialState(): SidePanelState {
     opponentSpeaker: "Đối phương",
     opponentEn: "Đang lắng nghe đối phương qua Whisper (Local)...",
     opponentVi: "",
+    opponentHints: [],
     showViTranslation: true,
     loopbackEnabled: true,
     conversationHistory: [],

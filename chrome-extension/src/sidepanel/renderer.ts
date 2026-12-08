@@ -53,6 +53,7 @@ export class SidePanelRenderer {
   private readonly opponentSpeaker = mustGet<HTMLSpanElement>("opponent-speaker");
   private readonly opponentEn = mustGet<HTMLParagraphElement>("opponent-en");
   private readonly opponentVi = mustGet<HTMLParagraphElement>("opponent-vi");
+  private readonly opponentHints = mustGet<HTMLDivElement>("opponent-hints");
 
   private readonly cardListening = mustGet<HTMLElement>("card-listening");
   private readonly cardTeleprompter = mustGet<HTMLElement>("card-teleprompter");
@@ -85,6 +86,7 @@ export class SidePanelRenderer {
 
   private lastVocabSignature = "";
   private lastHistorySignature = "";
+  private lastHintsSignature = "";
 
   render(state: Readonly<SidePanelState>, onRemoveVocab?: (term: string) => void): void {
     // 1. View switch
@@ -135,6 +137,8 @@ export class SidePanelRenderer {
     if (showVi) {
       this.opponentVi.textContent = state.opponentVi;
     }
+
+    this.renderOpponentHints(state.opponentHints, collapseOpponent);
 
     // 6. Live view: Listening calm card vs Teleprompter card
     this.cardListening.classList.toggle("hidden", isPauseOrLocked);
@@ -252,6 +256,30 @@ export class SidePanelRenderer {
 
     if (nearBottom) {
       this.conversationHistory.scrollTop = this.conversationHistory.scrollHeight;
+    }
+  }
+
+  private renderOpponentHints(
+    hints: SidePanelState["opponentHints"],
+    collapsed: boolean
+  ): void {
+    const visible = !collapsed && hints.length > 0;
+    this.opponentHints.classList.toggle("hidden", !visible);
+    if (!visible) return;
+
+    const sig = hints.map((h) => h.label).join("\u001f");
+    if (sig === this.lastHintsSignature) return;
+    this.lastHintsSignature = sig;
+
+    this.opponentHints.replaceChildren();
+    for (const h of hints.slice(0, 2)) {
+      const tag = document.createElement("span");
+      tag.className = "opponent-hint-tag";
+      tag.textContent = `(${h.label})`;
+      if (h.snippet) {
+        tag.title = h.snippet;
+      }
+      this.opponentHints.appendChild(tag);
     }
   }
 

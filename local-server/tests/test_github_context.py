@@ -343,3 +343,47 @@ async def test_fetch_repo_issues_list_url_fetches_all() -> None:
     assert "#1 [open] Add GitHub Issue fetcher" in res.notes
     assert "#2 [open] Add BYOK Gemini key UI" in res.notes
     assert "Some PR that should be excluded" not in res.notes
+
+
+@pytest.mark.asyncio
+async def test_live_fluencieer_issues_context_hints(request: pytest.FixtureRequest) -> None:
+    """Fetch real issues from n22tk05/Fluencieer (or --url) and print simulated opponent subtitles with matched context tags."""
+    from app.context_manager import ContextManager
+
+    ServerConfig.from_env()
+    cli_urls: list[str] = list(request.config.getoption("--url") or [])
+    target_url = cli_urls[0].strip() if cli_urls else "https://github.com/n22tk05/Fluencieer/issues"
+
+    diag = DiagnosticsBuffer()
+    fetcher = GitHubContextFetcher(diag)
+    res = await fetcher.fetch(target_url)
+
+    print(f"\n================ FETCHED REPO ISSUES ({target_url}) ================")
+    print(f"OK: {res.ok} | Issues: {res.issue_count} | Latency: {res.latency_ms} ms")
+    assert res.ok is True, f"Failed to fetch {target_url}: {res.error_code} ({res.message_vi})"
+
+    cm = ContextManager()
+    chunks = cm.ingest_document(res.notes)
+    print(f"Indexed chunks: {chunks}\n")
+
+    sample_opponent_questions = [
+        "Can we talk about the GitHub issue fetcher we planned for pre-meeting prep?",
+        "What about the repetition bug when there are no meeting notes?",
+        "How is the 60-minute Dual-Socket soak test going on Google Meet?",
+        "Do we still need the BYOK Gemini API key UI in the Side Panel?",
+        "By the way, did you have lunch yet?",
+    ]
+
+    print("================ SIMULATED OPPONENT SUBTITLES + CONTEXT TAG ================")
+    matched_any = False
+    for q in sample_opponent_questions:
+        hints = cm.retrieve_context_hints(q, max_hints=2)
+        if hints:
+            matched_any = True
+            tag_str = " ".join(f"({h['label']})" for h in hints)
+            print(f"[ĐỐI PHƯƠNG] {q} {tag_str}")
+            print(f"             └─ Chi tiết: {hints[0]['snippet']}")
+        else:
+            print(f"[ĐỐI PHƯƠNG] {q}  (không có ngữ cảnh khớp)")
+    print("============================================================================\n")
+    assert matched_any is True

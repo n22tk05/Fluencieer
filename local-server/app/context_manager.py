@@ -207,6 +207,11 @@ class ContextManager:
     def document_chunk_count(self) -> int:
         return self._retriever.chunk_count
 
+    def retrieve_context_hints(self, query: str, *, max_hints: int = 2) -> list[dict[str, str]]:
+        """Retrieve 1-2 compact context badges (e.g. Bug/Issue titles) matching an opponent turn."""
+        hints = self._retriever.retrieve_hints(query, max_hints=max_hints)
+        return [{"label": h.label, "snippet": h.snippet} for h in hints]
+
     def set_summary(self, summary: str) -> int:
         """Set meeting summary (<= 200 tokens); returns estimated token count."""
         self._zero_buf(self._summary_buf)

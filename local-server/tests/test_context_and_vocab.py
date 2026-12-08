@@ -139,3 +139,54 @@ def test_micro_rag_retrieves_relevant_document_section_fast_and_wipes_cleanly() 
     ctx.wipe()
     assert ctx.document_chunk_count == 0
     assert "Dynamic ARP Inspection" not in ctx.build_completion_prompt("On our switches")
+
+
+def test_retrieve_context_hints_matches_bug_and_issue_headings() -> None:
+    cm = ContextManager()
+    notes = (
+        "### Bug #1: OAuth2 login timeout on Safari\n"
+        "Fixed last week by removing the sticky overlay and increasing refresh retry.\n\n"
+        "### Feature #2: Export session transcript to TXT\n"
+        "Users can download the full conversation transcript after a Google Meet call.\n"
+    )
+    cm.ingest_document(notes)
+
+    hints = cm.retrieve_context_hints("Can you explain the Safari login bug from last week?")
+    assert len(hints) >= 1
+    assert "Bug #1: OAuth2 login timeout on Safari" in hints[0]["label"]
+    assert "sticky overlay" in hints[0]["snippet"]
+
+    # Explicit reference number boost (#2)
+    hints_ref = cm.retrieve_context_hints("What is the status of issue #2?")
+    assert len(hints_ref) >= 1
+    assert "Feature #2" in hints_ref[0]["label"]
+
+    # Unrelated casual chitchat should return no noisy hint
+    assert cm.retrieve_context_hints("How is the weather today?") == []
+
+
+def test_retrieve_context_hints_picks_best_line_in_project_doc_and_plain_txt() -> None:
+    cm = ContextManager()
+    project_doc = (
+        "## 3. Hardware Metrics on RTX 3050\n"
+        "- Startup time is 1.59 seconds.\n"
+        "- Warm 3-slot branch latency P50 is 114 ms.\n"
+        "- GPU VRAM footprint is strictly 1077 MB under Q4_K_M.\n"
+    )
+    cm.ingest_document(project_doc)
+    hints = cm.retrieve_context_hints("How much GPU VRAM does the Q4_K_M model use?")
+    assert len(hints) == 1
+    assert hints[0]["label"] == "3. Hardware Metrics on RTX 3050"
+    assert "1077 MB" in hints[0]["snippet"]
+
+    # Plain .txt with NO headings -> label falls back to exact best-matching line
+    cm2 = ContextManager()
+    plain_txt = (
+        "Kickoff meeting scheduled for Monday morning.\n"
+        "Database migration to PostgreSQL 16 completes on Friday at 18:00.\n"
+        "Frontend team will review accessibility contrast next sprint.\n"
+    )
+    cm2.ingest_document(plain_txt)
+    hints2 = cm2.retrieve_context_hints("When does the PostgreSQL database migration finish?")
+    assert len(hints2) == 1
+    assert "PostgreSQL 16" in hints2[0]["label"]
