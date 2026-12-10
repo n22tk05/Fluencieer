@@ -89,6 +89,13 @@ def _detect_terminal_ending(
     return True, (last_ch if last_ch in ".!?" else ".")
 
 
+def _format_display_branch(phrase: str, is_ending: bool, punct: str) -> str:
+    """Attach terminal punctuation when a branch ends the sentence without duplicating it."""
+    if is_ending and punct and not phrase.endswith((".", "!", "?")):
+        return f"{phrase}{punct}"
+    return phrase
+
+
 @dataclass(frozen=True, slots=True)
 class BranchOption:
     id: int
@@ -565,11 +572,7 @@ class BranchEngine:
             if not ok_sp:
                 continue
             is_end, punct = ending_map.get(phrase.lower(), (False, ""))
-            display_en = (
-                f"{phrase}{punct}"
-                if is_end and punct and not phrase.endswith((".", "!", "?"))
-                else phrase
-            )
+            display_en = _format_display_branch(phrase, is_end, punct)
             options.append(
                 BranchOption(
                     id=len(options) + 1,
@@ -602,11 +605,7 @@ class BranchEngine:
                     ended_sentence=bool(fb_res.get("ended_sentence")),
                     allow_ending=allow_ending,
                 )
-                fb_display = (
-                    f"{fb_phrase}{fb_punct}"
-                    if fb_end and fb_punct and not fb_phrase.endswith((".", "!", "?"))
-                    else fb_phrase
-                )
+                fb_display = _format_display_branch(fb_phrase, fb_end, fb_punct)
                 mode_tag = f"{mode_tag}+FALLBACK"
                 options.append(
                     BranchOption(

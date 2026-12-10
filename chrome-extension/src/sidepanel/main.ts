@@ -11,6 +11,13 @@
 import type { BranchOption, ExtensionMsg, WsServerMsg } from "../shared/protocol";
 import { AudioPipeline } from "./audio-pipeline";
 import { SidePanelRenderer } from "./renderer";
+import {
+  combineScriptNoDup,
+  hasReadFullBranch,
+  isEndingBranchText,
+  isProgressiveRevision,
+  normWords,
+} from "./script-utils";
 import { StateStore } from "./state-store";
 import { LocalWsClient } from "./ws-client";
 
@@ -32,57 +39,15 @@ let offScriptDimTimer: number | null = null;
 let branchHoldTimer: number | null = null;
 let sttPauseFallbackTimer: number | null = null;
 let sttDegradedGraceTimer: number | null = null;
-let lockedCueFoldTimer: number | null = null;
 let lockedCanonicalScript = "";
 let lastSttDeltaText = "";
 
 const OFF_SCRIPT_DEBOUNCE_MS = 240; // FR-12: 200-300ms UI stabilizer before soft-dim
 const BRANCH_HOLD_MS = 12000; // Keep continuous monologue script & branches steady for 12s of silence
-const LOCKED_CUE_FOLD_MS = 4500; // Promote locked cue onto scriptPrefix after user finishes reading or 4.5s
 const STT_PAUSE_FALLBACK_MS = 1150; // Trigger branches if STT has no new words for 1.15s (immune to mic hiss/fan)
 const STT_DEGRADED_GRACE_MS = 4000; // Hide transient 1.5s Gemini 1008 idle reconnects from flashing red banner
 const MAX_HISTORY_TURNS = 40;
 const DEFAULT_OPPONENT_PLACEHOLDER = "Đang lắng nghe đối phương qua Whisper (Local)...";
-
-function normWords(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\u00c0-\u024f\u1e00-\u1eff']+/gi, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-}
-
-function isProgressiveRevision(prevText: string, nextText: string): boolean {
-  const prevW = normWords(prevText);
-  const nextW = normWords(nextText);
-  if (prevW.length === 0 || nextW.length === 0) return false;
-  if (prevW.join(" ") === nextW.join(" ")) return true;
-  if (nextW.length < Math.max(1, prevW.length - 2)) return false;
-
-  // 1. Strong leading prefix match (first >= 3 words identical -> same ongoing Meet CC turn)
-  const prefixCheck = Math.min(3, prevW.length, nextW.length);
-  if (prefixCheck >= 2 && prevW.slice(0, prefixCheck).join(" ") === nextW.slice(0, prefixCheck).join(" ")) {
-    return true;
-  }
-
-  // 2. Order-tolerant multiset overlap in leading window (immune to 1-2 revised/deleted words!)
-  const windowCounts = new Map<string, number>();
-  const windowLen = Math.min(nextW.length, prevW.length + 5);
-  for (let k = 0; k < windowLen; k++) {
-    const w = nextW[k];
-    if (w) windowCounts.set(w, (windowCounts.get(w) ?? 0) + 1);
-  }
-  let matched = 0;
-  for (const pw of prevW) {
-    const avail = windowCounts.get(pw) ?? 0;
-    if (avail > 0) {
-      matched += 1;
-      windowCounts.set(pw, avail - 1);
-    }
-  }
-  return matched / prevW.length >= 0.65;
-}
 
 function appendConversationTurn(role: "opponent" | "user", speaker: string, text: string): void {
   const cleaned = text.trim();
@@ -136,55 +101,6 @@ function clearBranchHoldTimer(): void {
   }
 }
 
-function combineScriptNoDup(prefix: string, locked: string): string {
-  const p = prefix.trim();
-  const l = locked.trim();
-  if (!p) return l;
-  if (!l) return p;
-  if (p.toLowerCase().endsWith(l.toLowerCase())) return p;
-  // Normalize hyphens & punctuation so "...speech-to-text." + "speech to text..." never duplicates
-  const pWords = normWords(p);
-  const lRaw = l.split(/\s+/);
-  const lNorm = lRaw.map((w) => w.toLowerCase().replace(/[^a-z0-9']+/g, ""));
-  const pFlatTail = pWords.slice(-8).join("");
-  for (let k = Math.min(5, lNorm.length); k >= 1; k--) {
-    const leadFlat = lNorm.slice(0, k).join("");
-    if (leadFlat.length >= 3 && pFlatTail.endsWith(leadFlat)) {
-      const tail = lRaw.slice(k).join(" ").trim();
-      return tail ? `${p} ${tail}` : p;
-    }
-  }
-  return `${p} ${l}`;
-}
-
-function clearLockedCueFoldTimer(): void {
-  if (lockedCueFoldTimer !== null) {
-    window.clearTimeout(lockedCueFoldTimer);
-    lockedCueFoldTimer = null;
-  }
-}
-
-function foldLockedCueIntoScript(): void {
-  clearLockedCueFoldTimer();
-  const s = store.snapshot;
-  if (!s.lockedText) return;
-  const promoted = lockedCanonicalScript || combineScriptNoDup(s.scriptPrefix, s.lockedText);
-  lockedCanonicalScript = "";
-  store.patch({
-    scriptPrefix: promoted,
-    lockedText: "",
-    lockedBranchId: null,
-  });
-}
-
-function armLockedCueFoldTimer(delayMs = LOCKED_CUE_FOLD_MS): void {
-  clearLockedCueFoldTimer();
-  lockedCueFoldTimer = window.setTimeout(() => {
-    lockedCueFoldTimer = null;
-    foldLockedCueIntoScript();
-  }, delayMs);
-}
-
 function clearSttPauseFallbackTimer(): void {
   if (sttPauseFallbackTimer !== null) {
     window.clearTimeout(sttPauseFallbackTimer);
@@ -199,8 +115,19 @@ function clearSttDegradedGraceTimer(): void {
   }
 }
 
-function isEndingBranchText(text: string): boolean {
-  return /[.!?]["')\]]*$/.test(text.trim());
+function dispatchPauseTrigger(spokenPrefix: string, revealImmediately: boolean): void {
+  tier2Revealed = revealImmediately;
+  bufferedBranches = [];
+  bufferedMode = "";
+  lastTriggeredPrefix = spokenPrefix;
+  requestCounter += 1;
+  const requestId = `req-${Date.now()}-${requestCounter}`;
+  store.patch({ activeRequestId: requestId });
+  wsClient.sendJson({
+    type: "pause.trigger",
+    seq: wsClient.nextSeq(),
+    payload: { request_id: requestId, spoken_prefix: spokenPrefix },
+  });
 }
 
 function armSttPauseFallbackTimer(snapshotText: string): void {
@@ -222,52 +149,14 @@ function armSttPauseFallbackTimer(snapshotText: string): void {
     }
     const cur = combineScriptNoDup(s.scriptPrefix, s.lockedText);
     if (!cur || cur === lastTriggeredPrefix || !wsClient.isConnected) return;
-    tier2Revealed = true;
-    bufferedBranches = [];
-    bufferedMode = "";
-    lastTriggeredPrefix = cur;
-    requestCounter += 1;
-    const requestId = `req-${Date.now()}-${requestCounter}`;
-    store.patch({ activeRequestId: requestId });
-    wsClient.sendJson({
-      type: "pause.trigger",
-      seq: wsClient.nextSeq(),
-      payload: { request_id: requestId, spoken_prefix: cur },
-    });
+    dispatchPauseTrigger(cur, true);
   }, STT_PAUSE_FALLBACK_MS);
-}
-
-function hasReadFullBranch(liveSpoken: string, lockedBranch: string): boolean {
-  const lockedW = normWords(lockedBranch);
-  const liveW = normWords(liveSpoken);
-  if (lockedW.length === 0 || liveW.length < lockedW.length) return false;
-  // Check trailing window of live speech proportional to the locked branch length
-  const tailWindow = liveW.slice(-(lockedW.length + 5));
-  const tailCounts = new Map<string, number>();
-  for (const w of tailWindow) {
-    tailCounts.set(w, (tailCounts.get(w) ?? 0) + 1);
-  }
-  let matched = 0;
-  for (const lw of lockedW) {
-    const avail = tailCounts.get(lw) ?? 0;
-    if (avail > 0) {
-      matched += 1;
-      tailCounts.set(lw, avail - 1);
-    }
-  }
-  const coverage = matched / lockedW.length;
-  if (coverage < 0.75) return false;
-  // Confirm user actually reached the end of the branch (last 1-2 words present near end of live speech)
-  const endNeed = lockedW.slice(-Math.min(2, lockedW.length));
-  const liveEnd = liveW.slice(-4);
-  return endNeed.some((w) => liveEnd.includes(w));
 }
 
 function finalizeTurnToListening(): void {
   clearOffScriptTimer();
   clearBranchHoldTimer();
   clearSttPauseFallbackTimer();
-  clearLockedCueFoldTimer();
   lastSttDeltaText = "";
   tier2Revealed = false;
   bufferedBranches = [];
@@ -455,18 +344,7 @@ const audioPipeline = new AudioPipeline({
     } else {
       emptyPrefixTriggeredForTurn = false;
     }
-    tier2Revealed = false;
-    bufferedBranches = [];
-    bufferedMode = "";
-    lastTriggeredPrefix = spoken;
-    requestCounter += 1;
-    const requestId = `req-${Date.now()}-${requestCounter}`;
-    store.patch({ activeRequestId: requestId });
-    wsClient.sendJson({
-      type: "pause.trigger",
-      seq: wsClient.nextSeq(),
-      payload: { request_id: requestId, spoken_prefix: spoken },
-    });
+    dispatchPauseTrigger(spoken, false);
   },
   onRevealPause() {
     tier2Revealed = true;
