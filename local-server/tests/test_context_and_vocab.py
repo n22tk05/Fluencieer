@@ -190,3 +190,23 @@ def test_retrieve_context_hints_picks_best_line_in_project_doc_and_plain_txt() -
     hints2 = cm2.retrieve_context_hints("When does the PostgreSQL database migration finish?")
     assert len(hints2) == 1
     assert "PostgreSQL 16" in hints2[0]["label"]
+
+
+def test_phase_6_spoken_prefix_retrieves_phase_6_not_stale_phase_5() -> None:
+    cm = ContextManager()
+    notes = (
+        "### #1 [open] feat(phase-5): add GitHub Issue/PR context fetcher for pre-meeting prep\n"
+        "Fetch title, body, labels, and comments before the meeting.\n\n"
+        "### #4 [open] perf(phase-6): run 60-minute Dual-Socket WSS & Google Meet soak test\n"
+        "Verify 60-minute continuous run with Make-Before-Break WSS rotation every 8:45.\n"
+    )
+    cm.ingest_document(notes)
+    cm.add_opponent_turn("Can you tell me about phase 5 GitHub fetcher?")
+
+    # First prompt warms cache on Phase 5
+    prompt_p5 = cm.build_completion_prompt("Sure, for phase 5 we")
+    assert "GitHub Issue/PR context fetcher" in prompt_p5
+
+    # User switches topic to Phase 6 without a new opponent turn -> MUST retrieve Phase 6, not stale Phase 5!
+    prompt_p6 = cm.build_completion_prompt("I have pushed phase 6 on git and it")
+    assert "60-minute Dual-Socket WSS" in prompt_p6
