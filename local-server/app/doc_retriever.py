@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 
 _HEADING_RE = re.compile(r"^(?:#{1,6}\s+.+|(?:\d+\.)+\s+[A-Z].+|[A-Z][A-Za-z0-9 /\-]{2,60}:)$")
 _TERM_RE = re.compile(r"[a-z0-9][a-z0-9\-_/.']{1,30}")
+_COMPOUND_NUM_RE = re.compile(
+    r"\b(phase|issue|bug|pr|ticket|sprint|step|tier|part|milestone|m)[\s\-_#]+(\d{1,4})\b",
+    re.IGNORECASE,
+)
 _REF_ID_RE = re.compile(r"(?:#|bug\s*#?|issue\s*#?|pr\s*#?|ticket\s*#?)(\d{1,6})\b", re.IGNORECASE)
 _LABEL_TAIL_RE = re.compile(r"\s*\|\s*Labels:.*$", re.IGNORECASE)
 _STOP_TERMS = frozenset(
@@ -30,11 +34,19 @@ _STOP_TERMS = frozenset(
 
 
 def _extract_terms(text: str) -> list[str]:
-    return [
+    lowered = text.lower()
+    terms = [
         t.strip(".-_/'")
-        for t in _TERM_RE.findall(text.lower())
+        for t in _TERM_RE.findall(lowered)
         if len(t.strip(".-_/'")) >= 2 and t.strip(".-_/'") not in _STOP_TERMS
     ]
+    # Canonicalize numbered compound references (`phase 6` / `phase-6` / `issue #3` -> `phase-6`, `issue-3`)
+    # and weight them 2x so Phase 6 never collides with Phase 5.
+    for prefix, num in _COMPOUND_NUM_RE.findall(lowered):
+        canonical = f"{prefix}-{num}"
+        terms.append(canonical)
+        terms.append(canonical)
+    return terms
 
 
 def _est_tokens(text: str) -> int:

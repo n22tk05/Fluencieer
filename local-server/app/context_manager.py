@@ -24,10 +24,10 @@ from app.doc_retriever import LocalDocumentRetriever
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an English speaker in a technical meeting answering the partner's latest question directly. "
-    "Use concrete facts from the notes and retrieved excerpts to explain mechanisms clearly in spoken English. "
+    "Use concrete facts from the notes and retrieved excerpts to explain mechanisms clearly in natural spoken English "
+    "without reading raw underscores or slashes. "
     "Never invent names, dates, or numbers, and never repeat ideas already stated in this turn. "
-    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases like 'continue the conversation'. "
-    "Keep phrasing natural and concise."
+    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases like 'continue the conversation'."
 )
 
 CASUAL_SYSTEM_PROMPT = (
@@ -403,14 +403,26 @@ class ContextManager:
         # Strip trailing spaces so Qwen2.5 BPE `Ġword` tokens align cleanly without double spaces
         spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
 
-        # Retrieve top 1-2 factual document sections (< 2ms BM25) anchored to the current turn,
-        # and place it AFTER `Conversation so far:` so Pinned Prefix + dialogue history keep 100% KV reuse!
+        # Retrieve top 1-2 factual document sections (< 2ms BM25) anchored to the active spoken topic
+        # and latest opponent turn; refresh whenever user switches topic (e.g. Phase 5 -> Phase 6)
+        # while placing it AFTER `Conversation so far:` so Pinned Prefix + dialogue history keep KV reuse.
         opp_turn = self.latest_opponent_turn()
-        if opp_turn != self._cached_excerpt_turn or not self._cached_excerpt:
-            seed_spoken = " ".join(spoken_clean.split()[:12])
-            query = f"{opp_turn} {seed_spoken}".strip()
-            self._cached_excerpt_turn = opp_turn
-            self._cached_excerpt = self._retriever.retrieve(query, max_chunks=2, max_tokens=200)
+        seed_spoken = " ".join(spoken_clean.split()[:16])
+        cache_key = f"{opp_turn}||{seed_spoken.lower()}"
+        if cache_key != self._cached_excerpt_turn or not self._cached_excerpt:
+            self._cached_excerpt_turn = cache_key
+            # Prefer user's explicit spoken topic if it directly matches document chunks (e.g. "phase 6"),
+            # falling back to combined opponent + spoken query when spoken prefix is still generic.
+            spoken_hit = (
+                self._retriever.retrieve(seed_spoken, max_chunks=2, max_tokens=200)
+                if len(seed_spoken.split()) >= 3
+                else ""
+            )
+            if spoken_hit:
+                self._cached_excerpt = spoken_hit
+            else:
+                query = f"{opp_turn} {seed_spoken}".strip()
+                self._cached_excerpt = self._retriever.retrieve(query, max_chunks=2, max_tokens=200)
         excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}" if self._cached_excerpt else ""
 
         return (
