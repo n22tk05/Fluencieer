@@ -210,3 +210,55 @@ def test_phase_6_spoken_prefix_retrieves_phase_6_not_stale_phase_5() -> None:
     # User switches topic to Phase 6 without a new opponent turn -> MUST retrieve Phase 6, not stale Phase 5!
     prompt_p6 = cm.build_completion_prompt("I have pushed phase 6 on git and it")
     assert "60-minute Dual-Socket WSS" in prompt_p6
+
+
+def test_rag_strips_commit_title_noise_and_prioritizes_body_facts() -> None:
+    cm = ContextManager()
+    notes = (
+        "### #1 [open] feat(phase-5): add GitHub Issue/PR context fetcher for pre-meeting prep | Labels: enhancement\n"
+        "- Allow pasting a GitHub Issue/PR URL in the Side Panel prep screen.\n"
+        "- Fetch title, body, labels, and up to 5 recent comments once before the meeting via GitHub REST API.\n"
+    )
+    cm.ingest_document(notes)
+
+    prompt = cm.build_completion_prompt(
+        "Okay. So we have a talk about the issue we had with the GitHub context fetcher"
+    )
+    assert "feat(phase-5):" not in prompt
+    assert "[open]" not in prompt
+    assert "| Labels:" not in prompt
+    assert "Allow pasting a GitHub Issue/PR URL" in prompt
+    assert "GitHub REST API" in prompt
+
+    # UI badge for opponent card still preserves the raw #1 ticket identifier
+    hints = cm.retrieve_context_hints("Can you explain the GitHub context fetcher issue #1?")
+    assert len(hints) == 1
+    assert "#1" in hints[0]["label"]
+
+
+def test_generic_issue_opener_surfaces_newest_open_epic_not_oldest_issue_1() -> None:
+    cm = ContextManager()
+    notes = (
+        "GitHub Issues (n22tk05/Fluencieer) — 6 mục\n\n"
+        "### #6 [open] epic(m2): Fluencieer MVP Completion (Phase 5 & Phase 6) | Labels: enhancement\n"
+        "## Overview\n"
+        "Tracking issue for completing the remaining Milestone 2 deliverables for Fluencieer.\n"
+        "## Sub-issues\n"
+        "- [ ] #4 — soak test\n\n"
+        "### #5 [closed] docs(plan): sync plan.md | Labels: documentation\n"
+        "- Mark Phase 4 as Completed.\n\n"
+        "### #4 [open] perf(phase-6): run 60-minute Dual-Socket WSS & Google Meet soak test | Labels: enhancement\n"
+        "- Verify 60-minute continuous run with Make-Before-Break WSS rotation every 8:45.\n\n"
+        "### #1 [open] feat(phase-5): add GitHub Issue/PR context fetcher for pre-meeting prep | Labels: enhancement\n"
+        "- Allow pasting a GitHub Issue/PR URL in the Side Panel prep screen.\n"
+    )
+    cm.ingest_document(notes)
+
+    # Generic opener ("talk about the issue we have") must surface newest OPEN issues (#6, #4), NOT be hijacked by #1!
+    prompt_generic = cm.build_completion_prompt("Okay, so now we will talk about the issue we have")
+    assert "Milestone 2 deliverables" in prompt_generic
+    assert "60-minute continuous run" in prompt_generic
+
+    # Asking specifically about #1 or GitHub fetcher still retrieves #1 cleanly
+    prompt_oldest = cm.build_completion_prompt("Let me explain issue #1 about pasting a GitHub URL")
+    assert "Side Panel prep screen" in prompt_oldest
