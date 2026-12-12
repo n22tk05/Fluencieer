@@ -114,6 +114,7 @@ class FluencieerLocalServer:
         self.github_fetcher = GitHubContextFetcher(self.diagnostics)
         self.recorder = SessionRecorder()
         self._stt_started_for_session = False
+        self._in_live_session = False
         self._kv_dirty = False
         self._stt_start_task: asyncio.Task[bool] | None = None
         self.ws_server = LocalWebSocketServer(
@@ -181,6 +182,7 @@ class FluencieerLocalServer:
         self._user_mic_last_ts = 0.0
         self._user_stt_last_ts = 0.0
         self._stt_started_for_session = False
+        self._in_live_session = False
         self._turn_completed_by_lock = False
         self._offered_ending_ids.clear()
         self.aligner.reset_turn()
@@ -497,8 +499,8 @@ class FluencieerLocalServer:
         if msg_type == "github.fetch":
             url = str(payload.get("url") or "").strip()
             existing_notes = str(payload.get("existing_notes") or "").strip()
-            # FR-4 Egress Allowlist: GitHub REST fetch is strictly Pre-Meeting only
-            if self._stt_started_for_session or self.loopback.is_running:
+            # FR-4 Egress Allowlist: GitHub REST fetch is strictly Pre-Meeting / Setup only
+            if self._in_live_session:
                 await self.ws_server.send_json(
                     {
                         "type": "github.fetched",
@@ -636,6 +638,7 @@ class FluencieerLocalServer:
             return
 
         if msg_type == "stt.prewarm":
+            self._in_live_session = True
             if not self._stt_started_for_session:
                 self._launch_stt_start_background()
             self.opponent_stt.ensure_loaded_background()
@@ -651,6 +654,7 @@ class FluencieerLocalServer:
             return
 
         if msg_type == "loopback.stop":
+            self._in_live_session = False
             await self.loopback.stop()
             self.opponent_stt.suppress_current_utterance()
             return
@@ -791,6 +795,7 @@ class FluencieerLocalServer:
             return
 
         if msg_type == "session.reset":
+            self._in_live_session = False
             await self._cancel_pause_task()
             await self.stt.flush_turn_end()
             self.stt.reset_turn_snapshot(suppress_until_audio=True)
