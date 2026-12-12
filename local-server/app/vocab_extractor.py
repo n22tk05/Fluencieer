@@ -49,6 +49,14 @@ def extract_context_from_notes(
 
     t0 = time.perf_counter()
     cleaned = re.sub(r"[#*`>]+", " ", raw_text)
+    cleaned = re.sub(r"\|\s*Labels:[^\n]*", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[(?:open|closed|merged)\]", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\b(?:feat|fix|perf|docs|chore|refactor|test|epic)(?:\([^)]*\))?:",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     cleaned = re.sub(r"(?<!\w)_+|_+(?!\w)", " ", cleaned)
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned.splitlines() if ln.strip()]
     joined = " ".join(lines)

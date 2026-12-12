@@ -24,8 +24,8 @@ from app.doc_retriever import LocalDocumentRetriever
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an English speaker in a technical meeting answering the partner's latest question directly. "
-    "Use concrete facts from the notes and retrieved excerpts to explain mechanisms clearly in natural spoken English "
-    "without reading raw underscores or slashes. "
+    "Explain concrete details, causes, or actions from the context in natural spoken English — "
+    "never parrot ticket titles verbatim and never read raw underscores or slashes. "
     "Never invent names, dates, or numbers, and never repeat ideas already stated in this turn. "
     "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases like 'continue the conversation'."
 )
@@ -404,25 +404,26 @@ class ContextManager:
         spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
 
         # Retrieve top 1-2 factual document sections (< 2ms BM25) anchored to the active spoken topic
-        # and latest opponent turn; refresh whenever user switches topic (e.g. Phase 5 -> Phase 6)
-        # while placing it AFTER `Conversation so far:` so Pinned Prefix + dialogue history keep KV reuse.
+        # and latest opponent turn; key by sorted content terms so adding filler words never thrashes KV cache,
+        # while switching to a new topic (e.g. Phase 5 -> Phase 6) refreshes context immediately.
         opp_turn = self.latest_opponent_turn()
         seed_spoken = " ".join(spoken_clean.split()[:16])
-        cache_key = f"{opp_turn}||{seed_spoken.lower()}"
+        spoken_terms = sorted(set(re.findall(r"[a-z0-9]{3,}|(?:phase|issue|bug|pr)[\s\-_#]+\d+", seed_spoken.lower())))
+        cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
         if cache_key != self._cached_excerpt_turn or not self._cached_excerpt:
             self._cached_excerpt_turn = cache_key
-            # Prefer user's explicit spoken topic if it directly matches document chunks (e.g. "phase 6"),
-            # falling back to combined opponent + spoken query when spoken prefix is still generic.
             spoken_hit = (
                 self._retriever.retrieve(seed_spoken, max_chunks=2, max_tokens=200)
-                if len(seed_spoken.split()) >= 3
+                if len(spoken_terms) >= 2
                 else ""
             )
             if spoken_hit:
                 self._cached_excerpt = spoken_hit
             else:
                 query = f"{opp_turn} {seed_spoken}".strip()
-                self._cached_excerpt = self._retriever.retrieve(query, max_chunks=2, max_tokens=200)
+                candidate = self._retriever.retrieve(query, max_chunks=2, max_tokens=200)
+                if candidate:
+                    self._cached_excerpt = candidate
         excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}" if self._cached_excerpt else ""
 
         return (

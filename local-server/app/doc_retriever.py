@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 _HEADING_RE = re.compile(r"^(?:#{1,6}\s+.+|(?:\d+\.)+\s+[A-Z].+|[A-Z][A-Za-z0-9 /\-]{2,60}:)$")
+_ISSUE_HEADING_RE = re.compile(r"^#{1,6}\s+#\d+\b")
 _TERM_RE = re.compile(r"[a-z0-9][a-z0-9\-_/.']{1,30}")
 _COMPOUND_NUM_RE = re.compile(
     r"\b(phase|issue|bug|pr|ticket|sprint|step|tier|part|milestone|m)[\s\-_#]+(\d{1,4})\b",
@@ -20,6 +21,17 @@ _COMPOUND_NUM_RE = re.compile(
 )
 _REF_ID_RE = re.compile(r"(?:#|bug\s*#?|issue\s*#?|pr\s*#?|ticket\s*#?)(\d{1,6})\b", re.IGNORECASE)
 _LABEL_TAIL_RE = re.compile(r"\s*\|\s*Labels:.*$", re.IGNORECASE)
+_LLM_HEADING_NOISE_RE = re.compile(
+    r"^(?:#\d+\s*)?(?:\[(?:open|closed|merged)\]\s*)?(?:(?:feat|fix|perf|docs|chore|refactor|test|epic)(?:\([^)]*\))?:\s*)?",
+    re.IGNORECASE,
+)
+
+
+def _clean_heading_for_llm(heading: str) -> str:
+    """Strip GitHub issue numbers, states, conventional-commit prefixes, and label tails for natural LLM prose."""
+    cleaned = _LABEL_TAIL_RE.sub("", heading).strip()
+    cleaned = _LLM_HEADING_NOISE_RE.sub("", cleaned).strip(" :-")
+    return cleaned
 _STOP_TERMS = frozenset(
     {
         "the", "and", "for", "that", "this", "with", "from", "have", "will", "would",
@@ -29,6 +41,7 @@ _STOP_TERMS = frozenset(
         "here", "does", "done", "make", "need", "want", "please", "thanks", "hello",
         "okay", "yeah", "yes", "well", "like", "know", "think", "talk", "let", "lets",
         "our", "are", "was", "not", "can", "you", "all", "but", "how", "why", "who",
+        "issue", "issues", "ticket", "tickets", "task", "tasks", "item", "items",
     }
 )
 
@@ -99,6 +112,7 @@ class DocumentChunk:
     token_count: int
     term_freq: Counter[str] = field(default_factory=Counter)
     doc_len: int = 0
+    is_closed: bool = False
 
     @property
     def heading(self) -> str:
@@ -110,10 +124,14 @@ class DocumentChunk:
 
     @property
     def formatted(self) -> str:
-        h = self.heading.strip()
-        b = self.body.strip()
+        """Format chunk for LLM prompt as clean spoken-friendly facts (never raw commit/issue title syntax)."""
+        b = re.sub(r"\s+", " ", self.body).strip()
+        h = _clean_heading_for_llm(self.heading)
+        if b and len(b.split()) >= 8:
+            # Put topic label cleanly without raw `[#1 [open] feat(...):]` so 1.5B LLM won't parrot titles
+            return f"Topic ({h}): {b}" if h else b
         if h and b:
-            return f"[{h}] {b}"
+            return f"{h}: {b}"
         return b or h
 
     def zero_fill(self) -> None:
@@ -151,17 +169,29 @@ class LocalDocumentRetriever:
         cur_heading = ""
         cur_lines: list[str] = []
 
-        for raw_line in raw_text.splitlines():
-            line = re.sub(r"\s+", " ", raw_line).strip()
-            if not line:
-                continue
-            if _HEADING_RE.match(line):
+        raw_lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_text.splitlines()]
+        non_empty = [ln for ln in raw_lines if ln]
+        # In a GitHub Issues list (`### #6 [open] ...`), nested `## Overview` / `## Sub-issues`
+        # inside an issue body must stay attached to that issue rather than splitting it apart!
+        is_issue_list = any(_ISSUE_HEADING_RE.match(ln) for ln in non_empty)
+
+        for line in non_empty:
+            is_heading = (
+                bool(_ISSUE_HEADING_RE.match(line))
+                if is_issue_list
+                else bool(_HEADING_RE.match(line))
+            )
+            if is_heading:
                 if cur_lines:
                     sections.append((cur_heading, cur_lines))
                     cur_lines = []
                 cur_heading = re.sub(r"^#{1,6}\s*", "", line).strip(" :")
             else:
-                cleaned = re.sub(r"^[\-\*\u2022]+\s*", "", line).strip()
+                if is_issue_list and not cur_heading:
+                    # Skip top-level banner line like "GitHub Issues (owner/repo) — 6 mục"
+                    continue
+                cleaned = re.sub(r"^#{1,6}\s*", "", line)
+                cleaned = re.sub(r"^[\-\*\u2022]+\s*", "", cleaned).strip()
                 if cleaned:
                     cur_lines.append(cleaned)
 
@@ -208,6 +238,7 @@ class LocalDocumentRetriever:
             token_count=_est_tokens(f"[{h_clean}] {b_clean}" if h_clean else b_clean),
             term_freq=tf,
             doc_len=sum(tf.values()),
+            is_closed="[closed]" in h_clean.lower(),
         )
         self._chunks.append(chunk)
         for term in tf:
@@ -225,8 +256,22 @@ class LocalDocumentRetriever:
             return ""
 
         q_terms = _extract_terms(query)
-        if not q_terms:
-            return ""
+        q_refs = set(_REF_ID_RE.findall(query))
+        if not q_terms and not q_refs:
+            # Generic opener (e.g. "talk about the issue we have") -> surface newest OPEN items first
+            open_first = [c for c in self._chunks if not c.is_closed] or self._chunks
+            chosen_fb: list[str] = []
+            used_fb = 0
+            for chunk in open_first:
+                formatted = chunk.formatted
+                toks = _est_tokens(formatted)
+                if chosen_fb and used_fb + toks > max_tokens:
+                    continue
+                chosen_fb.append(formatted)
+                used_fb += toks
+                if len(chosen_fb) >= max_chunks:
+                    break
+            return "\n".join(chosen_fb)
 
         n_docs = len(self._chunks)
         k1 = 1.2
@@ -243,11 +288,30 @@ class LocalDocumentRetriever:
                 idf = math.log(((n_docs - df + 0.5) / (df + 0.5)) + 1.0)
                 denom = tf + k1 * (1.0 - b + b * (chunk.doc_len / self._avg_len))
                 score += idf * ((tf * (k1 + 1.0)) / max(denom, 1e-6))
+            explicit_ref = bool(q_refs and chunk.heading and (q_refs & set(_REF_ID_RE.findall(chunk.heading))))
+            if explicit_ref:
+                score += 3.0
             if score > 0.0:
+                # Slightly deprioritize already-closed issues unless explicitly referenced by #number
+                if chunk.is_closed and not explicit_ref:
+                    score *= 0.78
                 scored.append((score, idx, chunk))
 
         if not scored:
-            return ""
+            # Fallback to newest OPEN items instead of empty context on generic openers
+            open_first = [c for c in self._chunks if not c.is_closed] or self._chunks
+            chosen_fb = []
+            used_fb = 0
+            for chunk in open_first:
+                formatted = chunk.formatted
+                toks = _est_tokens(formatted)
+                if chosen_fb and used_fb + toks > max_tokens:
+                    continue
+                chosen_fb.append(formatted)
+                used_fb += toks
+                if len(chosen_fb) >= max_chunks:
+                    break
+            return "\n".join(chosen_fb)
 
         scored.sort(key=lambda item: (-item[0], item[1]))
         chosen: list[str] = []
