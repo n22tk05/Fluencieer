@@ -81,8 +81,12 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
     # Reject any branch containing dialogue speaker labels (`Me:`, `Partner:`, etc.) anywhere
     if re.search(r"\b(?:me|partner|user|opponent|assistant|speaker)\s*:", text, re.IGNORECASE):
         return ""
-    # Reject meta-prompt leakage (e.g. "Let's continue the conversation smoothly")
-    if re.search(r"\bcontinue\s+the\s+(?:conversation|meeting)\b", text, re.IGNORECASE):
+    # Reject meta-prompt / chatbot-assistant leakage
+    if re.search(
+        r"\b(?:continue\s+the\s+(?:conversation|meeting)|how\s+(?:can|may)\s+i\s+(?:assist|help)\s+you)\b",
+        text,
+        re.IGNORECASE,
+    ):
         return ""
     # Strip raw Markdown backticks / bold markers so spoken teleprompter stays clean
     text = text.replace("`", "").replace("**", "").strip()

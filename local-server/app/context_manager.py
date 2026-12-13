@@ -159,6 +159,7 @@ class ContextManager:
         self._vocab_buf = bytearray()
         self._turns: list[DialogueTurn] = []
         self._active_user_buf = bytearray()
+        self._pinned_full_doc_buf = bytearray()
         self._promoted_sentence_keys: set[str] = set()
         self._retriever = LocalDocumentRetriever()
         self._cached_excerpt_turn: str = ""
@@ -196,8 +197,17 @@ class ContextManager:
         self._version += 1
 
     def ingest_document(self, raw_notes: str) -> int:
-        """Index full meeting notes into local RAM Micro-RAG chunks (< 5ms, FR-15 zero-filled on wipe)."""
+        """Index full meeting notes into Hybrid Semantic+BM25 RAM chunks (< 50ms, FR-15 zero-filled on wipe).
+
+        Tier-1 Optimization: if the full cleaned document fits in <= 650 tokens (e.g. 5-10 GitHub Issues
+        or a 1-page sprint brief), pin ALL of it directly inside Pinned Prefix for 0% retrieval miss and
+        100% KV-cache reuse across the entire meeting.
+        """
         count = self._retriever.ingest(raw_notes)
+        self._zero_buf(self._pinned_full_doc_buf)
+        pinned_full = self._retriever.format_all_clean(max_tokens=650)
+        if pinned_full:
+            self._pinned_full_doc_buf.extend(pinned_full.encode("utf-8"))
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
         self._version += 1
@@ -357,11 +367,13 @@ class ContextManager:
         return evicted_turns
 
     def build_pinned_prefix(self) -> str:
-        """Construct the stable Pinned Prefix (system -> summary -> vocab)."""
+        """Construct the stable Pinned Prefix (system -> full small doc OR summary -> vocab)."""
+        pinned_doc = self._pinned_full_doc_buf.decode("utf-8", errors="replace").strip()
         summary = self._summary_buf.decode("utf-8", errors="replace").strip()
         vocab = self._vocab_buf.decode("utf-8", errors="replace").strip()
         if (
             not self._custom_system_prompt
+            and not pinned_doc
             and not summary
             and not vocab
             and self._retriever.chunk_count == 0
@@ -370,7 +382,9 @@ class ContextManager:
         else:
             system_text = self._system_buf.decode("utf-8", errors="replace")
         parts: list[str] = [system_text]
-        if summary:
+        if pinned_doc:
+            parts.append(f"Meeting Context:\n{pinned_doc}")
+        elif summary:
             parts.append(f"Meeting Notes: {summary}")
         if vocab:
             parts.append(f"Key Terms: {vocab}")
@@ -403,28 +417,33 @@ class ContextManager:
         # Strip trailing spaces so Qwen2.5 BPE `Ġword` tokens align cleanly without double spaces
         spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
 
-        # Retrieve top 1-2 factual document sections (< 2ms BM25) anchored to the active spoken topic
-        # and latest opponent turn; key by sorted content terms so adding filler words never thrashes KV cache,
-        # while switching to a new topic (e.g. Phase 5 -> Phase 6) refreshes context immediately.
-        opp_turn = self.latest_opponent_turn()
-        seed_spoken = " ".join(spoken_clean.split()[:16])
-        spoken_terms = sorted(set(re.findall(r"[a-z0-9]{3,}|(?:phase|issue|bug|pr)[\s\-_#]+\d+", seed_spoken.lower())))
-        cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
-        if cache_key != self._cached_excerpt_turn or not self._cached_excerpt:
-            self._cached_excerpt_turn = cache_key
-            spoken_hit = (
-                self._retriever.retrieve(seed_spoken, max_chunks=2, max_tokens=200)
-                if len(spoken_terms) >= 2
-                else ""
+        # Tier 1: If the full cleaned document (<= 650 tokens) is already pinned in Pinned Prefix,
+        # skip dynamic mid-prompt RAG swapping to preserve 100% KV-cache reuse (~140-180ms) and 0% miss.
+        # Tier 2: For long documents (> 650 tokens), retrieve top 1-3 semantic+BM25 chunks.
+        excerpt_block = ""
+        if not self._pinned_full_doc_buf and self._retriever.chunk_count > 0:
+            opp_turn = self.latest_opponent_turn()
+            seed_spoken = " ".join(spoken_clean.split()[:16])
+            spoken_terms = sorted(
+                set(re.findall(r"[a-z0-9]{3,}|(?:phase|issue|bug|pr)[\s\-_#]+\d+", seed_spoken.lower()))
             )
-            if spoken_hit:
-                self._cached_excerpt = spoken_hit
-            else:
-                query = f"{opp_turn} {seed_spoken}".strip()
-                candidate = self._retriever.retrieve(query, max_chunks=2, max_tokens=200)
-                if candidate:
-                    self._cached_excerpt = candidate
-        excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}" if self._cached_excerpt else ""
+            cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
+            if cache_key != self._cached_excerpt_turn or not self._cached_excerpt:
+                self._cached_excerpt_turn = cache_key
+                spoken_hit = (
+                    self._retriever.retrieve(seed_spoken, max_chunks=3, max_tokens=260)
+                    if len(spoken_terms) >= 2
+                    else ""
+                )
+                if spoken_hit:
+                    self._cached_excerpt = spoken_hit
+                else:
+                    query = f"{opp_turn} {seed_spoken}".strip()
+                    candidate = self._retriever.retrieve(query, max_chunks=3, max_tokens=260)
+                    if candidate:
+                        self._cached_excerpt = candidate
+            if self._cached_excerpt:
+                excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}"
 
         return (
             f"<|im_start|>system\n{pinned}<|im_end|>\n"
@@ -439,6 +458,7 @@ class ContextManager:
         self._zero_buf(self._summary_buf)
         self._zero_buf(self._vocab_buf)
         self._zero_buf(self._active_user_buf)
+        self._zero_buf(self._pinned_full_doc_buf)
         self._vocab_terms.clear()
         self._promoted_sentence_keys.clear()
         self._retriever.wipe()

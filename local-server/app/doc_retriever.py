@@ -12,6 +12,10 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+import numpy as np
+
+from app.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
+
 _HEADING_RE = re.compile(r"^(?:#{1,6}\s+.+|(?:\d+\.)+\s+[A-Z].+|[A-Z][A-Za-z0-9 /\-]{2,60}:)$")
 _ISSUE_HEADING_RE = re.compile(r"^#{1,6}\s+#\d+\b")
 _TERM_RE = re.compile(r"[a-z0-9][a-z0-9\-_/.']{1,30}")
@@ -25,6 +29,20 @@ _LLM_HEADING_NOISE_RE = re.compile(
     r"^(?:#\d+\s*)?(?:\[(?:open|closed|merged)\]\s*)?(?:(?:feat|fix|perf|docs|chore|refactor|test|epic)(?:\([^)]*\))?:\s*)?",
     re.IGNORECASE,
 )
+
+
+_EPIC_RE = re.compile(
+    r"\bepic\b|\btracking issue\b|sub-issues|\[\s*[x ]\s*\]\s*#\d+",
+    re.IGNORECASE,
+)
+
+
+def _is_epic_chunk(heading: str, body: str) -> bool:
+    """Return True if a chunk is a meta-tracking Epic/checklist rather than concrete technical work."""
+    h_low = heading.lower()
+    if "epic(" in h_low or h_low.startswith("epic:") or " epic " in f" {h_low} ":
+        return True
+    return len(_EPIC_RE.findall(body)) >= 2
 
 
 def _clean_heading_for_llm(heading: str) -> str:
@@ -113,6 +131,7 @@ class DocumentChunk:
     term_freq: Counter[str] = field(default_factory=Counter)
     doc_len: int = 0
     is_closed: bool = False
+    is_epic: bool = False
 
     @property
     def heading(self) -> str:
@@ -147,17 +166,43 @@ class DocumentChunk:
 
 
 class LocalDocumentRetriever:
-    """In-memory BM25 retriever over section-aware meeting document chunks (< 2ms query)."""
+    """In-memory Hybrid Semantic (CPU ONNX) + BM25 retriever over meeting document chunks."""
 
-    def __init__(self, *, max_chunk_tokens: int = 115) -> None:
+    def __init__(
+        self,
+        *,
+        max_chunk_tokens: int = 115,
+        embedder: EmbedderProtocol | None = None,
+    ) -> None:
         self._max_chunk_tokens = max_chunk_tokens
         self._chunks: list[DocumentChunk] = []
         self._df: Counter[str] = Counter()
         self._avg_len: float = 1.0
+        self._embedder: EmbedderProtocol = embedder or LocalSemanticEmbedder()
+        self._embeddings: np.ndarray | None = None
 
     @property
     def chunk_count(self) -> int:
         return len(self._chunks)
+
+    @property
+    def total_tokens(self) -> int:
+        return sum(c.token_count for c in self._chunks)
+
+    def format_all_clean(self, *, max_tokens: int = 650) -> str | None:
+        """If the full cleaned document fits within `max_tokens`, return ALL of it for Pinned Prefix."""
+        if not self._chunks:
+            return None
+        # Order: concrete open tasks first, then epics, then closed items
+        ordered = sorted(
+            self._chunks,
+            key=lambda c: (1 if c.is_closed else 0, 1 if c.is_epic else 0),
+        )
+        lines = [c.formatted for c in ordered if c.formatted]
+        joined = "\n".join(lines)
+        if _est_tokens(joined) <= max_tokens:
+            return joined
+        return None
 
     def ingest(self, raw_text: str) -> int:
         """Split `raw_text` into section-aware factual chunks and build local BM25 index."""
@@ -217,6 +262,11 @@ class LocalDocumentRetriever:
             self._avg_len = max(
                 1.0, sum(c.doc_len for c in self._chunks) / float(len(self._chunks))
             )
+            # Build local CPU ONNX semantic embeddings once during pre-meeting prep (~30ms)
+            embed_inputs = [c.formatted for c in self._chunks]
+            mat = self._embedder.embed_texts(embed_inputs)
+            if mat is not None and mat.shape[0] == len(self._chunks):
+                self._embeddings = mat
         return len(self._chunks)
 
     def _add_chunk(self, heading: str, body: str) -> None:
@@ -239,79 +289,111 @@ class LocalDocumentRetriever:
             term_freq=tf,
             doc_len=sum(tf.values()),
             is_closed="[closed]" in h_clean.lower(),
+            is_epic=_is_epic_chunk(h_clean, b_clean),
         )
         self._chunks.append(chunk)
         for term in tf:
             self._df[term] += 1
 
-    def retrieve(
-        self,
-        query: str,
-        *,
-        max_chunks: int = 2,
-        max_tokens: int = 210,
-    ) -> str:
-        """Retrieve top 1-2 factual document chunks matching `query` in < 2ms (BM25)."""
-        if not self._chunks or not query or not query.strip():
-            return ""
+    def _fallback_newest_open(self, max_chunks: int, max_tokens: int) -> str:
+        """Return newest OPEN chunks (or all chunks if all closed) for generic openers."""
+        open_first = [c for c in self._chunks if not c.is_closed] or self._chunks
+        chosen: list[str] = []
+        used = 0
+        for chunk in open_first:
+            formatted = chunk.formatted
+            toks = _est_tokens(formatted)
+            if chosen and used + toks > max_tokens:
+                continue
+            chosen.append(formatted)
+            used += toks
+            if len(chosen) >= max_chunks:
+                break
+        return "\n".join(chosen)
 
-        q_terms = _extract_terms(query)
-        q_refs = set(_REF_ID_RE.findall(query))
-        if not q_terms and not q_refs:
-            # Generic opener (e.g. "talk about the issue we have") -> surface newest OPEN items first
-            open_first = [c for c in self._chunks if not c.is_closed] or self._chunks
-            chosen_fb: list[str] = []
-            used_fb = 0
-            for chunk in open_first:
-                formatted = chunk.formatted
-                toks = _est_tokens(formatted)
-                if chosen_fb and used_fb + toks > max_tokens:
-                    continue
-                chosen_fb.append(formatted)
-                used_fb += toks
-                if len(chosen_fb) >= max_chunks:
-                    break
-            return "\n".join(chosen_fb)
+    def _semantic_scores(self, query: str) -> list[float] | None:
+        """Compute L2-normalized cosine similarity against all indexed chunks (< 15ms CPU)."""
+        if self._embeddings is None or len(self._chunks) == 0:
+            return None
+        q_vec = self._embedder.embed_query(query)
+        if q_vec is None or q_vec.shape[0] != self._embeddings.shape[1]:
+            return None
+        sims = self._embeddings @ q_vec
+        return [float(x) for x in sims]
 
+    def _bm25_scores(self, q_terms: set[str]) -> tuple[list[float], list[int]]:
         n_docs = len(self._chunks)
         k1 = 1.2
         b = 0.5
-        scored: list[tuple[float, int, DocumentChunk]] = []
-
-        for idx, chunk in enumerate(self._chunks):
+        scores: list[float] = []
+        matched_counts: list[int] = []
+        for chunk in self._chunks:
             score = 0.0
-            for term in set(q_terms):
+            hits = 0
+            for term in q_terms:
                 tf = chunk.term_freq.get(term, 0)
                 if tf == 0:
                     continue
+                hits += 1
                 df = self._df.get(term, 0)
                 idf = math.log(((n_docs - df + 0.5) / (df + 0.5)) + 1.0)
                 denom = tf + k1 * (1.0 - b + b * (chunk.doc_len / self._avg_len))
                 score += idf * ((tf * (k1 + 1.0)) / max(denom, 1e-6))
-            explicit_ref = bool(q_refs and chunk.heading and (q_refs & set(_REF_ID_RE.findall(chunk.heading))))
-            if explicit_ref:
-                score += 3.0
+            scores.append(score)
+            matched_counts.append(hits)
+        return scores, matched_counts
+
+    def retrieve(
+        self,
+        query: str,
+        *,
+        max_chunks: int = 3,
+        max_tokens: int = 260,
+    ) -> str:
+        """Retrieve top 1-3 factual document chunks via Hybrid Semantic (ONNX) + BM25."""
+        if not self._chunks or not query or not query.strip():
+            return ""
+
+        q_terms = set(_extract_terms(query))
+        q_refs = set(_REF_ID_RE.findall(query))
+        sem_scores = self._semantic_scores(query)
+        if not q_terms and not q_refs and sem_scores is None:
+            return self._fallback_newest_open(max_chunks, max_tokens)
+
+        bm25_raw, _ = self._bm25_scores(q_terms)
+        max_bm25 = max(bm25_raw) if bm25_raw else 0.0
+        q_low = query.lower()
+        wants_epic = any(w in q_low for w in ("epic", "milestone", "overview", "roadmap"))
+
+        scored: list[tuple[float, int, DocumentChunk]] = []
+        for idx, chunk in enumerate(self._chunks):
+            explicit_ref = bool(
+                q_refs and chunk.heading and (q_refs & set(_REF_ID_RE.findall(chunk.heading)))
+            )
+            bm_val = bm25_raw[idx]
+            if sem_scores is not None:
+                sem_val = max(0.0, sem_scores[idx])
+                norm_bm = (bm_val / max_bm25) if max_bm25 > 1e-6 else 0.0
+                # Hybrid score: 70% semantic understanding + 30% exact lexical/BM25 match
+                score = (0.70 * sem_val) + (0.30 * norm_bm)
+                if explicit_ref:
+                    score += 0.65
+                # Ignore weak semantic background noise when there is zero lexical overlap
+                if sem_val < 0.42 and bm_val == 0.0 and not explicit_ref:
+                    score = 0.0
+            else:
+                score = bm_val + (3.0 if explicit_ref else 0.0)
+
             if score > 0.0:
-                # Slightly deprioritize already-closed issues unless explicitly referenced by #number
+                # Prefer concrete technical issues over meta-Epic wrappers unless user asks for Epic
+                if chunk.is_epic and not wants_epic and not explicit_ref:
+                    score *= 0.48
                 if chunk.is_closed and not explicit_ref:
                     score *= 0.78
                 scored.append((score, idx, chunk))
 
         if not scored:
-            # Fallback to newest OPEN items instead of empty context on generic openers
-            open_first = [c for c in self._chunks if not c.is_closed] or self._chunks
-            chosen_fb = []
-            used_fb = 0
-            for chunk in open_first:
-                formatted = chunk.formatted
-                toks = _est_tokens(formatted)
-                if chosen_fb and used_fb + toks > max_tokens:
-                    continue
-                chosen_fb.append(formatted)
-                used_fb += toks
-                if len(chosen_fb) >= max_chunks:
-                    break
-            return "\n".join(chosen_fb)
+            return self._fallback_newest_open(max_chunks, max_tokens)
 
         scored.sort(key=lambda item: (-item[0], item[1]))
         chosen: list[str] = []
@@ -335,50 +417,52 @@ class LocalDocumentRetriever:
         max_hints: int = 2,
         min_score: float = 0.65,
     ) -> list[ContextHint]:
-        """Return 1-2 compact context tags matching an opponent's utterance (< 2ms BM25)."""
+        """Return 1-2 compact context tags matching an opponent's utterance (Hybrid Semantic + BM25)."""
         if not self._chunks or not query or not query.strip():
             return []
 
         q_terms = set(_extract_terms(query))
         q_refs = set(_REF_ID_RE.findall(query))
-        if not q_terms and not q_refs:
+        sem_scores = self._semantic_scores(query)
+        if not q_terms and not q_refs and sem_scores is None:
             return []
 
         n_docs = len(self._chunks)
-        k1 = 1.2
-        b = 0.5
+        bm25_raw, matched_counts = self._bm25_scores(q_terms)
+        max_bm25 = max(bm25_raw) if bm25_raw else 0.0
         effective_min = min_score if n_docs > 2 else min(min_score, 0.45)
         scored: list[tuple[float, int, DocumentChunk]] = []
 
         for idx, chunk in enumerate(self._chunks):
-            score = 0.0
-            matched_terms = 0
-            for term in q_terms:
-                tf = chunk.term_freq.get(term, 0)
-                if tf == 0:
-                    continue
-                matched_terms += 1
-                df = self._df.get(term, 0)
-                idf = math.log(((n_docs - df + 0.5) / (df + 0.5)) + 1.0)
-                denom = tf + k1 * (1.0 - b + b * (chunk.doc_len / self._avg_len))
-                score += idf * ((tf * (k1 + 1.0)) / max(denom, 1e-6))
-
-            # Strong boost when opponent mentions an explicit issue/bug number present in chunk heading
-            ref_matched = False
-            if q_refs and chunk.heading:
-                h_refs = set(_REF_ID_RE.findall(chunk.heading))
-                if q_refs & h_refs:
-                    score += 3.0
-                    matched_terms += 1
-                    ref_matched = True
-
-            # Precision gate: require >=2 matched terms, an explicit #ref match, or a strong single high-IDF term
-            passes_gate = (
-                ref_matched
-                or (matched_terms >= 2 and score >= effective_min)
-                or (matched_terms == 1 and score >= 1.1)
+            bm_val = bm25_raw[idx]
+            matched_terms = matched_counts[idx]
+            ref_matched = bool(
+                q_refs and chunk.heading and (q_refs & set(_REF_ID_RE.findall(chunk.heading)))
             )
+            if ref_matched:
+                matched_terms += 1
+
+            if sem_scores is not None:
+                sem_val = max(0.0, sem_scores[idx])
+                norm_bm = (bm_val / max_bm25) if max_bm25 > 1e-6 else 0.0
+                score = (0.70 * sem_val) + (0.30 * norm_bm) + (0.65 if ref_matched else 0.0)
+                passes_gate = (
+                    ref_matched
+                    or sem_val >= 0.56
+                    or (sem_val >= 0.45 and matched_terms >= 1)
+                    or (matched_terms >= 2 and bm_val >= effective_min)
+                )
+            else:
+                score = bm_val + (3.0 if ref_matched else 0.0)
+                passes_gate = (
+                    ref_matched
+                    or (matched_terms >= 2 and score >= effective_min)
+                    or (matched_terms == 1 and score >= 1.1)
+                )
+
             if passes_gate:
+                if chunk.is_epic and not ref_matched:
+                    score *= 0.55
                 scored.append((score, idx, chunk))
 
         if not scored:
@@ -407,9 +491,12 @@ class LocalDocumentRetriever:
         return hints
 
     def wipe(self) -> None:
-        """FR-15 zero-retention wipe: overwrite all chunk bytearrays with 0x00."""
+        """FR-15 zero-retention wipe: overwrite all chunk bytearrays & embedding vectors with 0x00."""
         for chunk in self._chunks:
             chunk.zero_fill()
         self._chunks.clear()
         self._df.clear()
         self._avg_len = 1.0
+        if self._embeddings is not None:
+            self._embeddings.fill(0.0)
+            self._embeddings = None
