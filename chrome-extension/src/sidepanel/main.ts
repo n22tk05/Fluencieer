@@ -10,19 +10,21 @@
 
 import type { BranchOption, ExtensionMsg, WsServerMsg } from "../shared/protocol";
 import { AudioPipeline } from "./audio-pipeline";
+import { ConversationHistoryTracker, DEFAULT_OPPONENT_PLACEHOLDER } from "./history";
+import { PrepControls } from "./prep-controls";
 import { SidePanelRenderer } from "./renderer";
 import {
   combineScriptNoDup,
   hasReadFullBranch,
   isEndingBranchText,
   isProgressiveRevision,
-  normWords,
 } from "./script-utils";
 import { StateStore } from "./state-store";
 import { LocalWsClient } from "./ws-client";
 
 const store = new StateStore();
 const renderer = new SidePanelRenderer();
+const historyTracker = new ConversationHistoryTracker(store);
 
 let lastSyncedBranchesVisible = false;
 let requestCounter = 0;
@@ -31,10 +33,7 @@ let bufferedBranches: BranchOption[] = [];
 let bufferedMode = "";
 let lastTriggeredPrefix: string | null = null;
 let emptyPrefixTriggeredForTurn = false;
-let lastRecordedOpponentKey = "";
-let opponentCaptionDirty = false;
 let lockedBranchConsumed = false;
-let isFetchingGithub = false;
 let offScriptDimTimer: number | null = null;
 let branchHoldTimer: number | null = null;
 let sttPauseFallbackTimer: number | null = null;
@@ -46,46 +45,6 @@ const OFF_SCRIPT_DEBOUNCE_MS = 240; // FR-12: 200-300ms UI stabilizer before sof
 const BRANCH_HOLD_MS = 12000; // Keep continuous monologue script & branches steady for 12s of silence
 const STT_PAUSE_FALLBACK_MS = 1150; // Trigger branches if STT has no new words for 1.15s (immune to mic hiss/fan)
 const STT_DEGRADED_GRACE_MS = 4000; // Hide transient 1.5s Gemini 1008 idle reconnects from flashing red banner
-const MAX_HISTORY_TURNS = 40;
-const DEFAULT_OPPONENT_PLACEHOLDER = "Đang lắng nghe đối phương qua Whisper (Local)...";
-
-function appendConversationTurn(role: "opponent" | "user", speaker: string, text: string): void {
-  const cleaned = text.trim();
-  if (!cleaned || cleaned === DEFAULT_OPPONENT_PLACEHOLDER) return;
-  const cleanSpeaker = speaker.trim() || (role === "user" ? "Bạn" : "Đối phương");
-  const normKey = `${cleanSpeaker.toLowerCase()}::${normWords(cleaned).join(" ")}`;
-
-  // Never re-insert an opponent caption that was already recorded (even after a `Bạn:` turn!)
-  if (role === "opponent") {
-    if (normKey === lastRecordedOpponentKey) {
-      opponentCaptionDirty = false;
-      return;
-    }
-    lastRecordedOpponentKey = normKey;
-    opponentCaptionDirty = false;
-  }
-
-  const prev = store.snapshot.conversationHistory;
-  const last = prev[prev.length - 1];
-
-  if (last && last.role === role && last.speaker.toLowerCase() === cleanSpeaker.toLowerCase()) {
-    if (last.text.toLowerCase() === cleaned.toLowerCase()) {
-      return;
-    }
-    // Same speaker revising/extending the same live Meet CC sentence -> update in-place (no duplicate rows!)
-    if (isProgressiveRevision(last.text, cleaned)) {
-      const updated = [...prev.slice(0, -1), { ...last, text: cleaned, ts: Date.now() }];
-      store.patch({ conversationHistory: updated });
-      return;
-    }
-  }
-
-  const next = [...prev, { role, speaker: cleanSpeaker, text: cleaned, ts: Date.now() }];
-  if (next.length > MAX_HISTORY_TURNS) {
-    next.splice(0, next.length - MAX_HISTORY_TURNS);
-  }
-  store.patch({ conversationHistory: next });
-}
 
 function clearOffScriptTimer(): void {
   if (offScriptDimTimer !== null) {
@@ -171,7 +130,7 @@ function finalizeTurnToListening(): void {
   lockedCanonicalScript = "";
   lockedBranchConsumed = false;
   if (finalText) {
-    appendConversationTurn("user", "Bạn", finalText);
+    historyTracker.appendTurn("user", "Bạn", finalText);
   }
   wsClient.sendJson({
     type: "turn.end",
@@ -261,15 +220,8 @@ const wsClient = new LocalWsClient({
       wsStatus: status,
       wsStatusMessage: reason ?? defaultMsg[status],
     });
-    if (status !== "connected" && isFetchingGithub) {
-      isFetchingGithub = false;
-      btnFetchGithub.disabled = false;
-      btnFetchGithub.textContent = "Tải GitHub";
-      showGithubStatus(
-        "err",
-        "Mất kết nối Local Server khi đang tải GitHub — thử lại hoặc bấm Dán thủ công.",
-        true
-      );
+    if (status !== "connected") {
+      prepControls.handleWsDisconnected();
     }
   },
   onMessage(msg: WsServerMsg) {
@@ -288,8 +240,8 @@ const audioPipeline = new AudioPipeline({
       .catch(() => {});
     // Snapshot the latest unrecorded opponent caption into scrollable history right as user starts speaking
     const s = store.snapshot;
-    if (opponentCaptionDirty && s.opponentEn && s.opponentEn !== DEFAULT_OPPONENT_PLACEHOLDER) {
-      appendConversationTurn("opponent", s.opponentSpeaker, s.opponentEn);
+    if (historyTracker.isOpponentDirty && s.opponentEn && s.opponentEn !== DEFAULT_OPPONENT_PLACEHOLDER) {
+      historyTracker.appendTurn("opponent", s.opponentSpeaker, s.opponentEn);
     }
     tier2Revealed = false;
     bufferedBranches = [];
@@ -703,7 +655,7 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "opponent.caption") {
     emptyPrefixTriggeredForTurn = false;
-    opponentCaptionDirty = true;
+    historyTracker.markOpponentDirty();
     if (store.snapshot.livePhase !== "listening" && !audioPipeline.isActivelySpeaking) {
       finalizeTurnToListening();
     }
@@ -723,7 +675,7 @@ function handleServerMessage(msg: WsServerMsg): void {
     if (msg.payload.is_final) {
       const topHint = hints[0];
       const hintSuffix = topHint ? ` (${topHint.label})` : "";
-      appendConversationTurn("opponent", speakerLabel, `${msg.payload.text}${hintSuffix}`);
+      historyTracker.appendTurn("opponent", speakerLabel, `${msg.payload.text}${hintSuffix}`);
     }
     return;
   }
@@ -747,40 +699,7 @@ function handleServerMessage(msg: WsServerMsg): void {
   }
 
   if (msg.type === "github.fetched") {
-    isFetchingGithub = false;
-    btnFetchGithub.disabled = false;
-    btnFetchGithub.textContent = "Tải GitHub";
-    const p = msg.payload;
-    if (p.ok && typeof p.notes === "string") {
-      inputNotesText.value = p.notes;
-      inputGithubUrl.value = "";
-      store.patch({
-        notesText: p.notes,
-        ...(Array.isArray(p.vocab) ? { vocabTerms: p.vocab } : {}),
-      });
-      const vocabCount = p.vocab_count ?? 0;
-      if (p.kind === "issues_list" || p.kind === "pulls_list") {
-        const count = p.issue_count ?? 0;
-        const label = p.kind === "pulls_list" ? "PR" : "Issue";
-        showGithubStatus("ok", `Đã tải ${count} ${label} · ${vocabCount} từ vựng.`, false);
-      } else {
-        const kindLabel = p.kind === "pr" ? "PR" : "Issue";
-        const labelNum = p.number ? `${kindLabel} #${p.number}` : "GitHub";
-        const comments = p.comment_count ?? 0;
-        const subSuffix = (p.issue_count ?? 1) > 1 ? ` · ${(p.issue_count ?? 1) - 1} sub-issue` : "";
-        showGithubStatus(
-          "ok",
-          `Đã tải ${labelNum} (${comments} bình luận${subSuffix} · ${vocabCount} từ vựng).`,
-          false
-        );
-      }
-    } else {
-      showGithubStatus(
-        "err",
-        p.message_vi || "Không thể tải GitHub Issue/PR. Bấm Dán thủ công để nhập trực tiếp.",
-        Boolean(p.fallback_paste ?? true)
-      );
-    }
+    prepControls.handleGithubFetched(msg.payload);
     return;
   }
 }
@@ -858,22 +777,7 @@ const btnToggleLoopback = document.getElementById("btn-toggle-loopback") as HTML
 const btnToggleVi = document.getElementById("btn-toggle-vi") as HTMLButtonElement;
 const btnRebind = document.getElementById("btn-rebind") as HTMLButtonElement;
 const btnMicPill = document.getElementById("btn-mic-pill") as HTMLButtonElement;
-const inputNotesFile = document.getElementById("input-notes-file") as HTMLInputElement;
-const inputNotesText = document.getElementById("input-notes-text") as HTMLTextAreaElement;
-const btnApplyNotes = document.getElementById("btn-apply-notes") as HTMLButtonElement;
-const inputGithubUrl = document.getElementById("input-github-url") as HTMLInputElement;
-const btnFetchGithub = document.getElementById("btn-fetch-github") as HTMLButtonElement;
-const githubStatusRow = document.getElementById("github-status-row") as HTMLElement;
-const githubStatusText = document.getElementById("github-status-text") as HTMLElement;
-const btnGithubPasteFallback = document.getElementById("btn-github-paste-fallback") as HTMLButtonElement;
-
-function showGithubStatus(tone: "info" | "ok" | "err", text: string, showPasteFallback: boolean): void {
-  githubStatusRow.dataset.tone = tone;
-  githubStatusRow.setAttribute("role", tone === "err" ? "alert" : "status");
-  githubStatusText.textContent = tone === "err" && text ? `Cảnh báo: ${text}` : text;
-  githubStatusRow.classList.toggle("hidden", !text);
-  btnGithubPasteFallback.classList.toggle("hidden", !showPasteFallback);
-}
+const prepControls = new PrepControls(store, wsClient);
 
 function resetConversationView(notifyServer: boolean): void {
   clearOffScriptTimer();
@@ -886,8 +790,7 @@ function resetConversationView(notifyServer: boolean): void {
   bufferedMode = "";
   lastTriggeredPrefix = null;
   emptyPrefixTriggeredForTurn = false;
-  lastRecordedOpponentKey = "";
-  opponentCaptionDirty = false;
+  historyTracker.reset();
   lockedBranchConsumed = false;
   store.patch({
     opponentSpeaker: "Đối phương",
@@ -996,86 +899,6 @@ btnRebind.addEventListener("click", () => {
   chrome.runtime.sendMessage({ type: "REBIND_MEET_TAB" } satisfies ExtensionMsg).catch(() => {});
 });
 
-function triggerGithubFetch(): void {
-  if (isFetchingGithub || btnFetchGithub.disabled) return;
-  const url = inputGithubUrl.value.trim();
-  if (!url) {
-    showGithubStatus("err", "Vui lòng dán link GitHub Issue hoặc Pull Request.", false);
-    inputGithubUrl.focus();
-    return;
-  }
-  if (!wsClient.isConnected) {
-    showGithubStatus(
-      "err",
-      "Local Server chưa kết nối — hãy mở server hoặc bấm Dán thủ công.",
-      true
-    );
-    return;
-  }
-  isFetchingGithub = true;
-  btnFetchGithub.disabled = true;
-  btnFetchGithub.textContent = "Đang tải...";
-  showGithubStatus("info", "Đang tải ngữ cảnh từ GitHub API...", false);
-  wsClient.sendJson({
-    type: "github.fetch",
-    seq: wsClient.nextSeq(),
-    payload: {
-      url,
-      existing_notes: inputNotesText.value.trim(),
-    },
-  });
-}
-
-btnFetchGithub.addEventListener("click", triggerGithubFetch);
-inputGithubUrl.addEventListener("keydown", (ev: KeyboardEvent) => {
-  if (ev.key === "Enter") {
-    ev.preventDefault();
-    triggerGithubFetch();
-  }
-});
-
-btnGithubPasteFallback.addEventListener("click", () => {
-  showGithubStatus("info", "Dán nội dung Issue/PR vào ô dưới rồi bấm Áp dụng ngữ cảnh.", false);
-  inputNotesText.focus();
-  if (navigator.clipboard?.readText) {
-    void navigator.clipboard
-      .readText()
-      .then((clip) => {
-        const cleaned = clip.trim();
-        if (cleaned && !inputNotesText.value.trim()) {
-          inputNotesText.value = cleaned;
-          store.patch({ notesText: cleaned });
-        }
-      })
-      .catch(() => {});
-  }
-});
-
-inputNotesFile.addEventListener("change", () => {
-  const file = inputNotesFile.files?.[0];
-  if (!file) return;
-  void file.text().then((text) => {
-    inputNotesText.value = text;
-    store.patch({ notesText: text });
-  });
-});
-
-btnApplyNotes.addEventListener("click", () => {
-  const notes = inputNotesText.value.trim();
-  if (!notes) return;
-  const quickTokens = Array.from(
-    new Set(
-      (notes.match(/\b(?:[A-Z]{2,6}-\d{1,6}|[A-Z]{2,8}|[A-Z][a-z]+[A-Z][A-Za-z0-9]*)\b/g) ?? [])
-    )
-  ).slice(0, 30);
-  store.patch({ notesText: notes, vocabTerms: quickTokens });
-  wsClient.sendJson({
-    type: "context.set",
-    seq: wsClient.nextSeq(),
-    payload: { notes },
-  });
-});
-
 for (const id of [1, 2, 3] as const) {
   const row = document.getElementById(`branch-row-${id}`);
   row?.addEventListener("click", () => lockBranch(id));
@@ -1164,18 +987,11 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     bufferedMode = "";
     lastTriggeredPrefix = null;
     emptyPrefixTriggeredForTurn = false;
-    lastRecordedOpponentKey = "";
-    opponentCaptionDirty = false;
+    historyTracker.reset();
     audioPipeline.setMeetMuted(true);
     void audioPipeline.stop();
     sendSessionEnd();
-    inputNotesText.value = "";
-    inputNotesFile.value = "";
-    inputGithubUrl.value = "";
-    isFetchingGithub = false;
-    btnFetchGithub.disabled = false;
-    btnFetchGithub.textContent = "Tải GitHub";
-    showGithubStatus("info", "", false);
+    prepControls.clearAll();
     store.patch({
       view: "setup",
       inMeeting: false,

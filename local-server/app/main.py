@@ -476,350 +476,347 @@ class FluencieerLocalServer:
         }
 
     async def _handle_ws_json(self, envelope: ClientEnvelope, _ws: ServerConnection) -> None:
-        payload: dict[str, Any] = envelope.payload
-        msg_type = envelope.type
+        handlers = {
+            "context.set": self._ws_context_set,
+            "github.fetch": self._ws_github_fetch,
+            "vocab.update": self._ws_vocab_update,
+            "turn.opponent": self._ws_turn_opponent,
+            "turn.user_delta": self._ws_turn_user_delta,
+            "turn.end": self._ws_turn_end,
+            "stt.prewarm": self._ws_stt_prewarm,
+            "loopback.start": self._ws_loopback_start,
+            "loopback.stop": self._ws_loopback_stop,
+            "translation.toggle": self._ws_translation_toggle,
+            "stt.retry": self._ws_stt_retry,
+            "pause.trigger": self._ws_pause_trigger,
+            "branch.lock": self._ws_branch_lock,
+            "session.export": self._ws_session_export,
+            "session.reset": self._ws_session_reset,
+            "session.end": self._ws_session_end,
+        }
+        handler = handlers.get(envelope.type)
+        if handler is not None:
+            await handler(envelope)
 
-        if msg_type == "context.set":
-            ack_payload = await self._ingest_meeting_context(
-                notes=str(payload.get("notes") or ""),
-                summary=str(payload.get("summary") or ""),
-                vocab=payload.get("vocab"),
-                overlay=payload.get("gloss_overlay"),
-                has_summary_field="summary" in payload,
-            )
-            await self.ws_server.send_json(
-                {
-                    "type": "context.ack",
-                    "seq": envelope.seq,
-                    "payload": ack_payload,
-                }
-            )
-            return
+    async def _ws_context_set(self, envelope: ClientEnvelope) -> None:
+        payload = envelope.payload
+        ack_payload = await self._ingest_meeting_context(
+            notes=str(payload.get("notes") or ""),
+            summary=str(payload.get("summary") or ""),
+            vocab=payload.get("vocab"),
+            overlay=payload.get("gloss_overlay"),
+            has_summary_field="summary" in payload,
+        )
+        await self.ws_server.send_json(
+            {"type": "context.ack", "seq": envelope.seq, "payload": ack_payload}
+        )
 
-        if msg_type == "github.fetch":
-            url = str(payload.get("url") or "").strip()
-            existing_notes = str(payload.get("existing_notes") or "").strip()
-            # FR-4 Egress Allowlist: GitHub REST fetch is strictly Pre-Meeting / Setup only
-            if self._in_live_session:
-                await self.ws_server.send_json(
-                    {
-                        "type": "github.fetched",
-                        "seq": envelope.seq,
-                        "payload": {
-                            "ok": False,
-                            "error_code": "GITHUB_BLOCKED_IN_LIVE",
-                            "message_vi": (
-                                "Chỉ cho phép tải GitHub Issue/PR trước cuộc họp (chế độ Chuẩn bị). "
-                                "Bạn có thể dán nội dung thủ công vào ô ghi chú."
-                            ),
-                            "fallback_paste": True,
-                            "latency_ms": 0.0,
-                        },
-                    }
-                )
-                return
-
-            res = await self.github_fetcher.fetch(url)
-            if not res.ok:
-                await self.ws_server.send_json(
-                    {
-                        "type": "github.fetched",
-                        "seq": envelope.seq,
-                        "payload": {
-                            "ok": False,
-                            "error_code": res.error_code,
-                            "message_vi": res.message_vi,
-                            "fallback_paste": res.fallback_paste,
-                            "latency_ms": res.latency_ms,
-                        },
-                    }
-                )
-                return
-
-            combined_notes = (
-                f"{existing_notes}\n\n{res.notes}".strip() if existing_notes else res.notes
-            )
-            ingested = await self._ingest_meeting_context(notes=combined_notes)
+    async def _ws_github_fetch(self, envelope: ClientEnvelope) -> None:
+        payload = envelope.payload
+        url = str(payload.get("url") or "").strip()
+        existing_notes = str(payload.get("existing_notes") or "").strip()
+        # FR-4 Egress Allowlist: GitHub REST fetch is strictly Pre-Meeting / Setup only
+        if self._in_live_session:
             await self.ws_server.send_json(
                 {
                     "type": "github.fetched",
                     "seq": envelope.seq,
                     "payload": {
-                        "ok": True,
-                        "repo": res.repo,
-                        "kind": res.kind,
-                        "number": res.number,
-                        "title": res.title,
-                        "comment_count": res.comment_count,
-                        "issue_count": res.issue_count,
-                        "notes": combined_notes,
-                        **ingested,
+                        "ok": False,
+                        "error_code": "GITHUB_BLOCKED_IN_LIVE",
+                        "message_vi": (
+                            "Chỉ cho phép tải GitHub Issue/PR trước cuộc họp (chế độ Chuẩn bị). "
+                            "Bạn có thể dán nội dung thủ công vào ô ghi chú."
+                        ),
+                        "fallback_paste": True,
+                        "latency_ms": 0.0,
+                    },
+                }
+            )
+            return
+
+        res = await self.github_fetcher.fetch(url)
+        if not res.ok:
+            await self.ws_server.send_json(
+                {
+                    "type": "github.fetched",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "ok": False,
+                        "error_code": res.error_code,
+                        "message_vi": res.message_vi,
+                        "fallback_paste": res.fallback_paste,
                         "latency_ms": res.latency_ms,
                     },
                 }
             )
             return
 
-        if msg_type == "vocab.update":
-            vocab = payload.get("vocab")
-            overlay = payload.get("gloss_overlay")
-            raw_vocab = [str(v).strip() for v in vocab if str(v).strip()] if isinstance(vocab, list) else None
-            kept_vocab = self.context.set_vocab(raw_vocab) if raw_vocab is not None else self.context.vocab_terms
-            if isinstance(overlay, dict):
-                self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
-            self.stt.update_vocabulary(raw_vocab[:1000] if raw_vocab is not None else kept_vocab)
-            self.opponent_stt.update_vocabulary(kept_vocab)
-            self.translator.update_vocabulary(kept_vocab)
-            self._schedule_prefill_if_sidecar_ready()
-            await self.ws_server.send_json(
-                {
-                    "type": "vocab.ack",
-                    "seq": envelope.seq,
-                    "payload": {
-                        "vocab_count": len(kept_vocab),
-                        "vocab": kept_vocab,
-                        "context_version": self.context.version,
-                    },
-                }
-            )
-            return
+        combined_notes = f"{existing_notes}\n\n{res.notes}".strip() if existing_notes else res.notes
+        ingested = await self._ingest_meeting_context(notes=combined_notes)
+        await self.ws_server.send_json(
+            {
+                "type": "github.fetched",
+                "seq": envelope.seq,
+                "payload": {
+                    "ok": True,
+                    "repo": res.repo,
+                    "kind": res.kind,
+                    "number": res.number,
+                    "title": res.title,
+                    "comment_count": res.comment_count,
+                    "issue_count": res.issue_count,
+                    "notes": combined_notes,
+                    **ingested,
+                    "latency_ms": res.latency_ms,
+                },
+            }
+        )
 
-        if msg_type == "turn.opponent":
-            await self._cancel_pause_task()
-            await self.stt.flush_turn_end()
-            self._turn_completed_by_lock = False
-            self._offered_ending_ids.clear()
-            self.aligner.reset_turn()
-            self.stt.reset_turn_snapshot(suppress_until_audio=True)
-            self.context.set_active_user_utterance("")
-            text = str(payload.get("text") or "").strip()
-            self.context.add_opponent_turn(text)
-            log_event(
-                "STREAM/CC",
-                "opponent caption committed",
-                window_tokens=self.context.window_tokens,
-                text=text,
-            )
-            self._schedule_prefill_if_sidecar_ready("")
-            return
+    async def _ws_vocab_update(self, envelope: ClientEnvelope) -> None:
+        payload = envelope.payload
+        vocab = payload.get("vocab")
+        overlay = payload.get("gloss_overlay")
+        raw_vocab = [str(v).strip() for v in vocab if str(v).strip()] if isinstance(vocab, list) else None
+        kept_vocab = self.context.set_vocab(raw_vocab) if raw_vocab is not None else self.context.vocab_terms
+        if isinstance(overlay, dict):
+            self.gloss_trie.update_overlay({str(k): str(v) for k, v in overlay.items()})
+        self.stt.update_vocabulary(raw_vocab[:1000] if raw_vocab is not None else kept_vocab)
+        self.opponent_stt.update_vocabulary(kept_vocab)
+        self.translator.update_vocabulary(kept_vocab)
+        self._schedule_prefill_if_sidecar_ready()
+        await self.ws_server.send_json(
+            {
+                "type": "vocab.ack",
+                "seq": envelope.seq,
+                "payload": {
+                    "vocab_count": len(kept_vocab),
+                    "vocab": kept_vocab,
+                    "context_version": self.context.version,
+                },
+            }
+        )
 
-        if msg_type == "turn.user_delta":
-            # Barge-in: cancel any in-flight pause-trigger generation immediately
-            await self._cancel_pause_task()
-            spoken = str(payload.get("spoken_prefix") or "")
-            self.context.set_active_user_utterance(spoken)
-            self._schedule_prefill_if_sidecar_ready(spoken)
-            return
+    async def _ws_turn_opponent(self, envelope: ClientEnvelope) -> None:
+        await self._cancel_pause_task()
+        await self.stt.flush_turn_end()
+        self._turn_completed_by_lock = False
+        self._offered_ending_ids.clear()
+        self.aligner.reset_turn()
+        self.stt.reset_turn_snapshot(suppress_until_audio=True)
+        self.context.set_active_user_utterance("")
+        text = str(envelope.payload.get("text") or "").strip()
+        self.context.add_opponent_turn(text)
+        log_event(
+            "STREAM/CC",
+            "opponent caption committed",
+            window_tokens=self.context.window_tokens,
+            text=text,
+        )
+        self._schedule_prefill_if_sidecar_ready("")
 
-        if msg_type == "turn.end":
-            await self._cancel_pause_task()
-            await self.stt.flush_turn_end()
-            self.stt.reset_turn_snapshot(suppress_until_audio=True)
-            self._turn_completed_by_lock = False
-            self._offered_ending_ids.clear()
-            self.aligner.reset_turn()
-            final_text = payload.get("final_text")
-            if final_text and str(final_text).strip():
-                self.recorder.record_user_turn(str(final_text))
-            evicted = self.context.commit_user_turn(
-                str(final_text) if final_text is not None else None
-            )
-            self._schedule_prefill_if_sidecar_ready("")
-            await self.ws_server.send_json(
-                {
-                    "type": "turn.ack",
-                    "seq": envelope.seq,
-                    "payload": {
-                        "evicted_turns": evicted,
-                        "window_tokens": self.context.window_tokens,
-                    },
-                }
-            )
-            return
+    async def _ws_turn_user_delta(self, envelope: ClientEnvelope) -> None:
+        # Barge-in: cancel any in-flight pause-trigger generation immediately
+        await self._cancel_pause_task()
+        spoken = str(envelope.payload.get("spoken_prefix") or "")
+        self.context.set_active_user_utterance(spoken)
+        self._schedule_prefill_if_sidecar_ready(spoken)
 
-        if msg_type == "stt.prewarm":
-            self._in_live_session = True
-            if not self._stt_started_for_session:
-                self._launch_stt_start_background()
-            self.opponent_stt.ensure_loaded_background()
-            start_loopback = payload.get("start_loopback", True) is not False
-            if start_loopback and not self.loopback.is_running:
-                await self.loopback.start()
-            return
+    async def _ws_turn_end(self, envelope: ClientEnvelope) -> None:
+        await self._cancel_pause_task()
+        await self.stt.flush_turn_end()
+        self.stt.reset_turn_snapshot(suppress_until_audio=True)
+        self._turn_completed_by_lock = False
+        self._offered_ending_ids.clear()
+        self.aligner.reset_turn()
+        final_text = envelope.payload.get("final_text")
+        if final_text and str(final_text).strip():
+            self.recorder.record_user_turn(str(final_text))
+        evicted = self.context.commit_user_turn(
+            str(final_text) if final_text is not None else None
+        )
+        self._schedule_prefill_if_sidecar_ready("")
+        await self.ws_server.send_json(
+            {
+                "type": "turn.ack",
+                "seq": envelope.seq,
+                "payload": {
+                    "evicted_turns": evicted,
+                    "window_tokens": self.context.window_tokens,
+                },
+            }
+        )
 
-        if msg_type == "loopback.start":
-            self.opponent_stt.ensure_loaded_background()
-            if not self.loopback.is_running:
-                await self.loopback.start()
-            return
-
-        if msg_type == "loopback.stop":
-            self._in_live_session = False
-            await self.loopback.stop()
-            self.opponent_stt.suppress_current_utterance()
-            return
-
-        if msg_type == "translation.toggle":
-            enabled = payload.get("enabled", True) is not False
-            self.translator.set_enabled(enabled)
-            return
-
-        if msg_type == "stt.retry":
-            await self._cancel_stt_start_task()
-            await self.stt.stop()
+    async def _ws_stt_prewarm(self, envelope: ClientEnvelope) -> None:
+        self._in_live_session = True
+        if not self._stt_started_for_session:
             self._launch_stt_start_background()
-            return
+        self.opponent_stt.ensure_loaded_background()
+        start_loopback = envelope.payload.get("start_loopback", True) is not False
+        if start_loopback and not self.loopback.is_running:
+            await self.loopback.start()
 
-        if msg_type == "pause.trigger":
-            # Non-blocking dispatch so branch.lock / barge-in / session.end can preempt immediately
-            await self._cancel_pause_task()
-            request_id = str(payload.get("request_id") or f"req-{envelope.seq or 0}")
-            if self._turn_completed_by_lock:
-                log_event(
-                    "INFER/BRANCH",
-                    "pause.trigger skipped (ending branch already locked)",
-                    req=request_id,
-                )
-                await self.ws_server.send_json(
-                    {
-                        "type": "branch.result",
-                        "seq": envelope.seq,
-                        "payload": {
-                            "request_id": request_id,
-                            "mode": "TURN-COMPLETE",
-                            "branches": [],
-                            "topk_ms": 0.0,
-                            "decode_ms": 0.0,
-                            "total_ms": 0.0,
-                            "max_overlap": 0.0,
-                            "cancelled": False,
-                            "turn_complete": True,
-                            "chained": False,
-                            "proactive": False,
-                        },
-                    }
-                )
-                return
-            spoken = str(payload.get("spoken_prefix") or "")
-            last_opp = self.context.latest_opponent_turn()
+    async def _ws_loopback_start(self, _envelope: ClientEnvelope) -> None:
+        self.opponent_stt.ensure_loaded_background()
+        if not self.loopback.is_running:
+            await self.loopback.start()
+
+    async def _ws_loopback_stop(self, _envelope: ClientEnvelope) -> None:
+        self._in_live_session = False
+        await self.loopback.stop()
+        self.opponent_stt.suppress_current_utterance()
+
+    async def _ws_translation_toggle(self, envelope: ClientEnvelope) -> None:
+        enabled = envelope.payload.get("enabled", True) is not False
+        self.translator.set_enabled(enabled)
+
+    async def _ws_stt_retry(self, _envelope: ClientEnvelope) -> None:
+        await self._cancel_stt_start_task()
+        await self.stt.stop()
+        self._launch_stt_start_background()
+
+    async def _ws_pause_trigger(self, envelope: ClientEnvelope) -> None:
+        # Non-blocking dispatch so branch.lock / barge-in / session.end can preempt immediately
+        await self._cancel_pause_task()
+        payload = envelope.payload
+        request_id = str(payload.get("request_id") or f"req-{envelope.seq or 0}")
+        if self._turn_completed_by_lock:
             log_event(
                 "INFER/BRANCH",
-                "pause.trigger received",
+                "pause.trigger skipped (ending branch already locked)",
                 req=request_id,
-                prefix_chars=len(spoken),
-                last_opponent=last_opp or "(none)",
             )
-            self.context.set_active_user_utterance(spoken)
-            self._kv_dirty = True
-            prompt = self.context.build_completion_prompt(spoken)
-            gen_seq = self._pause_gen_seq
-
-            self._pause_task = asyncio.create_task(
-                self._run_pause_task(
-                    gen_seq=gen_seq,
-                    seq=envelope.seq,
-                    request_id=request_id,
-                    prompt=prompt,
-                    spoken=spoken,
-                ),
-                name=f"ws-pause-{request_id}",
+            await self.ws_server.send_json(
+                {
+                    "type": "branch.result",
+                    "seq": envelope.seq,
+                    "payload": {
+                        "request_id": request_id,
+                        "mode": "TURN-COMPLETE",
+                        "branches": [],
+                        "topk_ms": 0.0,
+                        "decode_ms": 0.0,
+                        "total_ms": 0.0,
+                        "max_overlap": 0.0,
+                        "cancelled": False,
+                        "turn_complete": True,
+                        "chained": False,
+                        "proactive": False,
+                    },
+                }
             )
             return
+        spoken = str(payload.get("spoken_prefix") or "")
+        last_opp = self.context.latest_opponent_turn()
+        log_event(
+            "INFER/BRANCH",
+            "pause.trigger received",
+            req=request_id,
+            prefix_chars=len(spoken),
+            last_opponent=last_opp or "(none)",
+        )
+        self.context.set_active_user_utterance(spoken)
+        self._kv_dirty = True
+        prompt = self.context.build_completion_prompt(spoken)
+        gen_seq = self._pause_gen_seq
+        self._pause_task = asyncio.create_task(
+            self._run_pause_task(
+                gen_seq=gen_seq,
+                seq=envelope.seq,
+                request_id=request_id,
+                prompt=prompt,
+                spoken=spoken,
+            ),
+            name=f"ws-pause-{request_id}",
+        )
 
-        if msg_type == "branch.lock":
-            abort_ms = await self._cancel_pause_task()
-            locked_text = str(payload.get("text") or "").strip()
-            spoken = str(payload.get("spoken_prefix") or "").strip()
-            branch_id_raw = payload.get("branch_id")
-            if isinstance(branch_id_raw, int) and locked_text:
-                self.aligner.lock_branch_manual(branch_id_raw, locked_text, spoken)
-                self.recorder.record_lock(
-                    branch_id=branch_id_raw,
-                    text=locked_text,
-                    source="key/click",
-                )
-            combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
-            is_ending_lock = (
-                bool(payload.get("is_ending"))
-                or (isinstance(branch_id_raw, int) and branch_id_raw in self._offered_ending_ids)
-                or _is_ending_branch_text(locked_text)
-            )
-            self._turn_completed_by_lock = is_ending_lock
-            self._offered_ending_ids.clear()
-            next_req_id: str | None = None
-            if combined:
-                self.context.set_active_user_utterance(combined)
-                if not is_ending_lock:
-                    next_req_id = self._launch_chained_branch_gen(combined)
-            log_event(
-                "INFER/BRANCH",
-                "branch.lock -> turn complete" if is_ending_lock else "branch.lock -> chaining next branches",
+    async def _ws_branch_lock(self, envelope: ClientEnvelope) -> None:
+        payload = envelope.payload
+        abort_ms = await self._cancel_pause_task()
+        locked_text = str(payload.get("text") or "").strip()
+        spoken = str(payload.get("spoken_prefix") or "").strip()
+        branch_id_raw = payload.get("branch_id")
+        if isinstance(branch_id_raw, int) and locked_text:
+            self.aligner.lock_branch_manual(branch_id_raw, locked_text, spoken)
+            self.recorder.record_lock(
                 branch_id=branch_id_raw,
-                epoch=self.aligner.turn_epoch,
-                abort_ms=abort_ms,
-                next_req=next_req_id,
+                text=locked_text,
+                source="key/click",
             )
-            await self.ws_server.send_json(
-                {
-                    "type": "branch.locked",
-                    "seq": envelope.seq,
-                    "payload": {
-                        "branch_id": branch_id_raw,
-                        "turn_epoch": self.aligner.turn_epoch,
-                        "abort_ms": abort_ms,
-                        "next_request_id": next_req_id,
-                        "turn_complete": is_ending_lock,
-                    },
-                }
-            )
-            return
+        combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
+        is_ending_lock = (
+            bool(payload.get("is_ending"))
+            or (isinstance(branch_id_raw, int) and branch_id_raw in self._offered_ending_ids)
+            or _is_ending_branch_text(locked_text)
+        )
+        self._turn_completed_by_lock = is_ending_lock
+        self._offered_ending_ids.clear()
+        next_req_id: str | None = None
+        if combined:
+            self.context.set_active_user_utterance(combined)
+            if not is_ending_lock:
+                next_req_id = self._launch_chained_branch_gen(combined)
+        log_event(
+            "INFER/BRANCH",
+            "branch.lock -> turn complete" if is_ending_lock else "branch.lock -> chaining next branches",
+            branch_id=branch_id_raw,
+            epoch=self.aligner.turn_epoch,
+            abort_ms=abort_ms,
+            next_req=next_req_id,
+        )
+        await self.ws_server.send_json(
+            {
+                "type": "branch.locked",
+                "seq": envelope.seq,
+                "payload": {
+                    "branch_id": branch_id_raw,
+                    "turn_epoch": self.aligner.turn_epoch,
+                    "abort_ms": abort_ms,
+                    "next_request_id": next_req_id,
+                    "turn_complete": is_ending_lock,
+                },
+            }
+        )
 
-        if msg_type == "session.export":
-            content = self.recorder.export_text()
-            fname = (
-                self.recorder.file_path.name
-                if self.recorder.file_path is not None
-                else f"fluencieer-session-{int(time.time())}.txt"
-            )
-            await self.ws_server.send_json(
-                {
-                    "type": "session.exported",
-                    "seq": envelope.seq,
-                    "payload": {
-                        "filename": fname,
-                        "content": content,
-                        "saved_path": str(self.recorder.file_path or ""),
-                    },
-                }
-            )
-            return
+    async def _ws_session_export(self, envelope: ClientEnvelope) -> None:
+        content = self.recorder.export_text()
+        fname = (
+            self.recorder.file_path.name
+            if self.recorder.file_path is not None
+            else f"fluencieer-session-{int(time.time())}.txt"
+        )
+        await self.ws_server.send_json(
+            {
+                "type": "session.exported",
+                "seq": envelope.seq,
+                "payload": {
+                    "filename": fname,
+                    "content": content,
+                    "saved_path": str(self.recorder.file_path or ""),
+                },
+            }
+        )
 
-        if msg_type == "session.reset":
-            self._in_live_session = False
-            await self._cancel_pause_task()
-            await self.stt.flush_turn_end()
-            self.stt.reset_turn_snapshot(suppress_until_audio=True)
-            self.opponent_stt.suppress_current_utterance()
-            self.translator.cancel_active()
-            self.recorder.reset()
-            self._turn_completed_by_lock = False
-            self._offered_ending_ids.clear()
-            self.aligner.reset_turn()
-            self.context.clear_dialogue()
-            self._schedule_prefill_if_sidecar_ready("")
-            log_event("SESSION", "dialogue reset (notes & vocab preserved)")
-            return
+    async def _ws_session_reset(self, _envelope: ClientEnvelope) -> None:
+        self._in_live_session = False
+        await self._cancel_pause_task()
+        await self.stt.flush_turn_end()
+        self.stt.reset_turn_snapshot(suppress_until_audio=True)
+        self.opponent_stt.suppress_current_utterance()
+        self.translator.cancel_active()
+        self.recorder.reset()
+        self._turn_completed_by_lock = False
+        self._offered_ending_ids.clear()
+        self.aligner.reset_turn()
+        self.context.clear_dialogue()
+        self._schedule_prefill_if_sidecar_ready("")
+        log_event("SESSION", "dialogue reset (notes & vocab preserved)")
 
-        if msg_type == "session.end":
-            wipe_ms = await self._teardown_session()
-            await self.ws_server.send_json(
-                {
-                    "type": "session.wiped",
-                    "seq": envelope.seq,
-                    "payload": {"wipe_ms": wipe_ms},
-                }
-            )
-            return
+    async def _ws_session_end(self, envelope: ClientEnvelope) -> None:
+        wipe_ms = await self._teardown_session()
+        await self.ws_server.send_json(
+            {"type": "session.wiped", "seq": envelope.seq, "payload": {"wipe_ms": wipe_ms}}
+        )
 
     async def start(self, *, enable_sidecar: bool = True) -> str:
         """Start sidecar (optional) and loopback WS server; return fresh 6-char pairing code."""

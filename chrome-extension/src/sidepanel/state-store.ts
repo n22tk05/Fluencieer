@@ -80,7 +80,7 @@ export function createInitialState(): SidePanelState {
     notesText: "",
     vocabTerms: [],
     opponentSpeaker: "Đối phương",
-    opponentEn: "Đang lắng nghe đối phương qua Whisper (Local)...",
+    opponentEn: "Đang lắng nghe đối phương...",
     opponentVi: "",
     opponentHints: [],
     showViTranslation: true,
