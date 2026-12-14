@@ -6,7 +6,7 @@ import asyncio
 import json
 from typing import Any
 
-import pytest
+from _runner import run_file
 
 from app.alignment import TranscriptAligner, token_similarity
 from app.diagnostics import DiagnosticsBuffer
@@ -54,7 +54,6 @@ class FakeGeminiWs:
         return item
 
 
-@pytest.mark.asyncio
 async def test_dual_socket_make_before_break_rotation_zero_lost_frames() -> None:
     created_sockets: list[FakeGeminiWs] = []
     degraded_events: list[tuple[bool, str]] = []
@@ -127,7 +126,6 @@ async def test_dual_socket_make_before_break_rotation_zero_lost_frames() -> None
         await proxy.stop()
 
 
-@pytest.mark.asyncio
 async def test_degraded_mode_triggered_when_api_key_missing_or_network_fails() -> None:
     degraded_events: list[tuple[bool, str]] = []
 
@@ -264,7 +262,6 @@ def test_off_script_detection_and_snapshot_merge_helpers() -> None:
     assert setup["setup"]["inputAudioTranscription"]["mode"] == "VERBATIM"
 
 
-@pytest.mark.asyncio
 async def test_rotation_rejects_standby_closing_before_setup_complete() -> None:
     sockets: list[FakeGeminiWs] = []
 
@@ -292,7 +289,6 @@ async def test_rotation_rejects_standby_closing_before_setup_complete() -> None:
         await proxy.stop()
 
 
-@pytest.mark.asyncio
 async def test_vocab_update_debounced_and_rate_limited_swap() -> None:
     created: list[FakeGeminiWs] = []
 
@@ -326,7 +322,6 @@ async def test_vocab_update_debounced_and_rate_limited_swap() -> None:
         await proxy.stop()
 
 
-@pytest.mark.asyncio
 async def test_flush_turn_end_appends_300ms_silence_pad() -> None:
     import base64
 
@@ -361,7 +356,6 @@ async def test_flush_turn_end_appends_300ms_silence_pad() -> None:
         await proxy.stop()
 
 
-@pytest.mark.asyncio
 async def test_http_429_rate_limit_triggers_specific_degraded_code() -> None:
     from websockets.exceptions import InvalidStatus
     from websockets.http11 import Response
@@ -467,7 +461,6 @@ def test_turn_epoch_advances_and_voice_lock_is_under_10ms() -> None:
     assert per_call_ms < 10.0
 
 
-@pytest.mark.asyncio
 async def test_ws_e2e_binary_pcm_voice_lock_and_stt_retry() -> None:
     import websockets
 
@@ -596,3 +589,7 @@ def test_voice_lock_does_not_false_lock_different_question_sharing_topic_keyword
     )
     assert upd.voice_locked_branch_id is None
     assert "one is about" not in upd.display_script
+
+
+if __name__ == "__main__":
+    run_file(globals())

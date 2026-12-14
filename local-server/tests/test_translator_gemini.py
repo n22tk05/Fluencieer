@@ -6,13 +6,13 @@ import asyncio
 import json
 
 import httpx
-import pytest
+
+from _runner import run_file
 
 from app.diagnostics import DiagnosticsBuffer
 from app.translator_gemini import GeminiFlashTranslator, TranslationResult
 
 
-@pytest.mark.asyncio
 async def test_gemini_translator_preserves_vocab_and_caches() -> None:
     calls: list[dict] = []
 
@@ -64,7 +64,6 @@ async def test_gemini_translator_preserves_vocab_and_caches() -> None:
         await client.aclose()
 
 
-@pytest.mark.asyncio
 async def test_gemini_translator_toggle_off_and_429_backoff() -> None:
     call_count = 0
 
@@ -107,3 +106,7 @@ async def test_gemini_translator_toggle_off_and_429_backoff() -> None:
     finally:
         await tr.close()
         await client.aclose()
+
+
+if __name__ == "__main__":
+    run_file(globals())

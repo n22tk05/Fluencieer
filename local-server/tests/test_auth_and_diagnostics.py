@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import pytest
+from _runner import assert_raises, run_file
 
 from app.auth import CROCKFORD_ALPHABET, AuthManager
 from app.diagnostics import DiagnosticsBuffer
@@ -81,13 +81,13 @@ def test_diagnostics_rejects_text_and_disallowed_fields() -> None:
     diag.record("BRANCH_GEN", ttft_ms=110.0, decode_ms=42.5, vram_mb=1090.0)
     diag.record("BRANCH_GEN", ttft_ms=140.0, decode_ms=55.0, rss_mb=1850.0)
 
-    with pytest.raises(ValueError):
+    with assert_raises(ValueError):
         diag.record("BRANCH_GEN", transcript="secret user speech")  # type: ignore[arg-type]
 
-    with pytest.raises(TypeError):
+    with assert_raises(TypeError):
         diag.record("BRANCH_GEN", ttft_ms="not-a-number")  # type: ignore[arg-type]
 
-    with pytest.raises(ValueError):
+    with assert_raises(ValueError):
         diag.record("free form text with spaces")
 
     summary = diag.summary()
@@ -95,3 +95,7 @@ def test_diagnostics_rejects_text_and_disallowed_fields() -> None:
     assert summary["ttft_ms"]["p50"] == 125.0
     assert summary["latest_vram_mb"] == 1090.0
     assert summary["latest_rss_mb"] == 1850.0
+
+
+if __name__ == "__main__":
+    run_file(globals())

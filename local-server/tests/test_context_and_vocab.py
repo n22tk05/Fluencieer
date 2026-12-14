@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+from _runner import run_file
+
 from app.context_manager import ContextManager, estimate_tokens, truncate_to_tokens
 from app.vocab_extractor import extract_context_from_notes
 
@@ -262,3 +264,7 @@ def test_generic_issue_opener_surfaces_newest_open_epic_not_oldest_issue_1() -> 
     # Asking specifically about #1 or GitHub fetcher still retrieves #1 cleanly
     prompt_oldest = cm.build_completion_prompt("Let me explain issue #1 about pasting a GitHub URL")
     assert "Side Panel prep screen" in prompt_oldest
+
+
+if __name__ == "__main__":
+    run_file(globals())

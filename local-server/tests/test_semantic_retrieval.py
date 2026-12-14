@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import date
 
 import numpy as np
+
+from _runner import run_file
 
 from app.context_manager import ContextManager
 from app.doc_retriever import LocalDocumentRetriever
@@ -98,3 +101,64 @@ def test_small_document_pins_entire_clean_context_for_zero_miss_and_kv_stability
     assert "Side Panel prep screen" in p1
     # System + user prompt prefix before assistant spoken_clean stays 100% byte-identical -> 100% KV reuse!
     assert p1.split("<|im_start|>assistant\n")[0] == p2.split("<|im_start|>assistant\n")[0]
+
+
+def test_temporal_awareness_boosts_matching_time_window_and_pins_day_anchor() -> None:
+    fixed_today = date(2026, 12, 14)  # Monday
+    retriever = LocalDocumentRetriever(
+        embedder=_MockConceptEmbedder(),
+        today_provider=lambda: fixed_today,
+    )
+    notes = (
+        "### #10 [open] fix(auth): OAuth token refresh timeout | updated 2026-12-13 (yesterday) | Labels: bug\n"
+        "- Patched token refresh retry loop and verified login stability.\n\n"
+        "### #8 [closed] fix(audio): WASAPI loopback buffer underrun | closed 2026-12-05 (9 days ago, last week) | Labels: bug\n"
+        "- Increased ring buffer size to prevent audio dropouts.\n\n"
+        "### #4 [open] perf(phase-6): run 60-minute soak test | updated 2026-12-14 (today) | Labels: enhancement\n"
+        "- Verify 60-minute continuous run with Make-Before-Break WSS rotation.\n"
+    )
+    retriever.ingest(notes)
+
+    # Asking about "yesterday" prioritizes #10 (2026-12-13)
+    res_yesterday = retriever.retrieve("what bug did we fix yesterday?", max_chunks=1, max_tokens=200)
+    assert "token refresh retry loop" in res_yesterday
+    assert "yesterday" in res_yesterday
+
+    # Asking about "last week" prioritizes #8 (2026-12-05) even though it is closed
+    res_last_week = retriever.retrieve("what bug did we fix last week?", max_chunks=1, max_tokens=200)
+    assert "ring buffer size" in res_last_week
+    assert "last week" in res_last_week
+
+    # Opponent context hints surface compact relative time suffix (`· yesterday`, `· last week`)
+    hints_y = retriever.retrieve_hints("Did we fix that bug yesterday?", max_hints=1)
+    assert len(hints_y) == 1
+    assert "#10" in hints_y[0].label
+    assert "· yesterday" in hints_y[0].label
+
+    hints_lw = retriever.retrieve_hints("Remember the audio bug from last week?", max_hints=1)
+    assert len(hints_lw) == 1
+    assert "#8" in hints_lw[0].label
+    assert "· last week" in hints_lw[0].label
+
+    # Plain markdown doc with natural dates (`Dec 5`, `2026-12-13`) also parses chunk_date
+    md_retriever = LocalDocumentRetriever(
+        embedder=_MockConceptEmbedder(),
+        today_provider=lambda: fixed_today,
+    )
+    md_retriever.ingest(
+        "## Sprint Review (Dec 5)\nCompleted audio loopback refactor.\n\n"
+        "## Hotfix Log 2026-12-13\nResolved OAuth refresh race condition.\n"
+    )
+    md_res = md_retriever.retrieve("what happened last week?", max_chunks=1, max_tokens=200)
+    assert "audio loopback refactor" in md_res
+
+    # ContextManager pins day-granularity date anchor (no HH:MM:SS) for 100% KV-cache reuse
+    cm = ContextManager(today_provider=lambda: fixed_today)
+    prefix1 = cm.build_pinned_prefix()
+    prefix2 = cm.build_pinned_prefix()
+    assert "Today: Monday, 2026-12-14" in prefix1
+    assert prefix1 == prefix2
+
+
+if __name__ == "__main__":
+    run_file(globals())

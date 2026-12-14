@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+from _runner import run_file
+
 from app.clean_cut import (
     clean_cut_branch,
     contains_cjk,
@@ -60,3 +62,7 @@ def test_article_stripped_dedup_and_grammar_negation_guards() -> None:
     assert is_grammar_clash("The root cause was", "unindexed", 0.40) is False
     assert needs_explicit_negation("We confirmed zero data loss and") is True
     assert needs_explicit_negation("We updated the rollout plan and") is False
+
+
+if __name__ == "__main__":
+    run_file(globals())

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from datetime import date
 import json
 import os
 
 import httpx
-import pytest
 
+from _runner import SkipTest, live_test, patch_attr, patch_env, run_file
+
+import app.github_context as github_context_mod
 from app.config import ServerConfig
 from app.diagnostics import DiagnosticsBuffer
 from app.github_context import (
     GitHubContextFetcher,
     clean_github_markdown,
+    merge_github_notes,
     parse_github_url,
 )
 
@@ -49,8 +53,15 @@ def test_clean_github_markdown_strips_code_urls_shas_html() -> None:
     assert "OAuth2" in cleaned
     assert "auth module" in cleaned
 
+    # Comparison operators (`<=`, `<`, `>=`) must NEVER be eaten as HTML tags!
+    metrics = "Confirm GPU VRAM <= 1.8 GB, Host RAM <= 2.4 GB, content script CPU < 5%, and Meet 720p >= 24 fps."
+    cleaned_metrics = clean_github_markdown(metrics)
+    assert "<= 1.8 GB" in cleaned_metrics
+    assert "<= 2.4 GB" in cleaned_metrics
+    assert "< 5%" in cleaned_metrics
+    assert ">= 24 fps" in cleaned_metrics
 
-@pytest.mark.asyncio
+
 async def test_fetch_public_issue_filters_bots_and_formats_notes() -> None:
     seen_urls: list[str] = []
 
@@ -108,46 +119,40 @@ async def test_fetch_public_issue_filters_bots_and_formats_notes() -> None:
     print("======================================================\n")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status_code", "expected_code"),
-    [
+async def test_fetch_error_codes_return_vietnamese_fallback_paste() -> None:
+    cases = [
         (401, "GITHUB_UNAUTHORIZED"),
         (403, "GITHUB_FORBIDDEN"),
         (404, "GITHUB_NOT_FOUND"),
         (429, "GITHUB_RATE_LIMITED"),
-    ],
-)
-async def test_fetch_error_codes_return_vietnamese_fallback_paste(
-    status_code: int, expected_code: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("app.github_context.resolve_github_token", lambda: None)
+    ]
+    with patch_attr(github_context_mod, "resolve_github_token", lambda: None):
+        for status_code, expected_code in cases:
+            def handler(_request: httpx.Request, code: int = status_code) -> httpx.Response:
+                return httpx.Response(code, content=b'{"message": "error"}')
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(status_code, content=b'{"message": "error"}')
+            diag = DiagnosticsBuffer()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                fetcher = GitHubContextFetcher(diag, client=client)
+                res = await fetcher.fetch("https://github.com/n22tk05/private-repo/issues/9")
 
-    diag = DiagnosticsBuffer()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        fetcher = GitHubContextFetcher(diag, client=client)
-        res = await fetcher.fetch("https://github.com/n22tk05/private-repo/issues/9")
-
-    assert res.ok is False
-    assert res.error_code == expected_code
-    assert res.fallback_paste is True
-    assert "Dán thủ công" in res.message_vi
+            assert res.ok is False
+            assert res.error_code == expected_code
+            assert res.fallback_paste is True
+            assert "Dán thủ công" in res.message_vi
 
 
-@pytest.mark.asyncio
-async def test_fetch_404_with_pat_reports_repo_no_access(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.github_context.resolve_github_token", lambda: "github_pat_valid_but_wrong_scope")
+async def test_fetch_404_with_pat_reports_repo_no_access() -> None:
+    with patch_attr(
+        github_context_mod, "resolve_github_token", lambda: "github_pat_valid_but_wrong_scope"
+    ):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, content=b'{"message": "Not Found"}')
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, content=b'{"message": "Not Found"}')
-
-    diag = DiagnosticsBuffer()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        fetcher = GitHubContextFetcher(diag, client=client)
-        res = await fetcher.fetch("https://github.com/n22tk05/ProfinK/issues")
+        diag = DiagnosticsBuffer()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = GitHubContextFetcher(diag, client=client)
+            res = await fetcher.fetch("https://github.com/n22tk05/ProfinK/issues")
 
     assert res.ok is False
     assert res.error_code == "GITHUB_REPO_NO_ACCESS"
@@ -163,7 +168,6 @@ def test_parse_github_url_rejects_path_traversal_and_zero_number() -> None:
     assert parse_github_url("https://github.com/owner/repo/issues/0") is None
 
 
-@pytest.mark.asyncio
 async def test_fetch_handles_malformed_json_and_timeout_gracefully() -> None:
     def bad_json_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"<html>captive portal</html>")
@@ -189,8 +193,7 @@ async def test_fetch_handles_malformed_json_and_timeout_gracefully() -> None:
     assert res2.fallback_paste is True
 
 
-@pytest.mark.asyncio
-async def test_fetch_private_repo_issue_with_pat_header(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_fetch_private_repo_issue_with_pat_header() -> None:
     secret_pat = "github_pat_mock_private_repo_token_123456"
     seen_auth_headers: list[str | None] = []
 
@@ -222,12 +225,14 @@ async def test_fetch_private_repo_issue_with_pat_header(monkeypatch: pytest.Monk
     url = "https://github.com/n22tk05/private-demo-repo/issues/7"
 
     # 1. Without PAT -> 404 + Vietnamese fallback paste guidance
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    monkeypatch.delenv("GH_TOKEN", raising=False)
-    monkeypatch.setattr("app.github_context.resolve_github_token", lambda: None)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(private_repo_handler)) as client:
-        fetcher = GitHubContextFetcher(diag, client=client)
-        unauth = await fetcher.fetch(url)
+    with (
+        patch_env("GITHUB_TOKEN", None),
+        patch_env("GH_TOKEN", None),
+        patch_attr(github_context_mod, "resolve_github_token", lambda: None),
+    ):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(private_repo_handler)) as client:
+            fetcher = GitHubContextFetcher(diag, client=client)
+            unauth = await fetcher.fetch(url)
 
     assert unauth.ok is False
     assert unauth.error_code == "GITHUB_NOT_FOUND"
@@ -235,11 +240,13 @@ async def test_fetch_private_repo_issue_with_pat_header(monkeypatch: pytest.Monk
 
     # 2. With PAT -> 200 OK, Authorization: Bearer attached, PAT never leaked into notes
     seen_auth_headers.clear()
-    monkeypatch.setenv("GITHUB_TOKEN", secret_pat)
-    monkeypatch.setattr("app.github_context.resolve_github_token", lambda: secret_pat)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(private_repo_handler)) as client:
-        fetcher = GitHubContextFetcher(diag, client=client)
-        authed = await fetcher.fetch(url)
+    with (
+        patch_env("GITHUB_TOKEN", secret_pat),
+        patch_attr(github_context_mod, "resolve_github_token", lambda: secret_pat),
+    ):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(private_repo_handler)) as client:
+            fetcher = GitHubContextFetcher(diag, client=client)
+            authed = await fetcher.fetch(url)
 
     assert authed.ok is True
     assert len(seen_auth_headers) == 3
@@ -259,8 +266,8 @@ async def test_fetch_private_repo_issue_with_pat_header(monkeypatch: pytest.Monk
     print("========================================================\n")
 
 
-@pytest.mark.asyncio
-async def test_fetch_live_private_repo_issue(request: pytest.FixtureRequest) -> None:
+@live_test
+async def test_fetch_live_private_repo_issue(urls: list[str] | None = None) -> None:
     """Live test against one or more real private GitHub Issue/PR URLs.
 
     Pass `--url https://github.com/owner/repo/issues/1` (repeatable or comma-separated)
@@ -272,19 +279,19 @@ async def test_fetch_live_private_repo_issue(request: pytest.FixtureRequest) -> 
     tok = resolve_github_token()
     tok_hint = f"LOADED (prefix={tok[:11]}..., len={len(tok)})" if tok else "MISSING (no GITHUB_TOKEN / keyring)"
     print(f"\n[GITHUB AUTH] {tok_hint}")
-    cli_urls: list[str] = list(request.config.getoption("--url") or [])
+    cli_urls: list[str] = list(urls or [])
     env_raw = os.environ.get("GITHUB_TEST_PRIVATE_ISSUE_URL", "").strip()
     if env_raw:
         cli_urls.append(env_raw)
 
-    urls = [u.strip() for item in cli_urls for u in item.split(",") if u.strip()]
-    if not urls:
-        pytest.skip("Pass --url https://github.com/<owner>/<repo>/issues/<n> to run live test.")
+    resolved_urls = [u.strip() for item in cli_urls for u in item.split(",") if u.strip()]
+    if not resolved_urls:
+        raise SkipTest("Pass --url https://github.com/<owner>/<repo>/issues/<n> to run live test.")
 
     diag = DiagnosticsBuffer()
     fetcher = GitHubContextFetcher(diag)
 
-    for url in urls:
+    for url in resolved_urls:
         res = await fetcher.fetch(url)
         print(f"\n============= LIVE PRIVATE ISSUE ({url}) =============")
         print(f"OK      : {res.ok} | Latency: {res.latency_ms} ms")
@@ -302,7 +309,6 @@ async def test_fetch_live_private_repo_issue(request: pytest.FixtureRequest) -> 
         assert res.ok is True, f"Failed to fetch {url}: {res.error_code} ({res.message_vi})"
 
 
-@pytest.mark.asyncio
 async def test_fetch_repo_issues_list_url_fetches_all() -> None:
     def list_handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/repos/n22tk05/private-demo-repo/issues"
@@ -345,32 +351,129 @@ async def test_fetch_repo_issues_list_url_fetches_all() -> None:
     assert "Some PR that should be excluded" not in res.notes
 
 
-@pytest.mark.asyncio
-async def test_live_fluencieer_issues_context_hints(request: pytest.FixtureRequest) -> None:
-    """Fetch real issues from n22tk05/Fluencieer (or --url) and print simulated opponent subtitles with matched context tags."""
+async def test_fetch_github_issues_list_includes_relative_timestamps() -> None:
+    def dated_handler(_request: httpx.Request) -> httpx.Response:
+        payload = [
+            {
+                "number": 4,
+                "title": "perf(phase-6): 60-minute soak test",
+                "state": "open",
+                "user": {"login": "n22tk05"},
+                "assignees": [{"login": "dev1"}],
+                "milestone": {"title": "M2"},
+                "created_at": "2026-12-10T09:00:00Z",
+                "updated_at": "2026-12-13T18:10:00Z",
+                "labels": [{"name": "enhancement"}],
+                "body": "Verify 60-minute WSS rotation.",
+            },
+            {
+                "number": 3,
+                "title": "fix(branching): prevent repetition",
+                "state": "closed",
+                "created_at": "2026-12-01T09:00:00Z",
+                "updated_at": "2026-12-05T11:30:00Z",
+                "closed_at": "2026-12-05T11:30:00Z",
+                "labels": [{"name": "bug"}],
+                "body": "Enable repeat_penalty.",
+            },
+            {
+                "number": 5,
+                "title": "docs(plan): sync status",
+                "state": "open",
+                "updated_at": "2026-12-14T08:00:00Z",
+                "labels": [],
+                "body": "Updated today.",
+            },
+        ]
+        return httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+
+    diag = DiagnosticsBuffer()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(dated_handler)) as client:
+        fetcher = GitHubContextFetcher(diag, client=client)
+        res = await fetcher.fetch(
+            "https://github.com/n22tk05/Fluencieer/issues",
+            today=date(2026, 12, 14),
+        )
+
+    assert res.ok is True
+    assert "updated 2026-12-13 (yesterday)" in res.notes
+    assert "created 2026-12-10 (4 days ago, this week)" in res.notes
+    assert "author=@n22tk05" in res.notes
+    assert "assignees=@dev1" in res.notes
+    assert "milestone=M2" in res.notes
+    assert "closed 2026-12-05 (9 days ago, last week)" in res.notes
+    assert "updated 2026-12-14 (today)" in res.notes
+    print("\n============= FORMATTED ISSUES WITH TIMESTAMPS & METADATA (MOCK) =============")
+    print(res.notes)
+    print("==============================================================================\n")
+
+
+def test_merge_github_notes_replaces_stale_same_repo_block_and_keeps_manual_notes() -> None:
+    stale = (
+        "My custom meeting intro.\n\n"
+        "GitHub Issues (n22tk05/Fluencieer) — 6 mục\n\n"
+        "### #6 [open] old snapshot\nOld body"
+    )
+    fresh = (
+        "GitHub Issues (n22tk05/Fluencieer) — 7 mục\n\n"
+        "### #7 [open] fix(voice): delay | updated 2026-12-14 (today)\n"
+        "### #6 [open] new snapshot"
+    )
+    merged = merge_github_notes(stale, fresh, "n22tk05/Fluencieer")
+    assert "My custom meeting intro." in merged
+    assert "6 mục" not in merged
+    assert merged.count("GitHub Issues (n22tk05/Fluencieer)") == 1
+    assert "#7 [open] fix(voice): delay" in merged
+
+    # Repeated re-fetch never stacks duplicates
+    merged2 = merge_github_notes(merged, fresh, "n22tk05/Fluencieer")
+    assert merged2.count("GitHub Issues (n22tk05/Fluencieer)") == 1
+
+
+@live_test
+async def test_live_fluencieer_issues_context_hints(urls: list[str] | None = None) -> None:
+    """Fetch full live GitHub issues/PR (with all timestamps, metadata, comments, sub-issues),
+    print everything clearly, and test temporal + semantic context hints."""
     from app.context_manager import ContextManager
 
     ServerConfig.from_env()
-    cli_urls: list[str] = list(request.config.getoption("--url") or [])
+    cli_urls: list[str] = list(urls or [])
     target_url = cli_urls[0].strip() if cli_urls else "https://github.com/n22tk05/Fluencieer/issues"
 
     diag = DiagnosticsBuffer()
     fetcher = GitHubContextFetcher(diag)
     res = await fetcher.fetch(target_url)
 
-    print(f"\n================ FETCHED REPO ISSUES ({target_url}) ================")
-    print(f"OK: {res.ok} | Issues: {res.issue_count} | Latency: {res.latency_ms} ms")
+    print(f"\n================ FETCHED FULL GITHUB CONTEXT ({target_url}) ================")
+    print(f"OK      : {res.ok} | Latency: {res.latency_ms} ms")
+    print(f"Repo    : {res.repo} | Kind: {res.kind} | State: {res.state}")
+    print(f"Title   : {res.title}")
+    print(f"Issues  : {res.issue_count} | Comments: {res.comment_count}")
+    print(f"Labels  : {', '.join(res.labels) if res.labels else '(none)'}")
+    print("----------------------------------------------------------------------------")
+    print(res.notes)
+    print("============================================================================\n")
     assert res.ok is True, f"Failed to fetch {target_url}: {res.error_code} ({res.message_vi})"
 
     cm = ContextManager()
     chunks = cm.ingest_document(res.notes)
-    print(f"Indexed chunks: {chunks}\n")
+    print(f"================ INDEXED CHUNKS & PARSED TIMESTAMPS ({chunks} chunks) ================")
+    for idx, ch in enumerate(cm._retriever._chunks, start=1):
+        print(
+            f"  [{idx}] date={ch.chunk_date} | label={ch.date_label or '(none)'} "
+            f"| closed={ch.is_closed} | epic={ch.is_epic} | tokens={ch.token_count}"
+        )
+        print(f"      heading: {ch.heading}")
+    print("\n================ PINNED PREFIX (DAY-ONLY ANCHOR) ================")
+    print(cm.build_pinned_prefix())
+    print("=================================================================\n")
 
     sample_opponent_questions = [
         "Can we talk about the GitHub issue fetcher we planned for pre-meeting prep?",
         "What about the repetition bug when there are no meeting notes?",
         "How is the 60-minute Dual-Socket soak test going on Google Meet?",
-        "Do we still need the BYOK Gemini API key UI in the Side Panel?",
+        "What issue did we update recently or yesterday?",
+        "What happened last week on this repo?",
         "By the way, did you have lunch yet?",
     ]
 
@@ -387,3 +490,7 @@ async def test_live_fluencieer_issues_context_hints(request: pytest.FixtureReque
             print(f"[ĐỐI PHƯƠNG] {q}  (không có ngữ cảnh khớp)")
     print("============================================================================\n")
     assert matched_any is True
+
+
+if __name__ == "__main__":
+    run_file(globals())

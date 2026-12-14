@@ -6,9 +6,10 @@ import asyncio
 import json
 import time
 
-import pytest
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from _runner import assert_raises, run_file
 
 from app.auth import AuthManager
 from app.config import ServerConfig
@@ -18,7 +19,6 @@ from app.ws_server import LocalWebSocketServer, WS_CLOSE_AUTH_FAILED, WS_CLOSE_C
 ALLOWED_ORIGIN = "chrome-extension://fluencieertestid0000000000000000"
 
 
-@pytest.mark.asyncio
 async def test_ws_rejects_bad_origin_and_auth_timeout() -> None:
     cfg = ServerConfig(
         ws_port=0,
@@ -33,22 +33,21 @@ async def test_ws_rejects_bad_origin_and_auth_timeout() -> None:
 
     try:
         # 1. Unauthorized Origin -> HTTP 403 during upgrade
-        with pytest.raises(InvalidStatus) as exc_info:
+        with assert_raises(InvalidStatus) as exc_info:
             async with websockets.connect(url, origin="https://evil.example"):
                 pass
-        assert exc_info.value.response.status_code == 403
+        assert exc_info.value is not None and exc_info.value.response.status_code == 403
 
         # 2. Valid Origin but silent client -> closed with 4401 within timeout
         async with websockets.connect(url, origin=ALLOWED_ORIGIN) as ws:
-            with pytest.raises(ConnectionClosed) as close_exc:
+            with assert_raises(ConnectionClosed) as close_exc:
                 await asyncio.wait_for(ws.recv(), timeout=1.5)
-            assert close_exc.value.rcvd is not None
+            assert close_exc.value is not None and close_exc.value.rcvd is not None
             assert close_exc.value.rcvd.code == WS_CLOSE_AUTH_FAILED
     finally:
         await server.stop()
 
 
-@pytest.mark.asyncio
 async def test_ws_pair_max_clients_one_and_fast_disconnect_hook() -> None:
     cfg = ServerConfig(
         ws_port=0,
@@ -78,9 +77,9 @@ async def test_ws_pair_max_clients_one_and_fast_disconnect_hook() -> None:
 
             # 2nd concurrent client must be rejected with 4409
             async with websockets.connect(url, origin=ALLOWED_ORIGIN) as ws2:
-                with pytest.raises(ConnectionClosed) as close_exc:
+                with assert_raises(ConnectionClosed) as close_exc:
                     await asyncio.wait_for(ws2.recv(), timeout=1.0)
-                assert close_exc.value.rcvd is not None
+                assert close_exc.value is not None and close_exc.value.rcvd is not None
                 assert close_exc.value.rcvd.code == WS_CLOSE_CLIENT_BUSY
 
             # Ping/pong works over authenticated channel
@@ -105,3 +104,7 @@ async def test_ws_pair_max_clients_one_and_fast_disconnect_hook() -> None:
             assert reply3["type"] == "auth.ok"
     finally:
         await server.stop()
+
+
+if __name__ == "__main__":
+    run_file(globals())

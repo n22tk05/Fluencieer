@@ -7,8 +7,9 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import websockets
+
+from _runner import run_file
 
 from app.config import ServerConfig
 from app.diagnostics import DiagnosticsBuffer
@@ -44,7 +45,6 @@ def _silence_frame() -> bytes:
     return b"\x00\x00" * FRAME_SAMPLES
 
 
-@pytest.mark.asyncio
 async def test_local_opponent_stt_vad_decodes_with_vocab_prompt_and_wipes_cleanly() -> None:
     events: list[OpponentTranscriptEvent] = []
     fake_model = FakeWhisperModel("Can you explain ARP poisoning mechanics?")
@@ -89,7 +89,6 @@ async def test_local_opponent_stt_vad_decodes_with_vocab_prompt_and_wipes_cleanl
         await stt.stop()
 
 
-@pytest.mark.asyncio
 async def test_ws_channel_0x02_routes_to_opponent_stt_and_updates_context() -> None:
     cfg = ServerConfig(ws_port=0, extension_id="fluencieertestid0000000000000000")
     app = FluencieerLocalServer(cfg)
@@ -160,3 +159,7 @@ def test_clean_whisper_text_drops_repetition_loops() -> None:
         _clean_whisper_text("Now we will watch the video and check the latency.")
         == "Now we will watch the video and check the latency."
     )
+
+
+if __name__ == "__main__":
+    run_file(globals())

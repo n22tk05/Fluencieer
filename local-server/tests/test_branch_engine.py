@@ -6,8 +6,9 @@ import asyncio
 import json
 
 import httpx
-import pytest
 import websockets
+
+from _runner import run_file
 
 from app.branch_engine import BranchEngine
 from app.config import ServerConfig
@@ -26,7 +27,6 @@ def _sse_body(tokens: list[str], *, stopped_limit: bool = False) -> bytes:
     return "".join(lines).encode("utf-8")
 
 
-@pytest.mark.asyncio
 async def test_branch_engine_parallel_fact_locking_and_3slot_prefill() -> None:
     prefilled_slots: list[int] = []
     stream_slots: list[int] = []
@@ -88,7 +88,6 @@ async def test_branch_engine_parallel_fact_locking_and_3slot_prefill() -> None:
     assert len(partials) >= 2
 
 
-@pytest.mark.asyncio
 async def test_branch_engine_divergent_confidence_floor_drops_junk() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -130,7 +129,6 @@ async def test_branch_engine_divergent_confidence_floor_drops_junk() -> None:
     assert all("Mr" not in b.en for b in res.branches)
 
 
-@pytest.mark.asyncio
 async def test_ws_phase2_context_vocab_and_session_end_wipe() -> None:
     cfg = ServerConfig(
         ws_port=0,
@@ -174,7 +172,6 @@ async def test_ws_phase2_context_vocab_and_session_end_wipe() -> None:
         await app.stop()
 
 
-@pytest.mark.asyncio
 async def test_context_prompt_and_branch_engine_have_no_double_space_and_block_cjk_partials() -> None:
     from app.context_manager import ContextManager
 
@@ -233,7 +230,6 @@ async def test_context_prompt_and_branch_engine_have_no_double_space_and_block_c
     assert res.branches[0].en == "checkout button on Safari"
 
 
-@pytest.mark.asyncio
 async def test_ws_pause_trigger_is_preempted_concurrently_by_branch_lock() -> None:
     cfg = ServerConfig(
         ws_port=0,
@@ -284,7 +280,6 @@ async def test_ws_pause_trigger_is_preempted_concurrently_by_branch_lock() -> No
         await app.stop()
 
 
-@pytest.mark.asyncio
 async def test_low_prob_relative_floor_and_grounded_fallback() -> None:
     """When top1_prob < 0.15 (open-ended turn), keep 2-3 relative branches at conservative temps;
     if all starter branches get filtered out, run 1 grounded low-temp free-decode fallback."""
@@ -370,3 +365,7 @@ async def test_low_prob_relative_floor_and_grounded_fallback() -> None:
     assert len(res2.branches) == 1
     assert res2.branches[0].en == "for your quick help"
     assert res2.branches[0].speak_reason == "grounded_fallback"
+
+
+if __name__ == "__main__":
+    run_file(globals())

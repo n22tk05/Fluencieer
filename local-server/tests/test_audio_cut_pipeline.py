@@ -8,8 +8,9 @@ import sys
 from pathlib import Path
 
 import httpx
-import pytest
 import websockets
+
+from _runner import SkipTest, run_file
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -29,8 +30,9 @@ def _sse_body(tokens: list[str]) -> bytes:
     return "".join(lines).encode("utf-8")
 
 
-@pytest.mark.skipif(not DEFAULT_AUDIO_DIR.exists(), reason="Local sandbox-test/audio_samples/long not present")
 def test_load_and_cut_wav_handles_16khz_mono_and_48khz_stereo_random_cut() -> None:
+    if not DEFAULT_AUDIO_DIR.exists():
+        raise SkipTest("Local sandbox-test/audio_samples/long not present")
     wav_16k = DEFAULT_AUDIO_DIR / "L01_5s.wav"
     wav_48k = DEFAULT_AUDIO_DIR / "L05_20s.wav"
 
@@ -51,9 +53,9 @@ def test_load_and_cut_wav_handles_16khz_mono_and_48khz_stereo_random_cut() -> No
         assert abs(len(pcm2) - (3.5 * 16000 * 2)) <= 640
 
 
-@pytest.mark.skipif(not DEFAULT_AUDIO_DIR.exists(), reason="Local sandbox-test/audio_samples/long not present")
-@pytest.mark.asyncio
 async def test_audio_cut_streams_with_context_and_generates_context_grounded_branches() -> None:
+    if not DEFAULT_AUDIO_DIR.exists():
+        raise SkipTest("Local sandbox-test/audio_samples/long not present")
     wav_files = sorted(DEFAULT_AUDIO_DIR.glob("*.wav"))
     assert wav_files
     pcm, cut_sec, _total, _meta = load_and_cut_wav_pcm16(wav_files[0], cut_sec=2.0)
@@ -165,3 +167,7 @@ async def test_audio_cut_streams_with_context_and_generates_context_grounded_bra
                 )
         finally:
             await app.stop()
+
+
+if __name__ == "__main__":
+    run_file(globals())
