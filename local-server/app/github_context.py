@@ -17,6 +17,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -40,7 +41,7 @@ _GITHUB_LIST_PATH_RE = re.compile(
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`([^`\n]{1,80})`")
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^>]*)?/?>")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
 _RAW_URL_RE = re.compile(r"https?://\S+")
 _COMMIT_SHA_RE = re.compile(r"\b[0-9a-f]{40}\b", re.IGNORECASE)
@@ -172,23 +173,177 @@ def _extract_labels(raw_labels: Any) -> list[str]:
     return labels
 
 
+def _parse_iso_date(raw: Any) -> date | None:
+    """Parse a GitHub ISO-8601 timestamp (e.g. `2026-12-13T14:22:00Z`) into a UTC `date`."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if len(s) < 10:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).date()
+    except ValueError:
+        try:
+            return date.fromisoformat(s[:10])
+        except ValueError:
+            return None
+
+
+def format_relative_date(target: date, today: date | None = None) -> str:
+    """Format `target` as `YYYY-MM-DD (human relative)` so small LLMs never do calendar math."""
+    ref = today or date.today()
+    delta = (ref - target).days
+    iso = target.isoformat()
+    if delta == 0:
+        rel = "today"
+    elif delta == 1:
+        rel = "yesterday"
+    elif 2 <= delta <= 6:
+        rel = f"{delta} days ago, this week"
+    elif 7 <= delta <= 13:
+        rel = f"{delta} days ago, last week"
+    elif 14 <= delta <= 27:
+        weeks = delta // 7
+        rel = f"{weeks} weeks ago"
+    elif 28 <= delta <= 59:
+        rel = "last month"
+    elif delta >= 60:
+        months = max(2, delta // 30)
+        rel = f"{months} months ago"
+    else:
+        rel = f"in {-delta}d"
+    return f"{iso} ({rel})"
+
+
+def _format_issue_timeline(item: dict[str, Any], *, today: date | None = None) -> str:
+    """Build a compact temporal stamp from GitHub `closed_at` / `updated_at` / `created_at`."""
+    state = str(item.get("state") or "").strip().lower()
+    closed_d = _parse_iso_date(item.get("closed_at"))
+    updated_d = _parse_iso_date(item.get("updated_at"))
+    created_d = _parse_iso_date(item.get("created_at"))
+    if state == "closed" and closed_d is not None:
+        return f"closed {format_relative_date(closed_d, today)}"
+    if updated_d is not None:
+        return f"updated {format_relative_date(updated_d, today)}"
+    if created_d is not None:
+        return f"created {format_relative_date(created_d, today)}"
+    return ""
+
+
+def _extract_meta_line(
+    item: dict[str, Any],
+    *,
+    today: date | None = None,
+    primary_timeline: str = "",
+) -> str:
+    """Extract compact metadata (author, assignees, milestone, plus non-duplicate dates)."""
+    parts: list[str] = []
+    user = item.get("user")
+    if isinstance(user, dict) and user.get("login"):
+        parts.append(f"author=@{str(user['login']).strip()}")
+
+    raw_assignees = item.get("assignees")
+    if isinstance(raw_assignees, list):
+        names = [
+            f"@{str(a['login']).strip()}"
+            for a in raw_assignees
+            if isinstance(a, dict) and a.get("login")
+        ]
+        if names:
+            parts.append(f"assignees={', '.join(names[:5])}")
+
+    milestone = item.get("milestone")
+    if isinstance(milestone, dict) and milestone.get("title"):
+        parts.append(f"milestone={str(milestone['title']).strip()}")
+
+    created_d = _parse_iso_date(item.get("created_at"))
+    updated_d = _parse_iso_date(item.get("updated_at"))
+    closed_d = _parse_iso_date(item.get("closed_at"))
+    if created_d is not None:
+        c_str = f"created {format_relative_date(created_d, today)}"
+        if c_str != primary_timeline:
+            parts.append(c_str)
+    if updated_d is not None and updated_d != created_d:
+        u_str = f"updated {format_relative_date(updated_d, today)}"
+        if u_str != primary_timeline:
+            parts.append(u_str)
+    if closed_d is not None:
+        cl_str = f"closed {format_relative_date(closed_d, today)}"
+        if cl_str != primary_timeline:
+            parts.append(cl_str)
+
+    return " | ".join(parts)
+
+
+_GITHUB_BLOCK_HEADER_RE = re.compile(
+    r"^GitHub (?:Issues|Pull Requests|Issue #\d+|PR #\d+)\s*\(([^)]+)\)",
+    re.MULTILINE,
+)
+
+
+def merge_github_notes(existing_notes: str, new_notes: str, repo: str) -> str:
+    """Replace any previously fetched GitHub block for `repo` instead of stacking duplicates.
+
+    Preserves user-typed notes and GitHub blocks from other repositories cleanly.
+    """
+    existing = (existing_notes or "").strip()
+    fresh = (new_notes or "").strip()
+    if not existing:
+        return fresh
+    if not fresh:
+        return existing
+
+    # Split existing text into segments starting at each `GitHub ... (owner/repo)` header
+    matches = list(_GITHUB_BLOCK_HEADER_RE.finditer(existing))
+    if not matches:
+        return f"{existing}\n\n{fresh}"
+
+    kept_parts: list[str] = []
+    prefix = existing[: matches[0].start()].strip()
+    if prefix:
+        kept_parts.append(prefix)
+
+    target_repo = repo.strip().lower()
+    for i, m in enumerate(matches):
+        seg_start = m.start()
+        seg_end = matches[i + 1].start() if (i + 1) < len(matches) else len(existing)
+        seg_repo = m.group(1).strip().lower()
+        if seg_repo == target_repo:
+            # Drop stale snapshot for the same repo so re-fetching replaces cleanly
+            continue
+        seg = existing[seg_start:seg_end].strip()
+        if seg:
+            kept_parts.append(seg)
+
+    kept_parts.append(fresh)
+    return "\n\n".join(kept_parts).strip()
+
+
 def _format_github_notes(
     ref: ParsedGitHubRef,
     issue_data: dict[str, Any],
     comments_data: list[dict[str, Any]],
     sub_issues_data: list[dict[str, Any]] | None = None,
+    *,
+    today: date | None = None,
 ) -> tuple[str, str, str, tuple[str, ...], int, int]:
     title = str(issue_data.get("title") or "").strip()
     state = str(issue_data.get("state") or "").strip()
     labels = _extract_labels(issue_data.get("labels"))
+    timeline = _format_issue_timeline(issue_data, today=today)
+    meta_line = _extract_meta_line(issue_data, today=today, primary_timeline=timeline)
 
     body = clean_github_markdown(str(issue_data.get("body") or ""))
     kind_label = "PR" if ref.kind == "pr" else "Issue"
     header = f"GitHub {kind_label} #{ref.number} ({ref.owner}/{ref.repo}): {title}"
     if state:
         header += f" [{state}]"
+    if timeline:
+        header += f" | {timeline}"
 
     sections: list[str] = [header]
+    if meta_line:
+        sections.append(f"Metadata: {meta_line}")
     if labels:
         sections.append(f"Labels: {', '.join(labels[:10])}")
     if body:
@@ -204,7 +359,13 @@ def _format_github_notes(
         sub_body = clean_github_markdown(str(sub.get("body") or ""))
         if not sub_title:
             continue
-        line = f"- #{sub_num} [{sub_state}] {sub_title}" if sub_num else f"- {sub_title}"
+        sub_time = _format_issue_timeline(sub, today=today)
+        sub_time_str = f" ({sub_time})" if sub_time else ""
+        line = (
+            f"- #{sub_num} [{sub_state}] {sub_title}{sub_time_str}"
+            if sub_num
+            else f"- {sub_title}{sub_time_str}"
+        )
         if sub_body:
             line += f"\n  {sub_body[:400]}"
         sub_lines.append(line)
@@ -220,7 +381,11 @@ def _format_github_notes(
         cleaned = clean_github_markdown(str(comment.get("body") or ""))
         if not cleaned:
             continue
-        comment_lines.append(f"- {author}: {cleaned[:600]}")
+        c_date = _parse_iso_date(comment.get("updated_at") or comment.get("created_at"))
+        if c_date is not None:
+            comment_lines.append(f"- {author} ({format_relative_date(c_date, today)}): {cleaned[:600]}")
+        else:
+            comment_lines.append(f"- {author}: {cleaned[:600]}")
 
     if comment_lines:
         sections.append("Discussion:\n" + "\n".join(comment_lines))
@@ -234,6 +399,8 @@ def _format_github_notes(
 def _format_github_issues_list(
     ref: ParsedGitHubRef,
     items: list[dict[str, Any]],
+    *,
+    today: date | None = None,
 ) -> tuple[str, str, tuple[str, ...], int]:
     is_pulls = ref.kind == "pulls_list"
     filtered: list[dict[str, Any]] = []
@@ -267,8 +434,13 @@ def _format_github_issues_list(
                 seen_labels.add(lb.lower())
                 all_labels.append(lb)
         body = clean_github_markdown(str(item.get("body") or ""))
+        timeline = _format_issue_timeline(item, today=today)
+        meta_line = _extract_meta_line(item, today=today, primary_timeline=timeline)
+        time_str = f" | {timeline}" if timeline else ""
         label_str = f" | Labels: {', '.join(labels[:5])}" if labels else ""
-        block = f"### #{num} [{state}] {title}{label_str}"
+        block = f"### #{num} [{state}] {title}{time_str}{label_str}"
+        if meta_line:
+            block += f"\nMetadata: {meta_line}"
         if body:
             block += f"\n{body[:500]}"
         sections.append(block)
@@ -332,7 +504,13 @@ class GitHubContextFetcher:
         self._external_client = client
         self._timeout_sec = timeout_sec
 
-    async def fetch(self, url: str, *, token: str | None = None) -> GitHubFetchResult:
+    async def fetch(
+        self,
+        url: str,
+        *,
+        token: str | None = None,
+        today: date | None = None,
+    ) -> GitHubFetchResult:
         ref = parse_github_url(url)
         if ref is None:
             return GitHubFetchResult(
@@ -351,6 +529,7 @@ class GitHubContextFetcher:
             "Accept": "application/vnd.github+json",
             "User-Agent": "Fluencieer-LocalServer/0.1",
             "X-GitHub-Api-Version": "2022-11-28",
+            "Cache-Control": "no-cache",
         }
         if auth_token:
             headers["Authorization"] = f"Bearer {auth_token}"
@@ -359,7 +538,7 @@ class GitHubContextFetcher:
         if is_list:
             primary_url = (
                 f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues"
-                f"?state=all&per_page={MAX_LIST_ISSUES}"
+                f"?state=all&sort=updated&direction=desc&per_page={MAX_LIST_ISSUES}"
             )
             comments_url: str | None = None
             sub_issues_url: str | None = None
@@ -448,7 +627,7 @@ class GitHubContextFetcher:
 
         if is_list:
             items = primary_data if isinstance(primary_data, list) else []
-            notes, title, labels, issue_count = _format_github_issues_list(ref, items)
+            notes, title, labels, issue_count = _format_github_issues_list(ref, items, today=today)
             self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
             log_event(
                 "PREP/GITHUB",
@@ -495,6 +674,7 @@ class GitHubContextFetcher:
             primary_data if isinstance(primary_data, dict) else {},
             comments_data,
             sub_issues_data,
+            today=today,
         )
         self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
         log_event(

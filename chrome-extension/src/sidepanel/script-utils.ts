@@ -52,8 +52,30 @@ export function combineScriptNoDup(prefix: string, locked: string): string {
   if (!l) return p;
   if (p.toLowerCase().endsWith(l.toLowerCase())) return p;
 
-  // Normalize hyphens & punctuation so "...speech-to-text." + "speech to text..." never duplicates
+  // Fuzzy tail-overlap guard: if user already read the locked branch aloud (with 1-2 STT misheard words),
+  // never append `locked` a second time onto the end of `prefix`!
   const pWords = normWords(p);
+  const lWords = normWords(l);
+  if (lWords.length >= 3 && pWords.length >= lWords.length - 1) {
+    const tailWin = pWords.slice(-(lWords.length + 6));
+    const tailCounts = new Map<string, number>();
+    for (const w of tailWin) {
+      tailCounts.set(w, (tailCounts.get(w) ?? 0) + 1);
+    }
+    let matched = 0;
+    for (const lw of lWords) {
+      const avail = tailCounts.get(lw) ?? 0;
+      if (avail > 0) {
+        matched += 1;
+        tailCounts.set(lw, avail - 1);
+      }
+    }
+    if (matched / lWords.length >= 0.6) {
+      return p;
+    }
+  }
+
+  // Normalize hyphens & punctuation so "...speech-to-text." + "speech to text..." never duplicates
   const lRaw = l.split(/\s+/);
   const lNorm = lRaw.map((w) => w.toLowerCase().replace(/[^a-z0-9']+/g, ""));
   const pFlatTail = pWords.slice(-8).join("");

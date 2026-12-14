@@ -10,7 +10,9 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 
 import numpy as np
 
@@ -25,10 +27,48 @@ _COMPOUND_NUM_RE = re.compile(
 )
 _REF_ID_RE = re.compile(r"(?:#|bug\s*#?|issue\s*#?|pr\s*#?|ticket\s*#?)(\d{1,6})\b", re.IGNORECASE)
 _LABEL_TAIL_RE = re.compile(r"\s*\|\s*Labels:.*$", re.IGNORECASE)
+_TIMELINE_TAG_RE = re.compile(
+    r"\s*\|\s*(?:closed|updated|created)\s+\d{4}-\d{2}-\d{2}(?:\s*\([^)]*\))?",
+    re.IGNORECASE,
+)
 _LLM_HEADING_NOISE_RE = re.compile(
     r"^(?:#\d+\s*)?(?:\[(?:open|closed|merged)\]\s*)?(?:(?:feat|fix|perf|docs|chore|refactor|test|epic)(?:\([^)]*\))?:\s*)?",
     re.IGNORECASE,
 )
+_GITHUB_DATE_RE = re.compile(
+    r"\b(?P<action>closed|updated|created)\s+(?P<iso>\d{4}-\d{2}-\d{2})\b",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_DMY_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_MON_PATTERN = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+_MD_TEXT_DATE_RE = re.compile(
+    rf"\b(?P<mon>{_MON_PATTERN})\.?\s+(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<year>\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+_DAY_MON_TEXT_DATE_RE = re.compile(
+    rf"\b(?P<day>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<mon>{_MON_PATTERN})\.?(?:,?\s+(?P<year>\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+_DAYS_AGO_RE = re.compile(r"\b(\d{1,2})\s*(?:days?|ngày)\s*(?:ago|trước)\b", re.IGNORECASE)
+_WEEKS_AGO_RE = re.compile(r"\b(\d{1,2})\s*(?:weeks?|tuần)\s*(?:ago|trước)\b", re.IGNORECASE)
 
 
 _EPIC_RE = re.compile(
@@ -46,10 +86,174 @@ def _is_epic_chunk(heading: str, body: str) -> bool:
 
 
 def _clean_heading_for_llm(heading: str) -> str:
-    """Strip GitHub issue numbers, states, conventional-commit prefixes, and label tails for natural LLM prose."""
-    cleaned = _LABEL_TAIL_RE.sub("", heading).strip()
+    """Strip GitHub issue numbers, states, conventional-commit prefixes, timeline & label tails."""
+    cleaned = _LABEL_TAIL_RE.sub("", heading)
+    cleaned = _TIMELINE_TAG_RE.sub("", cleaned).strip()
     cleaned = _LLM_HEADING_NOISE_RE.sub("", cleaned).strip(" :-")
     return cleaned
+
+
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    if year < 2000 or year > 2100:
+        return None
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _parse_dates_in_text(text: str, today: date) -> list[date]:
+    """Extract calendar dates (`YYYY-MM-DD`, `DD/MM/YYYY`, `Dec 5`, `5 Dec 2026`) from prose."""
+    found: list[date] = []
+    for y_s, m_s, d_s in _ISO_DATE_RE.findall(text):
+        d = _safe_date(int(y_s), int(m_s), int(d_s))
+        if d is not None:
+            found.append(d)
+    for d_s, m_s, y_s in _DMY_DATE_RE.findall(text):
+        d = _safe_date(int(y_s), int(m_s), int(d_s))
+        if d is not None:
+            found.append(d)
+    for rx in (_MD_TEXT_DATE_RE, _DAY_MON_TEXT_DATE_RE):
+        for match in rx.finditer(text):
+            mon = _MONTH_MAP.get(match.group("mon").lower())
+            if mon is None:
+                continue
+            day_i = int(match.group("day"))
+            year_raw = match.group("year")
+            if year_raw:
+                d = _safe_date(int(year_raw), mon, day_i)
+            else:
+                d = _safe_date(today.year, mon, day_i)
+                if d is not None and (d - today).days > 30:
+                    d = _safe_date(today.year - 1, mon, day_i)
+            if d is not None:
+                found.append(d)
+    return found
+
+
+def _extract_chunk_date(heading: str, body: str, today: date) -> tuple[date | None, str]:
+    """Extract the primary calendar date and optional action (`closed`/`updated`/`created`) of a chunk."""
+    gh = _GITHUB_DATE_RE.search(heading)
+    if gh:
+        try:
+            return date.fromisoformat(gh.group("iso")), gh.group("action").lower()
+        except ValueError:
+            pass
+    h_dates = _parse_dates_in_text(heading, today)
+    if h_dates:
+        return max(h_dates), ""
+    b_dates = _parse_dates_in_text(body, today)
+    if b_dates:
+        return max(b_dates), ""
+    return None, ""
+
+
+def _format_compact_relative(target: date, today: date) -> str:
+    """Short relative time badge for UI hints (e.g. `today`, `yesterday`, `last week`)."""
+    delta = (today - target).days
+    if delta == 0:
+        return "today"
+    if delta == 1:
+        return "yesterday"
+    if 2 <= delta <= 6:
+        return f"{delta}d ago"
+    if 7 <= delta <= 13:
+        return "last week"
+    if 14 <= delta <= 27:
+        return f"{delta // 7}w ago"
+    if 28 <= delta <= 59:
+        return "last month"
+    if delta >= 60:
+        return target.strftime("%b %Y")
+    return target.isoformat()
+
+
+def _format_llm_date_label(target: date, action: str, today: date) -> str:
+    """Human-readable date stamp embedded in `DocumentChunk.formatted` for Qwen2.5 1.5B."""
+    delta = (today - target).days
+    if delta == 0:
+        rel = "today"
+    elif delta == 1:
+        rel = "yesterday"
+    elif 2 <= delta <= 6:
+        rel = f"{delta} days ago, this week"
+    elif 7 <= delta <= 13:
+        rel = f"{delta} days ago, last week"
+    elif 14 <= delta <= 27:
+        rel = f"{delta // 7} weeks ago"
+    elif 28 <= delta <= 59:
+        rel = "last month"
+    elif delta >= 60:
+        rel = f"{max(2, delta // 30)} months ago"
+    else:
+        rel = f"in {-delta}d"
+    prefix = f"{action} " if action else ""
+    return f"{prefix}{target.isoformat()}, {rel}"
+
+
+def _extract_temporal_intent(query: str, today: date) -> tuple[date | None, date | None, bool]:
+    """Parse temporal references from a live spoken query -> `(window_start, window_end, wants_latest)`."""
+    q = query.lower()
+    if any(p in q for p in ("yesterday", "hôm qua")):
+        d = today - timedelta(days=1)
+        return d, d, False
+    if any(p in q for p in ("today", "hôm nay")):
+        return today, today, True
+    if any(p in q for p in ("last week", "tuần trước")):
+        return today - timedelta(days=14), today - timedelta(days=5), False
+    if any(p in q for p in ("this week", "tuần này")):
+        return today - timedelta(days=6), today, False
+    if any(p in q for p in ("last month", "tháng trước")):
+        return today - timedelta(days=45), today - timedelta(days=18), False
+
+    m_days = _DAYS_AGO_RE.search(q)
+    if m_days:
+        n = int(m_days.group(1))
+        return today - timedelta(days=n + 1), today - timedelta(days=max(0, n - 1)), False
+
+    m_weeks = _WEEKS_AGO_RE.search(q)
+    if m_weeks:
+        n = int(m_weeks.group(1))
+        return today - timedelta(days=n * 7 + 3), today - timedelta(days=max(0, n * 7 - 3)), False
+
+    explicit = _parse_dates_in_text(query, today)
+    if explicit:
+        d = explicit[-1]
+        return d, d, False
+
+    wants_latest = any(
+        w in q for w in ("latest", "newest", "recent", "recently", "mới nhất", "gần đây")
+    )
+    return None, None, wants_latest
+
+
+def _temporal_score_adjustment(
+    chunk_date: date | None,
+    intent: tuple[date | None, date | None, bool],
+    today: date,
+) -> tuple[float, bool]:
+    """Return `(multiplier, exact_window_match)` for a chunk under the detected temporal intent."""
+    w_start, w_end, wants_latest = intent
+    if w_start is not None and w_end is not None:
+        if chunk_date is None:
+            return 0.78, False
+        if w_start <= chunk_date <= w_end:
+            return 1.50, True
+        if (w_start - timedelta(days=2)) <= chunk_date <= (w_end + timedelta(days=2)):
+            return 1.15, False
+        return 0.65, False
+    if wants_latest:
+        if chunk_date is None:
+            return 0.90, False
+        age = max(0, (today - chunk_date).days)
+        if age <= 2:
+            return 1.35, False
+        if age <= 7:
+            return 1.18, False
+        if age <= 14:
+            return 1.05, False
+        return 0.85, False
+    return 1.0, False
 _STOP_TERMS = frozenset(
     {
         "the", "and", "for", "that", "this", "with", "from", "have", "will", "would",
@@ -132,6 +336,8 @@ class DocumentChunk:
     doc_len: int = 0
     is_closed: bool = False
     is_epic: bool = False
+    chunk_date: date | None = None
+    date_label: str = ""
 
     @property
     def heading(self) -> str:
@@ -146,12 +352,13 @@ class DocumentChunk:
         """Format chunk for LLM prompt as clean spoken-friendly facts (never raw commit/issue title syntax)."""
         b = re.sub(r"\s+", " ", self.body).strip()
         h = _clean_heading_for_llm(self.heading)
+        topic = f"{h} ({self.date_label})" if (h and self.date_label) else (h or self.date_label)
         if b and len(b.split()) >= 8:
             # Put topic label cleanly without raw `[#1 [open] feat(...):]` so 1.5B LLM won't parrot titles
-            return f"Topic ({h}): {b}" if h else b
-        if h and b:
-            return f"{h}: {b}"
-        return b or h
+            return f"Topic ({topic}): {b}" if topic else b
+        if topic and b:
+            return f"{topic}: {b}"
+        return b or topic
 
     def zero_fill(self) -> None:
         if self.heading_buf:
@@ -163,6 +370,8 @@ class DocumentChunk:
         self.term_freq.clear()
         self.token_count = 0
         self.doc_len = 0
+        self.chunk_date = None
+        self.date_label = ""
 
 
 class LocalDocumentRetriever:
@@ -171,8 +380,9 @@ class LocalDocumentRetriever:
     def __init__(
         self,
         *,
-        max_chunk_tokens: int = 115,
+        max_chunk_tokens: int = 155,
         embedder: EmbedderProtocol | None = None,
+        today_provider: Callable[[], date] | None = None,
     ) -> None:
         self._max_chunk_tokens = max_chunk_tokens
         self._chunks: list[DocumentChunk] = []
@@ -180,6 +390,7 @@ class LocalDocumentRetriever:
         self._avg_len: float = 1.0
         self._embedder: EmbedderProtocol = embedder or LocalSemanticEmbedder()
         self._embeddings: np.ndarray | None = None
+        self._today_provider: Callable[[], date] = today_provider or date.today
 
     @property
     def chunk_count(self) -> int:
@@ -189,7 +400,7 @@ class LocalDocumentRetriever:
     def total_tokens(self) -> int:
         return sum(c.token_count for c in self._chunks)
 
-    def format_all_clean(self, *, max_tokens: int = 650) -> str | None:
+    def format_all_clean(self, *, max_tokens: int = 950) -> str | None:
         """If the full cleaned document fits within `max_tokens`, return ALL of it for Pinned Prefix."""
         if not self._chunks:
             return None
@@ -282,6 +493,13 @@ class LocalDocumentRetriever:
             tf[ht] += 2
         if not tf:
             return
+        today = self._today_provider()
+        chunk_date, date_action = _extract_chunk_date(h_clean, b_clean, today)
+        date_label = (
+            _format_llm_date_label(chunk_date, date_action, today)
+            if chunk_date is not None
+            else ""
+        )
         chunk = DocumentChunk(
             heading_buf=bytearray(h_clean.encode("utf-8")),
             body_buf=bytearray(b_clean.encode("utf-8")),
@@ -290,6 +508,8 @@ class LocalDocumentRetriever:
             doc_len=sum(tf.values()),
             is_closed="[closed]" in h_clean.lower(),
             is_epic=_is_epic_chunk(h_clean, b_clean),
+            chunk_date=chunk_date,
+            date_label=date_label,
         )
         self._chunks.append(chunk)
         for term in tf:
@@ -364,12 +584,16 @@ class LocalDocumentRetriever:
         max_bm25 = max(bm25_raw) if bm25_raw else 0.0
         q_low = query.lower()
         wants_epic = any(w in q_low for w in ("epic", "milestone", "overview", "roadmap"))
+        today = self._today_provider()
+        has_dated_chunks = any(c.chunk_date is not None for c in self._chunks)
+        temporal_intent = _extract_temporal_intent(query, today) if has_dated_chunks else (None, None, False)
 
         scored: list[tuple[float, int, DocumentChunk]] = []
         for idx, chunk in enumerate(self._chunks):
             explicit_ref = bool(
                 q_refs and chunk.heading and (q_refs & set(_REF_ID_RE.findall(chunk.heading)))
             )
+            t_mult, exact_time = _temporal_score_adjustment(chunk.chunk_date, temporal_intent, today)
             bm_val = bm25_raw[idx]
             if sem_scores is not None:
                 sem_val = max(0.0, sem_scores[idx])
@@ -378,17 +602,20 @@ class LocalDocumentRetriever:
                 score = (0.70 * sem_val) + (0.30 * norm_bm)
                 if explicit_ref:
                     score += 0.65
-                # Ignore weak semantic background noise when there is zero lexical overlap
-                if sem_val < 0.42 and bm_val == 0.0 and not explicit_ref:
+                if exact_time:
+                    score += 0.35
+                # Ignore weak semantic background noise when there is zero lexical/temporal overlap
+                if sem_val < 0.42 and bm_val == 0.0 and not explicit_ref and not exact_time:
                     score = 0.0
             else:
-                score = bm_val + (3.0 if explicit_ref else 0.0)
+                score = bm_val + (3.0 if explicit_ref else 0.0) + (0.9 if exact_time else 0.0)
 
             if score > 0.0:
+                score *= t_mult
                 # Prefer concrete technical issues over meta-Epic wrappers unless user asks for Epic
                 if chunk.is_epic and not wants_epic and not explicit_ref:
                     score *= 0.48
-                if chunk.is_closed and not explicit_ref:
+                if chunk.is_closed and not explicit_ref and not exact_time:
                     score *= 0.78
                 scored.append((score, idx, chunk))
 
@@ -431,6 +658,9 @@ class LocalDocumentRetriever:
         bm25_raw, matched_counts = self._bm25_scores(q_terms)
         max_bm25 = max(bm25_raw) if bm25_raw else 0.0
         effective_min = min_score if n_docs > 2 else min(min_score, 0.45)
+        today = self._today_provider()
+        has_dated_chunks = any(c.chunk_date is not None for c in self._chunks)
+        temporal_intent = _extract_temporal_intent(query, today) if has_dated_chunks else (None, None, False)
         scored: list[tuple[float, int, DocumentChunk]] = []
 
         for idx, chunk in enumerate(self._chunks):
@@ -439,28 +669,37 @@ class LocalDocumentRetriever:
             ref_matched = bool(
                 q_refs and chunk.heading and (q_refs & set(_REF_ID_RE.findall(chunk.heading)))
             )
+            t_mult, exact_time = _temporal_score_adjustment(chunk.chunk_date, temporal_intent, today)
             if ref_matched:
                 matched_terms += 1
 
             if sem_scores is not None:
                 sem_val = max(0.0, sem_scores[idx])
                 norm_bm = (bm_val / max_bm25) if max_bm25 > 1e-6 else 0.0
-                score = (0.70 * sem_val) + (0.30 * norm_bm) + (0.65 if ref_matched else 0.0)
+                score = (
+                    (0.70 * sem_val)
+                    + (0.30 * norm_bm)
+                    + (0.65 if ref_matched else 0.0)
+                    + (0.30 if exact_time else 0.0)
+                )
                 passes_gate = (
                     ref_matched
+                    or (exact_time and (matched_terms >= 1 or sem_val >= 0.35))
                     or sem_val >= 0.56
                     or (sem_val >= 0.45 and matched_terms >= 1)
                     or (matched_terms >= 2 and bm_val >= effective_min)
                 )
             else:
-                score = bm_val + (3.0 if ref_matched else 0.0)
+                score = bm_val + (3.0 if ref_matched else 0.0) + (0.85 if exact_time else 0.0)
                 passes_gate = (
                     ref_matched
+                    or (exact_time and matched_terms >= 1)
                     or (matched_terms >= 2 and score >= effective_min)
                     or (matched_terms == 1 and score >= 1.1)
                 )
 
             if passes_gate:
+                score *= t_mult
                 if chunk.is_epic and not ref_matched:
                     score *= 0.55
                 scored.append((score, idx, chunk))
@@ -473,19 +712,26 @@ class LocalDocumentRetriever:
         seen_labels: set[str] = set()
         for score, _idx, chunk in scored:
             best_line = _best_matching_line(chunk.body, q_terms, q_refs)
-            raw_label = _LABEL_TAIL_RE.sub("", chunk.heading).strip()
+            raw_label = _TIMELINE_TAG_RE.sub("", _LABEL_TAIL_RE.sub("", chunk.heading)).strip()
             if not raw_label:
                 raw_label = best_line or chunk.body.strip()
-            if len(raw_label) > 72:
-                raw_label = raw_label[:69].rstrip() + "..."
-            norm_key = raw_label.lower()
+            rel_suffix = (
+                f" · {_format_compact_relative(chunk.chunk_date, today)}"
+                if chunk.chunk_date is not None
+                else ""
+            )
+            max_base = 72 - len(rel_suffix)
+            if len(raw_label) > max_base:
+                raw_label = raw_label[: max(12, max_base - 3)].rstrip() + "..."
+            final_label = f"{raw_label}{rel_suffix}"
+            norm_key = final_label.lower()
             if not norm_key or norm_key in seen_labels:
                 continue
             seen_labels.add(norm_key)
             snippet = best_line or chunk.body.strip()
             if len(snippet) > 160:
                 snippet = snippet[:157].rstrip() + "..."
-            hints.append(ContextHint(label=raw_label, snippet=snippet, score=round(score, 3)))
+            hints.append(ContextHint(label=final_label, snippet=snippet, score=round(score, 3)))
             if len(hints) >= max_hints:
                 break
         return hints

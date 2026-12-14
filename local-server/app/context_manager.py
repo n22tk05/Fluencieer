@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 
 from app.doc_retriever import LocalDocumentRetriever
 
@@ -144,6 +146,7 @@ class ContextManager:
         window_soft_limit: int = 1150,
         window_hard_limit: int = 1400,
         evict_block_tokens: int = 384,
+        today_provider: Callable[[], date] | None = None,
     ) -> None:
         self._max_system = max_system_tokens
         self._max_summary = max_summary_tokens
@@ -151,6 +154,7 @@ class ContextManager:
         self._window_soft_limit = window_soft_limit
         self._window_hard_limit = window_hard_limit
         self._evict_block_tokens = evict_block_tokens
+        self._today_provider: Callable[[], date] = today_provider or date.today
 
         self._custom_system_prompt = system_prompt != DEFAULT_SYSTEM_PROMPT
         self._system_buf = bytearray(truncate_to_tokens(system_prompt, max_system_tokens).encode("utf-8"))
@@ -161,7 +165,7 @@ class ContextManager:
         self._active_user_buf = bytearray()
         self._pinned_full_doc_buf = bytearray()
         self._promoted_sentence_keys: set[str] = set()
-        self._retriever = LocalDocumentRetriever()
+        self._retriever = LocalDocumentRetriever(today_provider=self._today_provider)
         self._cached_excerpt_turn: str = ""
         self._cached_excerpt: str = ""
         self._version: int = 0
@@ -199,13 +203,13 @@ class ContextManager:
     def ingest_document(self, raw_notes: str) -> int:
         """Index full meeting notes into Hybrid Semantic+BM25 RAM chunks (< 50ms, FR-15 zero-filled on wipe).
 
-        Tier-1 Optimization: if the full cleaned document fits in <= 650 tokens (e.g. 5-10 GitHub Issues
-        or a 1-page sprint brief), pin ALL of it directly inside Pinned Prefix for 0% retrieval miss and
-        100% KV-cache reuse across the entire meeting.
+        Tier-1 Optimization: if the full cleaned document fits in <= 950 tokens (e.g. 5-12 GitHub Issues
+        with timestamps/metadata or a 1-2 page sprint brief), pin ALL of it directly inside Pinned Prefix
+        for 0% retrieval miss and 100% KV-cache reuse across the entire meeting.
         """
         count = self._retriever.ingest(raw_notes)
         self._zero_buf(self._pinned_full_doc_buf)
-        pinned_full = self._retriever.format_all_clean(max_tokens=650)
+        pinned_full = self._retriever.format_all_clean(max_tokens=950)
         if pinned_full:
             self._pinned_full_doc_buf.extend(pinned_full.encode("utf-8"))
         self._cached_excerpt_turn = ""
@@ -381,7 +385,9 @@ class ContextManager:
             system_text = truncate_to_tokens(CASUAL_SYSTEM_PROMPT, self._max_system)
         else:
             system_text = self._system_buf.decode("utf-8", errors="replace")
-        parts: list[str] = [system_text]
+        today = self._today_provider()
+        # Day-granularity anchor ONLY (never HH:MM:SS) so llama.cpp KV-cache stays 100% warm
+        parts: list[str] = [system_text, f"Today: {today.strftime('%A')}, {today.isoformat()}"]
         if pinned_doc:
             parts.append(f"Meeting Context:\n{pinned_doc}")
         elif summary:

@@ -19,7 +19,7 @@ from app.config import ServerConfig
 from app.context_manager import ContextManager
 from app.diagnostics import DiagnosticsBuffer
 from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent, resolve_gemini_api_key
-from app.github_context import GitHubContextFetcher
+from app.github_context import GitHubContextFetcher, merge_github_notes
 from app.gloss_trie import GlossTrie
 from app.opponent_stt import (
     GeminiOpponentStt,
@@ -552,7 +552,7 @@ class FluencieerLocalServer:
             )
             return
 
-        combined_notes = f"{existing_notes}\n\n{res.notes}".strip() if existing_notes else res.notes
+        combined_notes = merge_github_notes(existing_notes, res.notes, res.repo)
         ingested = await self._ingest_meeting_context(notes=combined_notes)
         await self.ws_server.send_json(
             {

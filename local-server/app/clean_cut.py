@@ -53,6 +53,28 @@ _UNMATCHED_OPEN_PAREN_TAIL_RE = re.compile(r"\s*\([^)]*$")
 _SPEAKER_PREFIX_RE = re.compile(r"^(?:Me|Partner|User|Assistant)\s*:\s*", re.IGNORECASE)
 
 
+_VALID_TWO_LETTER_ACRONYMS: frozenset[str] = frozenset(
+    {
+        "AI", "UI", "UX", "PR", "QA", "OS", "IO", "IP", "DB", "CI", "CD",
+        "JS", "TS", "PY", "GO", "GB", "MB", "KB", "MS", "VI", "EN", "US",
+        "UK", "EU", "OK", "ID", "HR", "PM", "VP", "IT", "ML", "DL", "RL",
+        "WS", "KV", "CC", "Q1", "Q2", "Q3", "Q4", "M1", "M2",
+    }
+)
+
+
+def _is_truncated_acronym_tail(token: str) -> bool:
+    """Detect mid-word BPE cutoff tails like `W` (from `WSS`) or `VR` (from `VRAM`)."""
+    clean = token.strip(".,!?")
+    if not clean:
+        return False
+    if len(clean) == 1 and clean.isalpha() and clean.lower() not in {"a", "i"}:
+        return True
+    if len(clean) == 2 and clean.isupper() and clean not in _VALID_TWO_LETTER_ACRONYMS:
+        return True
+    return False
+
+
 def contains_cjk(text: str) -> bool:
     """Return True if text contains any CJK/Kana/Hangul characters (0% leak guard)."""
     return bool(_CJK_RE.search(text))
@@ -133,9 +155,15 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
     if len(words) > 8:
         words = words[:8]
 
-    while len(words) > 2 and words[-1].strip(".,!?").lower() in DANGLING_ENDINGS:
+    while len(words) > 2 and (
+        words[-1].strip(".,!?").lower() in DANGLING_ENDINGS
+        or _is_truncated_acronym_tail(words[-1])
+    ):
         words.pop()
-    if len(words) == 2 and words[-1].strip(".,!?").lower() in DANGLING_ENDINGS:
+    if len(words) == 2 and (
+        words[-1].strip(".,!?").lower() in DANGLING_ENDINGS
+        or _is_truncated_acronym_tail(words[-1])
+    ):
         words.pop()
 
     result = " ".join(words).rstrip(",;:-").strip()
