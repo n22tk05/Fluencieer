@@ -105,7 +105,9 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
         return ""
     # Reject meta-prompt / chatbot-assistant leakage
     if re.search(
-        r"\b(?:continue\s+the\s+(?:conversation|meeting)|how\s+(?:can|may)\s+i\s+(?:assist|help)\s+you)\b",
+        r"\b(?:continue\s+the\s+(?:conversation|meeting)|continue\s+it\s+naturally|"
+        r"sentence\s+you(?:'ve|\s+have)?\s+provided|current\s+sentence\s+naturally|"
+        r"how\s+(?:can|may)\s+i\s+(?:assist|help)\s+you)\b",
         text,
         re.IGNORECASE,
     ):

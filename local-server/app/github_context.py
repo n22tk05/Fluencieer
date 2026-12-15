@@ -30,6 +30,7 @@ GITHUB_API_BASE = "https://api.github.com"
 GITHUB_TIMEOUT_SEC = 5.0
 MAX_COMMENTS = 25
 MAX_LIST_ISSUES = 25
+MAX_COMMITS = 10
 MAX_OUTPUT_CHARS = 16000
 
 _GITHUB_ITEM_PATH_RE = re.compile(
@@ -37,6 +38,12 @@ _GITHUB_ITEM_PATH_RE = re.compile(
 )
 _GITHUB_LIST_PATH_RE = re.compile(
     r"^/(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?P<repo>[A-Za-z0-9_.-]{1,100})/(?P<kind>issues|pulls)/?$"
+)
+_GITHUB_COMMITS_PATH_RE = re.compile(
+    r"^/(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?P<repo>[A-Za-z0-9_.-]{1,100})/commits(?:/(?P<branch>[A-Za-z0-9_.-]{1,100}))?/?$"
+)
+_GITHUB_REPO_PATH_RE = re.compile(
+    r"^/(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/(?P<repo>[A-Za-z0-9_.-]{1,100})(?:/tree/(?P<branch>[A-Za-z0-9_.-]{1,100}))?/?$"
 )
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 _INLINE_CODE_RE = re.compile(r"`([^`\n]{1,80})`")
@@ -53,8 +60,9 @@ _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 class ParsedGitHubRef:
     owner: str
     repo: str
-    kind: str  # "issue" | "pr" | "issues_list" | "pulls_list"
+    kind: str  # "issue" | "pr" | "issues_list" | "pulls_list" | "commits_list" | "repo_overview"
     number: int = 0
+    branch: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +138,42 @@ def parse_github_url(url: str) -> ParsedGitHubRef | None:
             repo=repo,
             kind=kind,
             number=0,
+        )
+
+    commits_match = _GITHUB_COMMITS_PATH_RE.fullmatch(parsed.path)
+    if commits_match:
+        owner = commits_match.group("owner")
+        repo = commits_match.group("repo")
+        if repo in {".", ".."} or ".." in repo:
+            return None
+        branch = str(commits_match.group("branch") or "").strip()
+        if ".." in branch:
+            return None
+        return ParsedGitHubRef(
+            owner=owner,
+            repo=repo,
+            kind="commits_list",
+            number=0,
+            branch=branch,
+        )
+
+    repo_match = _GITHUB_REPO_PATH_RE.fullmatch(parsed.path)
+    if repo_match:
+        owner = repo_match.group("owner")
+        repo = repo_match.group("repo")
+        if repo.lower().endswith(".git"):
+            repo = repo[:-4]
+        if not repo or repo in {".", ".."} or ".." in repo:
+            return None
+        branch = str(repo_match.group("branch") or "").strip()
+        if ".." in branch:
+            return None
+        return ParsedGitHubRef(
+            owner=owner,
+            repo=repo,
+            kind="repo_overview",
+            number=0,
+            branch=branch,
         )
 
     return None
@@ -276,7 +320,7 @@ def _extract_meta_line(
 
 
 _GITHUB_BLOCK_HEADER_RE = re.compile(
-    r"^GitHub (?:Issues|Pull Requests|Issue #\d+|PR #\d+)\s*\(([^)]+)\)",
+    r"^GitHub (?:Issues|Pull Requests|Recent Commits|Repo Overview|Issue #\d+|PR #\d+)\s*\(([^)]+)\)",
     re.MULTILINE,
 )
 
@@ -401,6 +445,7 @@ def _format_github_issues_list(
     items: list[dict[str, Any]],
     *,
     today: date | None = None,
+    max_body_chars: int = 500,
 ) -> tuple[str, str, tuple[str, ...], int]:
     is_pulls = ref.kind == "pulls_list"
     filtered: list[dict[str, Any]] = []
@@ -442,7 +487,7 @@ def _format_github_issues_list(
         if meta_line:
             block += f"\nMetadata: {meta_line}"
         if body:
-            block += f"\n{body[:500]}"
+            block += f"\n{body[:max_body_chars]}"
         sections.append(block)
 
     full_notes = "\n\n".join(sections).strip()
@@ -450,6 +495,74 @@ def _format_github_issues_list(
         full_notes = full_notes[:MAX_OUTPUT_CHARS].rstrip()
     summary_title = f"{len(filtered)} {kind_title} ({ref.owner}/{ref.repo})"
     return full_notes, summary_title, tuple(all_labels[:15]), len(filtered)
+
+
+def _format_github_commits_list(
+    ref: ParsedGitHubRef,
+    items: list[dict[str, Any]],
+    *,
+    today: date | None = None,
+    max_commits: int = MAX_COMMITS,
+) -> tuple[str, str, int]:
+    """Format up to `max_commits` recent non-merge commits grouped by date with relative labels."""
+    grouped: dict[date | None, list[str]] = {}
+    seen_msgs: set[str] = set()
+    kept = 0
+
+    for item in items:
+        if kept >= max_commits:
+            break
+        if not isinstance(item, dict):
+            continue
+        commit_obj = item.get("commit")
+        if not isinstance(commit_obj, dict):
+            continue
+        raw_msg = str(commit_obj.get("message") or "").strip()
+        first_line = clean_github_markdown(raw_msg.splitlines()[0] if raw_msg else "")
+        if not first_line:
+            continue
+        low = first_line.lower()
+        if low.startswith(("merge pull request", "merge branch", "wip")):
+            continue
+        if low in seen_msgs:
+            continue
+        seen_msgs.add(low)
+
+        # Author login (or commit author name)
+        author_obj = item.get("author")
+        commit_author = commit_obj.get("author")
+        author_name = ""
+        if isinstance(author_obj, dict) and author_obj.get("login"):
+            author_name = f"@{str(author_obj['login']).strip()}"
+        elif isinstance(commit_author, dict) and commit_author.get("name"):
+            author_name = str(commit_author["name"]).strip()
+
+        raw_date = None
+        if isinstance(commit_author, dict):
+            raw_date = commit_author.get("date")
+        if not raw_date and isinstance(commit_obj.get("committer"), dict):
+            raw_date = commit_obj["committer"].get("date")
+        c_date = _parse_iso_date(raw_date)
+
+        author_suffix = f" ({author_name})" if author_name else ""
+        grouped.setdefault(c_date, []).append(f"- {first_line[:180]}{author_suffix}")
+        kept += 1
+
+    branch_suffix = f" [{ref.branch}]" if ref.branch else ""
+    header = f"GitHub Recent Commits ({ref.owner}/{ref.repo}){branch_suffix} — {kept} mục"
+    sections: list[str] = [header]
+    for c_date, lines in grouped.items():
+        if c_date is not None:
+            sec_head = f"### Commits {format_relative_date(c_date, today)}"
+        else:
+            sec_head = "### Commits"
+        sections.append(f"{sec_head}\n" + "\n".join(lines))
+
+    full_notes = "\n\n".join(sections).strip()
+    if len(full_notes) > MAX_OUTPUT_CHARS:
+        full_notes = full_notes[:MAX_OUTPUT_CHARS].rstrip()
+    summary_title = f"{kept} Recent Commits ({ref.owner}/{ref.repo})"
+    return full_notes, summary_title, kept
 
 
 def _error_for_status(
@@ -518,7 +631,7 @@ class GitHubContextFetcher:
                 error_code="INVALID_GITHUB_URL",
                 message_vi=(
                     "URL không hợp lệ. Dán link dạng "
-                    "https://github.com/owner/repo/issues hoặc /issues/123 hoặc /pull/45."
+                    "https://github.com/owner/repo, /issues, /commits, /issues/123 hoặc /pull/45."
                 ),
                 fallback_paste=True,
             )
@@ -535,13 +648,31 @@ class GitHubContextFetcher:
             headers["Authorization"] = f"Bearer {auth_token}"
 
         is_list = ref.kind in {"issues_list", "pulls_list"}
-        if is_list:
+        is_commits = ref.kind == "commits_list"
+        is_overview = ref.kind == "repo_overview"
+        commits_api_url = (
+            f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/commits"
+            f"?per_page={MAX_COMMITS + 5}"
+            + (f"&sha={ref.branch}" if ref.branch else "")
+        )
+        if is_commits:
+            primary_url = commits_api_url
+            comments_url: str | None = None
+            sub_issues_url: str | None = None
+        elif is_overview:
             primary_url = (
                 f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues"
                 f"?state=all&sort=updated&direction=desc&per_page={MAX_LIST_ISSUES}"
             )
-            comments_url: str | None = None
-            sub_issues_url: str | None = None
+            comments_url = commits_api_url
+            sub_issues_url = None
+        elif is_list:
+            primary_url = (
+                f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues"
+                f"?state=all&sort=updated&direction=desc&per_page={MAX_LIST_ISSUES}"
+            )
+            comments_url = None
+            sub_issues_url = None
         else:
             primary_url = f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues/{ref.number}"
             comments_url = f"{primary_url}/comments?per_page={MAX_COMMENTS}"
@@ -611,7 +742,11 @@ class GitHubContextFetcher:
             )
 
         try:
-            primary_data = primary_resp.json() if primary_resp.content else ([] if is_list else {})
+            primary_data = (
+                primary_resp.json()
+                if primary_resp.content
+                else ([] if (is_list or is_commits or is_overview) else {})
+            )
         except (ValueError, TypeError):
             self._diagnostics.record("GITHUB_FETCH_FAILED", error_code="GITHUB_INVALID_RESPONSE")
             return GitHubFetchResult(
@@ -623,6 +758,83 @@ class GitHubContextFetcher:
                 error_code="GITHUB_INVALID_RESPONSE",
                 message_vi="Phản hồi từ GitHub không đúng định dạng JSON. Bạn có thể bấm Dán thủ công.",
                 fallback_paste=True,
+            )
+
+        if is_commits:
+            commit_items = primary_data if isinstance(primary_data, list) else []
+            notes, title, commit_count = _format_github_commits_list(ref, commit_items, today=today)
+            self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
+            log_event(
+                "PREP/GITHUB",
+                "fetched repo commits list",
+                repo=f"{ref.owner}/{ref.repo}",
+                commits=commit_count,
+                chars=len(notes),
+                latency_ms=elapsed_ms,
+            )
+            return GitHubFetchResult(
+                ok=True,
+                repo=f"{ref.owner}/{ref.repo}",
+                kind=ref.kind,
+                number=0,
+                title=title,
+                state="all",
+                labels=(),
+                comment_count=0,
+                issue_count=commit_count,
+                notes=notes,
+                latency_ms=elapsed_ms,
+            )
+
+        if is_overview:
+            issue_items = primary_data if isinstance(primary_data, list) else []
+            issues_notes, _issues_title, labels, issue_count = _format_github_issues_list(
+                ParsedGitHubRef(ref.owner, ref.repo, "issues_list", 0),
+                issue_items,
+                today=today,
+                max_body_chars=280,
+            )
+            commit_items: list[dict[str, Any]] = []
+            if comments_resp is not None and comments_resp.status_code == 200 and comments_resp.content:
+                try:
+                    raw_commits = comments_resp.json()
+                    if isinstance(raw_commits, list):
+                        commit_items = raw_commits
+                except (ValueError, TypeError):
+                    commit_items = []
+            commits_notes, _commits_title, commit_count = _format_github_commits_list(
+                ParsedGitHubRef(ref.owner, ref.repo, "commits_list", 0, ref.branch),
+                commit_items,
+                today=today,
+            )
+            combined_parts = [f"GitHub Repo Overview ({ref.owner}/{ref.repo})"]
+            if commit_count > 0:
+                combined_parts.append(commits_notes)
+            if issue_count > 0:
+                combined_parts.append(issues_notes)
+            notes = "\n\n".join(combined_parts).strip()[:MAX_OUTPUT_CHARS].rstrip()
+            self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
+            log_event(
+                "PREP/GITHUB",
+                "fetched repo overview (issues + commits)",
+                repo=f"{ref.owner}/{ref.repo}",
+                issues=issue_count,
+                commits=commit_count,
+                chars=len(notes),
+                latency_ms=elapsed_ms,
+            )
+            return GitHubFetchResult(
+                ok=True,
+                repo=f"{ref.owner}/{ref.repo}",
+                kind=ref.kind,
+                number=0,
+                title=f"{issue_count} Issues + {commit_count} Commits ({ref.owner}/{ref.repo})",
+                state="all",
+                labels=labels,
+                comment_count=commit_count,
+                issue_count=issue_count,
+                notes=notes,
+                latency_ms=elapsed_ms,
             )
 
         if is_list:

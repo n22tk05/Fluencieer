@@ -44,9 +44,13 @@ def test_clean_cut_strips_unmatched_parens_dangling_verbs_and_cjk() -> None:
     # Expanded DANGLING_ENDINGS ('consider', 'allow')
     assert clean_cut_branch("we should review the rollback plan and consider", hit_length_limit=False) == "we should review the rollback plan"
     assert clean_cut_branch("adjusting the CSS to allow", hit_length_limit=False) == "adjusting the CSS"
-    # CJK leak rejected completely
+    # CJK leak and meta-prompt leakage rejected completely
     assert contains_cjk("the 部署 plan") is True
     assert clean_cut_branch("the 部署 plan", hit_length_limit=False) == ""
+    assert (
+        clean_cut_branch("sentence you've provided and continue it naturally", hit_length_limit=False)
+        == ""
+    )
 
     ok, reason = is_speakable("unresponsive checkout button")
     assert ok is True and reason == "ok"

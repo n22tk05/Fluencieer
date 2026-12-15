@@ -30,11 +30,24 @@ def test_parse_github_url_strict_allowlist() -> None:
     assert pr is not None
     assert (pr.owner, pr.repo, pr.kind, pr.number) == ("n22tk05", "Fluencieer", "pr", 42)
 
-    # Reject non-GitHub hosts, http://, non-issue paths, and arbitrary API URLs
+    commits = parse_github_url("https://github.com/n22tk05/Fluencieer/commits/main")
+    assert commits is not None
+    assert (commits.owner, commits.repo, commits.kind, commits.branch) == (
+        "n22tk05",
+        "Fluencieer",
+        "commits_list",
+        "main",
+    )
+
+    overview = parse_github_url("https://github.com/n22tk05/Fluencieer")
+    assert overview is not None
+    assert (overview.owner, overview.repo, overview.kind) == ("n22tk05", "Fluencieer", "repo_overview")
+
+    # Reject non-GitHub hosts, http://, non-supported paths, and arbitrary API URLs
     assert parse_github_url("http://github.com/n22tk05/Fluencieer/issues/1") is None
     assert parse_github_url("https://evil.example.com/n22tk05/Fluencieer/issues/1") is None
     assert parse_github_url("https://api.github.com/repos/n22tk05/Fluencieer/issues/1") is None
-    assert parse_github_url("https://github.com/n22tk05/Fluencieer/commits/main") is None
+    assert parse_github_url("https://github.com/n22tk05/Fluencieer/settings") is None
 
 
 def test_clean_github_markdown_strips_code_urls_shas_html() -> None:
@@ -428,6 +441,108 @@ def test_merge_github_notes_replaces_stale_same_repo_block_and_keeps_manual_note
     # Repeated re-fetch never stacks duplicates
     merged2 = merge_github_notes(merged, fresh, "n22tk05/Fluencieer")
     assert merged2.count("GitHub Issues (n22tk05/Fluencieer)") == 1
+
+
+async def test_fetch_recent_10_commits_filters_merges_and_groups_by_date() -> None:
+    def commits_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/repos/n22tk05/Fluencieer/commits"
+        payload = [
+            {
+                "commit": {
+                    "message": "Merge pull request #9 from feature/test",
+                    "author": {"name": "dev", "date": "2026-12-14T12:00:00Z"},
+                },
+                "author": {"login": "n22tk05"},
+            },
+            {
+                "commit": {
+                    "message": "feat(context): add temporal awareness and 950-token kv pinning\n\nDetails...",
+                    "author": {"name": "dev", "date": "2026-12-14T10:00:00Z"},
+                },
+                "author": {"login": "n22tk05"},
+            },
+            {
+                "commit": {
+                    "message": "feat(rag): add local CPU semantic embeddings (fastembed)",
+                    "author": {"name": "dev", "date": "2026-12-13T18:00:00Z"},
+                },
+                "author": {"login": "n22tk05"},
+            },
+        ]
+        # Add 10 older commits to verify cap at 10
+        for i in range(10):
+            payload.append(
+                {
+                    "commit": {
+                        "message": f"fix(core): older patch #{i + 1}",
+                        "author": {"name": "dev", "date": "2026-12-05T09:00:00Z"},
+                    },
+                    "author": {"login": "n22tk05"},
+                }
+            )
+        return httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+
+    diag = DiagnosticsBuffer()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(commits_handler)) as client:
+        fetcher = GitHubContextFetcher(diag, client=client)
+        res = await fetcher.fetch(
+            "https://github.com/n22tk05/Fluencieer/commits",
+            today=date(2026, 12, 14),
+        )
+
+    assert res.ok is True
+    assert res.kind == "commits_list"
+    assert res.issue_count == 10
+    assert "Merge pull request" not in res.notes
+    assert "### Commits 2026-12-14 (today)" in res.notes
+    assert "### Commits 2026-12-13 (yesterday)" in res.notes
+    assert "### Commits 2026-12-05 (9 days ago, last week)" in res.notes
+    assert "add temporal awareness" in res.notes
+    print("\n============= FORMATTED 10 RECENT COMMITS (MOCK) =============")
+    print(res.notes)
+    print("==============================================================\n")
+
+
+async def test_fetch_repo_overview_combines_issues_and_commits() -> None:
+    def overview_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/commits"):
+            payload = [
+                {
+                    "commit": {
+                        "message": "feat(context): add temporal awareness",
+                        "author": {"name": "dev", "date": "2026-12-14T10:00:00Z"},
+                    },
+                    "author": {"login": "n22tk05"},
+                }
+            ]
+            return httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+        payload = [
+            {
+                "number": 7,
+                "title": "fix(voice): delay",
+                "state": "open",
+                "updated_at": "2026-12-14T08:00:00Z",
+                "labels": [],
+                "body": "Fix voice delay.",
+            }
+        ]
+        return httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+
+    diag = DiagnosticsBuffer()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(overview_handler)) as client:
+        fetcher = GitHubContextFetcher(diag, client=client)
+        res = await fetcher.fetch(
+            "https://github.com/n22tk05/Fluencieer",
+            today=date(2026, 12, 14),
+        )
+
+    assert res.ok is True
+    assert res.kind == "repo_overview"
+    assert res.issue_count == 1
+    assert res.comment_count == 1
+    assert "GitHub Repo Overview (n22tk05/Fluencieer)" in res.notes
+    assert "### Commits 2026-12-14 (today)" in res.notes
+    assert "### #7 [open] fix(voice): delay" in res.notes
 
 
 @live_test

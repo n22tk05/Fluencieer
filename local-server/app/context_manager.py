@@ -209,7 +209,7 @@ class ContextManager:
         """
         count = self._retriever.ingest(raw_notes)
         self._zero_buf(self._pinned_full_doc_buf)
-        pinned_full = self._retriever.format_all_clean(max_tokens=950)
+        pinned_full = self._retriever.format_all_clean(max_tokens=1250)
         if pinned_full:
             self._pinned_full_doc_buf.extend(pinned_full.encode("utf-8"))
         self._cached_excerpt_turn = ""

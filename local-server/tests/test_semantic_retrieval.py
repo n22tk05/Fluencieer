@@ -121,21 +121,25 @@ def test_temporal_awareness_boosts_matching_time_window_and_pins_day_anchor() ->
 
     # Asking about "yesterday" prioritizes #10 (2026-12-13)
     res_yesterday = retriever.retrieve("what bug did we fix yesterday?", max_chunks=1, max_tokens=200)
+    print(f"\n[TEMPORAL RETRIEVE: 'yesterday']\n  -> {res_yesterday}")
     assert "token refresh retry loop" in res_yesterday
     assert "yesterday" in res_yesterday
 
     # Asking about "last week" prioritizes #8 (2026-12-05) even though it is closed
     res_last_week = retriever.retrieve("what bug did we fix last week?", max_chunks=1, max_tokens=200)
+    print(f"[TEMPORAL RETRIEVE: 'last week']\n  -> {res_last_week}")
     assert "ring buffer size" in res_last_week
     assert "last week" in res_last_week
 
     # Opponent context hints surface compact relative time suffix (`· yesterday`, `· last week`)
     hints_y = retriever.retrieve_hints("Did we fix that bug yesterday?", max_hints=1)
+    print(f"[HINT: 'yesterday'] {hints_y}")
     assert len(hints_y) == 1
     assert "#10" in hints_y[0].label
     assert "· yesterday" in hints_y[0].label
 
     hints_lw = retriever.retrieve_hints("Remember the audio bug from last week?", max_hints=1)
+    print(f"[HINT: 'last week'] {hints_lw}")
     assert len(hints_lw) == 1
     assert "#8" in hints_lw[0].label
     assert "· last week" in hints_lw[0].label
@@ -158,6 +162,45 @@ def test_temporal_awareness_boosts_matching_time_window_and_pins_day_anchor() ->
     prefix2 = cm.build_pinned_prefix()
     assert "Today: Monday, 2026-12-14" in prefix1
     assert prefix1 == prefix2
+
+
+def test_repo_overview_ingests_both_commits_and_issues_without_dropping_commits() -> None:
+    fixed_today = date(2026, 12, 14)
+    cm = ContextManager(today_provider=lambda: fixed_today)
+    overview = (
+        "GitHub Repo Overview (n22tk05/Fluencieer)\n\n"
+        "GitHub Recent Commits (n22tk05/Fluencieer) — 2 mục\n\n"
+        "### Commits 2026-12-14 (today)\n"
+        "- feat(context): add temporal awareness, github dedup, and 950-token kv pinning (@n22tk05)\n"
+        "- test(local-server): convert test suite to plain python scripts (@n22tk05)\n\n"
+        "GitHub Issues (n22tk05/Fluencieer) — 1 mục\n\n"
+        "### #4 [open] perf(phase-6): run 60-minute soak test | updated 2026-12-01 (13 days ago, last week)\n"
+        "- Verify 60-minute continuous run.\n"
+    )
+    chunks = cm.ingest_document(overview)
+    print(f"\n================ REPO OVERVIEW CHUNKS ({chunks}) ================")
+    for idx, ch in enumerate(cm._retriever._chunks, start=1):
+        print(f"  [{idx}] date={ch.chunk_date} | label={ch.date_label} | heading={ch.heading}")
+        print(f"      formatted: {ch.formatted}")
+    assert chunks >= 2
+    prefix = cm.build_pinned_prefix()
+    print("\n================ PINNED PREFIX (COMMITS + ISSUES) ================")
+    print(prefix)
+    print("==================================================================")
+    assert "temporal awareness" in prefix
+    assert "plain python scripts" in prefix
+    assert "Phase 6" in prefix
+    assert "60-minute continuous run" in prefix
+    # Asking about today's commits retrieves the commits chunk directly
+    ret = cm._retriever.retrieve("new commits pushed today", max_chunks=1, max_tokens=200)
+    print(f"\n[RETRIEVE: 'new commits pushed today']\n  -> {ret}")
+    assert "temporal awareness" in ret
+
+    # Opponent context hint for a commit surfaces `(2026-12-14, today: feat(context): ...)`
+    commit_hints = cm.retrieve_context_hints("Can you explain the temporal awareness commit from today?", max_hints=1)
+    print(f"[COMMIT HINT] ({commit_hints[0]['label']})\n  └─ snippet: {commit_hints[0]['snippet']}\n")
+    assert len(commit_hints) == 1
+    assert commit_hints[0]["label"].startswith("2026-12-14, today: feat(context):")
 
 
 if __name__ == "__main__":

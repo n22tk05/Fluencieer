@@ -19,7 +19,11 @@ import numpy as np
 from app.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
 
 _HEADING_RE = re.compile(r"^(?:#{1,6}\s+.+|(?:\d+\.)+\s+[A-Z].+|[A-Z][A-Za-z0-9 /\-]{2,60}:)$")
-_ISSUE_HEADING_RE = re.compile(r"^#{1,6}\s+#\d+\b")
+_ISSUE_HEADING_RE = re.compile(r"^#{1,6}\s+(?:#\d+\b|Commits\b)", re.IGNORECASE)
+_BANNER_LINE_RE = re.compile(
+    r"^GitHub (?:Repo Overview|Issues|Pull Requests|Recent Commits)\b",
+    re.IGNORECASE,
+)
 _TERM_RE = re.compile(r"[a-z0-9][a-z0-9\-_/.']{1,30}")
 _COMPOUND_NUM_RE = re.compile(
     r"\b(phase|issue|bug|pr|ticket|sprint|step|tier|part|milestone|m)[\s\-_#]+(\d{1,4})\b",
@@ -85,11 +89,23 @@ def _is_epic_chunk(heading: str, body: str) -> bool:
     return len(_EPIC_RE.findall(body)) >= 2
 
 
+_PHASE_SCOPE_RE = re.compile(r"\(((?:phase|m)[\s\-]?\d+)\)", re.IGNORECASE)
+
+
 def _clean_heading_for_llm(heading: str) -> str:
-    """Strip GitHub issue numbers, states, conventional-commit prefixes, timeline & label tails."""
+    """Strip GitHub issue numbers, states, conventional-commit prefixes, timeline & label tails.
+
+    Preserves milestone/phase scope (e.g. `perf(phase-6): ...` -> `Phase 6 — ...`) so small LLMs
+    never confuse Phase 6 tasks with Phase 5.
+    """
     cleaned = _LABEL_TAIL_RE.sub("", heading)
     cleaned = _TIMELINE_TAG_RE.sub("", cleaned).strip()
+    scope_match = _PHASE_SCOPE_RE.search(cleaned)
     cleaned = _LLM_HEADING_NOISE_RE.sub("", cleaned).strip(" :-")
+    if scope_match:
+        scope_label = scope_match.group(1).replace("-", " ").title()
+        if scope_label.lower() not in cleaned.lower():
+            cleaned = f"{scope_label} — {cleaned}" if cleaned else scope_label
     return cleaned
 
 
@@ -352,6 +368,9 @@ class DocumentChunk:
         """Format chunk for LLM prompt as clean spoken-friendly facts (never raw commit/issue title syntax)."""
         b = re.sub(r"\s+", " ", self.body).strip()
         h = _clean_heading_for_llm(self.heading)
+        if h.lower().startswith("commits"):
+            topic = f"Recent Commits ({self.date_label})" if self.date_label else "Recent Commits"
+            return f"{topic}: {b}" if b else topic
         topic = f"{h} ({self.date_label})" if (h and self.date_label) else (h or self.date_label)
         if b and len(b.split()) >= 8:
             # Put topic label cleanly without raw `[#1 [open] feat(...):]` so 1.5B LLM won't parrot titles
@@ -400,7 +419,7 @@ class LocalDocumentRetriever:
     def total_tokens(self) -> int:
         return sum(c.token_count for c in self._chunks)
 
-    def format_all_clean(self, *, max_tokens: int = 950) -> str | None:
+    def format_all_clean(self, *, max_tokens: int = 1250) -> str | None:
         """If the full cleaned document fits within `max_tokens`, return ALL of it for Pinned Prefix."""
         if not self._chunks:
             return None
@@ -443,8 +462,8 @@ class LocalDocumentRetriever:
                     cur_lines = []
                 cur_heading = re.sub(r"^#{1,6}\s*", "", line).strip(" :")
             else:
-                if is_issue_list and not cur_heading:
-                    # Skip top-level banner line like "GitHub Issues (owner/repo) — 6 mục"
+                if is_issue_list and (not cur_heading or _BANNER_LINE_RE.match(line)):
+                    # Skip top-level banner lines like "GitHub Repo Overview / Issues / Recent Commits (...)"
                     continue
                 cleaned = re.sub(r"^#{1,6}\s*", "", line)
                 cleaned = re.sub(r"^[\-\*\u2022]+\s*", "", cleaned).strip()
@@ -713,17 +732,31 @@ class LocalDocumentRetriever:
         for score, _idx, chunk in scored:
             best_line = _best_matching_line(chunk.body, q_terms, q_refs)
             raw_label = _TIMELINE_TAG_RE.sub("", _LABEL_TAIL_RE.sub("", chunk.heading)).strip()
-            if not raw_label:
-                raw_label = best_line or chunk.body.strip()
-            rel_suffix = (
-                f" · {_format_compact_relative(chunk.chunk_date, today)}"
-                if chunk.chunk_date is not None
-                else ""
-            )
-            max_base = 72 - len(rel_suffix)
-            if len(raw_label) > max_base:
-                raw_label = raw_label[: max(12, max_base - 3)].rstrip() + "..."
-            final_label = f"{raw_label}{rel_suffix}"
+            is_commits_chunk = raw_label.lower().startswith("commits")
+            if is_commits_chunk and best_line:
+                # Surface exact matching commit line with `(YYYY-MM-DD, today): feat(context)...`
+                if chunk.chunk_date is not None:
+                    rel = _format_compact_relative(chunk.chunk_date, today)
+                    prefix = f"{chunk.chunk_date.isoformat()}, {rel}: "
+                else:
+                    prefix = "Commit: "
+                max_body = 76 - len(prefix)
+                commit_brief = best_line
+                if len(commit_brief) > max_body:
+                    commit_brief = commit_brief[: max(12, max_body - 3)].rstrip() + "..."
+                final_label = f"{prefix}{commit_brief}"
+            else:
+                if not raw_label:
+                    raw_label = best_line or chunk.body.strip()
+                rel_suffix = (
+                    f" · {_format_compact_relative(chunk.chunk_date, today)}"
+                    if chunk.chunk_date is not None
+                    else ""
+                )
+                max_base = 72 - len(rel_suffix)
+                if len(raw_label) > max_base:
+                    raw_label = raw_label[: max(12, max_base - 3)].rstrip() + "..."
+                final_label = f"{raw_label}{rel_suffix}"
             norm_key = final_label.lower()
             if not norm_key or norm_key in seen_labels:
                 continue
