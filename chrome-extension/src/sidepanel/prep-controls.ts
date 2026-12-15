@@ -99,9 +99,13 @@ export class PrepControls {
 
   private triggerGithubFetch(): void {
     if (this.isFetchingGithub || this.btnFetchGithub.disabled) return;
-    const url = this.inputGithubUrl.value.trim();
+    let url = this.inputGithubUrl.value.trim();
     if (!url) {
-      this.showGithubStatus("err", "Vui lòng dán link GitHub Issue hoặc Pull Request.", false);
+      this.showGithubStatus(
+        "err",
+        "Vui lòng dán link GitHub Repo (vd: https://github.com/owner/repo).",
+        false
+      );
       this.inputGithubUrl.focus();
       return;
     }
@@ -113,10 +117,12 @@ export class PrepControls {
       );
       return;
     }
+    // Strip trailing `.git` or `/` so pasting `https://github.com/owner/repo` cleanly fetches Issues + 10 Commits
+    url = url.replace(/\.git\/?$/i, "").replace(/\/+$/, "");
     this.isFetchingGithub = true;
     this.btnFetchGithub.disabled = true;
     this.btnFetchGithub.textContent = "Đang tải...";
-    this.showGithubStatus("info", "Đang tải ngữ cảnh từ GitHub API...", false);
+    this.showGithubStatus("info", "Đang tải Issues & 10 Commits gần nhất từ GitHub...", false);
     this.wsClient.sendJson({
       type: "github.fetch",
       seq: this.wsClient.nextSeq(),
@@ -139,7 +145,18 @@ export class PrepControls {
         ...(Array.isArray(p.vocab) ? { vocabTerms: p.vocab } : {}),
       });
       const vocabCount = p.vocab_count ?? 0;
-      if (p.kind === "issues_list" || p.kind === "pulls_list") {
+      if (p.kind === "commits_list") {
+        const count = p.issue_count ?? 0;
+        this.showGithubStatus("ok", `Đã tải ${count} commit gần nhất · ${vocabCount} từ vựng.`, false);
+      } else if (p.kind === "repo_overview") {
+        const issues = p.issue_count ?? 0;
+        const commits = p.comment_count ?? 0;
+        this.showGithubStatus(
+          "ok",
+          `Đã tải ${issues} Issue & ${commits} commit · ${vocabCount} từ vựng.`,
+          false
+        );
+      } else if (p.kind === "issues_list" || p.kind === "pulls_list") {
         const count = p.issue_count ?? 0;
         const label = p.kind === "pulls_list" ? "PR" : "Issue";
         this.showGithubStatus("ok", `Đã tải ${count} ${label} · ${vocabCount} từ vựng.`, false);

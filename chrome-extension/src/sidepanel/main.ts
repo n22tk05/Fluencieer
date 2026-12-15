@@ -360,22 +360,37 @@ function handleServerMessage(msg: WsServerMsg): void {
   if (msg.type === "stt.delta") {
     if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
     const liveSpoken = (msg.payload.live_text ?? msg.payload.text).trim();
+    const canonicalText = msg.payload.text.trim();
     const hasLocked = store.snapshot.lockedText.length > 0;
+    const continuesNewSentence =
+      !msg.payload.echo_consumed &&
+      canonicalText.length > 0 &&
+      !isEndingBranchText(canonicalText);
 
     if (hasLocked) {
       // ONLY overwrite scriptPrefix with the locked branch once the user has genuinely read ALL of it;
       // otherwise strictly follow the user's real live spoken words!
       if (liveSpoken && hasReadFullBranch(liveSpoken, store.snapshot.lockedText)) {
         lockedBranchConsumed = true;
-        const promoted = lockedCanonicalScript || combineScriptNoDup(liveSpoken, store.snapshot.lockedText);
+        // If user kept speaking past a lead-in ending branch (e.g. "...things. The first is"),
+        // keep the new clause from `canonicalText` and reopen `turnComplete` so branches fire again!
+        const promoted = continuesNewSentence
+          ? canonicalText
+          : lockedCanonicalScript || combineScriptNoDup(liveSpoken, store.snapshot.lockedText);
         lockedCanonicalScript = "";
+        const reopenTurn = store.snapshot.turnComplete && continuesNewSentence;
         store.patch({
           turnEpoch: msg.payload.turn_epoch,
           scriptPrefix: promoted,
           lockedText: "",
           lockedBranchId: null,
           proactiveReady: false,
+          ...(reopenTurn ? { turnComplete: false, livePhase: "speaking_active" } : {}),
         });
+        if (reopenTurn && promoted !== lastSttDeltaText) {
+          lastSttDeltaText = promoted;
+          armSttPauseFallbackTimer(promoted);
+        }
         return;
       }
       if (msg.payload.echo_consumed) {
@@ -392,17 +407,26 @@ function handleServerMessage(msg: WsServerMsg): void {
       lockedCanonicalScript = "";
     }
 
-    const displayLive = liveSpoken || msg.payload.text;
+    const displayLive = liveSpoken || canonicalText;
+    const cleanDelta = displayLive.trim();
+    // If user finished a lead-in sentence (`turnComplete=true`) and immediately speaks a new unfinished
+    // clause ("The first is..."), reopen the turn so branch suggestions trigger normally!
+    const reopenedAfterLeadIn =
+      store.snapshot.turnComplete &&
+      cleanDelta.length > 0 &&
+      cleanDelta !== lastSttDeltaText &&
+      !isEndingBranchText(cleanDelta);
+
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
       scriptPrefix: displayLive,
       proactiveReady: false,
-      ...(store.snapshot.livePhase === "listening" && displayLive.trim().length > 0
+      ...(reopenedAfterLeadIn ? { turnComplete: false, livePhase: "speaking_active" } : {}),
+      ...(store.snapshot.livePhase === "listening" && cleanDelta.length > 0
         ? { livePhase: "speaking_active" }
         : {}),
       ...(hasLocked ? { lockedText: "", lockedBranchId: null } : {}),
     });
-    const cleanDelta = displayLive.trim();
     if (cleanDelta && cleanDelta !== lastSttDeltaText) {
       lastSttDeltaText = cleanDelta;
       if (!store.snapshot.turnComplete) {
