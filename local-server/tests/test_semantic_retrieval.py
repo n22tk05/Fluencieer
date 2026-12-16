@@ -79,7 +79,7 @@ def test_hybrid_semantic_matches_paraphrased_query_with_zero_keyword_overlap() -
     assert retriever._embeddings is None
 
 
-def test_small_document_pins_entire_clean_context_for_zero_miss_and_kv_stability() -> None:
+def test_unified_pinned_summary_and_semantic_tail_preserves_kv_cache() -> None:
     cm = ContextManager()
     small_issues = (
         "### #6 [open] epic(m2): Fluencieer MVP Completion (Phase 5 & Phase 6)\n"
@@ -89,17 +89,18 @@ def test_small_document_pins_entire_clean_context_for_zero_miss_and_kv_stability
         "### #1 [open] feat(phase-5): add GitHub Issue/PR context fetcher\n"
         "- Allow pasting a GitHub Issue/PR URL in the Side Panel prep screen.\n"
     )
+    cm.set_summary("Fluencieer MVP Phase 5 & Phase 6 sprint items.")
     cm.ingest_document(small_issues)
 
     p1 = cm.build_completion_prompt("Now I will assign somebody onto Phase 6")
     p2 = cm.build_completion_prompt("Now I will assign somebody onto Phase 6 and it is about")
 
-    # Entire cleaned document is pinned inside Pinned Prefix (no dynamic Relevant Document Context swap!)
-    assert "Meeting Context:" in p1
-    assert "Relevant Document Context:" not in p1
+    # Pinned Prefix stays compact (system + Today + summary) while Semantic Tail focuses Qwen on Phase 6!
+    assert "Meeting Notes:" in p1
+    assert "Relevant Document Context:" in p1
+    assert p1.index("Conversation so far:") < p1.index("Relevant Document Context:")
     assert "60-minute continuous run" in p1
-    assert "Side Panel prep screen" in p1
-    # System + user prompt prefix before assistant spoken_clean stays 100% byte-identical -> 100% KV reuse!
+    # Adding filler words ("and it is about") keeps cache_key identical -> 100% KV reuse!
     assert p1.split("<|im_start|>assistant\n")[0] == p2.split("<|im_start|>assistant\n")[0]
 
 
@@ -183,17 +184,17 @@ def test_repo_overview_ingests_both_commits_and_issues_without_dropping_commits(
         print(f"  [{idx}] date={ch.chunk_date} | label={ch.date_label} | heading={ch.heading}")
         print(f"      formatted: {ch.formatted}")
     assert chunks >= 2
-    prefix = cm.build_pinned_prefix()
-    print("\n================ PINNED PREFIX (COMMITS + ISSUES) ================")
-    print(prefix)
-    print("==================================================================")
-    assert "temporal awareness" in prefix
-    assert "plain python scripts" in prefix
-    assert "Phase 6" in prefix
-    assert "60-minute continuous run" in prefix
+    prompt = cm.build_completion_prompt("The last commits I pushed is about")
+    print("\n================ UNIFIED PROMPT (PINNED SUMMARY + SEMANTIC TAIL) ================")
+    print(prompt)
+    print("=================================================================================")
+    assert "Today: Monday, 2026-12-14" in prompt
+    assert "Relevant Document Context:" in prompt
+    assert "temporal awareness" in prompt
+    assert "plain python scripts" in prompt
     # Asking about today's commits retrieves the commits chunk directly
-    ret = cm._retriever.retrieve("new commits pushed today", max_chunks=1, max_tokens=200)
-    print(f"\n[RETRIEVE: 'new commits pushed today']\n  -> {ret}")
+    ret = cm._retriever.retrieve("The last commits I pushed is about", max_chunks=1, max_tokens=200)
+    print(f"\n[RETRIEVE: 'The last commits I pushed is about']\n  -> {ret}")
     assert "temporal awareness" in ret
 
     # Opponent context hint for a commit surfaces `(2026-12-14, today: feat(context): ...)`

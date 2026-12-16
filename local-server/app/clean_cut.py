@@ -230,12 +230,32 @@ def is_grammar_clash(spoken: str, starter_norm: str, prob: float) -> bool:
 
 
 def _norm_no_articles(phrase: str) -> str:
-    toks = [w.strip(".,!?;:").lower() for w in phrase.split()]
-    return " ".join(w for w in toks if w not in {"the", "a", "an"})
+    toks = [w.strip(".,!?;:").lower() for w in phrase.replace("-", " ").split()]
+    return " ".join(w for w in toks if w and w not in {"the", "a", "an"})
+
+
+def _is_near_duplicate(norm_a: str, norm_b: str, *, threshold: float = 0.85) -> bool:
+    """Detect twin branches differing only by 1 function word (e.g. `into` vs `to`)."""
+    wa = norm_a.split()
+    wb = norm_b.split()
+    if len(wa) < 3 or len(wb) < 3:
+        return False
+    sa, sb = set(wa), set(wb)
+    union_len = len(sa | sb)
+    if union_len == 0:
+        return False
+    # Jaccard overlap >= 0.85 or content-word exact match with <= 1 word length diff
+    if (len(sa & sb) / union_len) >= threshold:
+        return True
+    ca = {w for w in wa if len(w) >= 3 and w not in STOP_WORDS}
+    cb = {w for w in wb if len(w) >= 3 and w not in STOP_WORDS}
+    if len(ca) >= 3 and ca == cb and abs(len(wa) - len(wb)) <= 1:
+        return True
+    return False
 
 
 def dedup_article_stripped(branches: list[str]) -> list[str]:
-    """Remove exact, article-stripped duplicate, or strict-prefix branches."""
+    """Remove exact, article-stripped duplicate, strict-prefix, or >=85% near-duplicate branches."""
     deduped: list[str] = []
     deduped_norms: list[str] = []
     for branch in branches:
@@ -253,6 +273,10 @@ def dedup_article_stripped(branches: list[str]) -> list[str]:
                 if len(nb) > len(nd):
                     deduped[idx_d] = branch
                     deduped_norms[idx_d] = nb
+                merged = True
+                break
+            if _is_near_duplicate(nb, nd):
+                # Keep the earlier (higher-confidence / lower-temp) branch
                 merged = True
                 break
         if not merged:

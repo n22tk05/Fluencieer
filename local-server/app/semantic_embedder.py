@@ -7,8 +7,10 @@ have not been downloaded yet, so offline/CI tests never break.
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
@@ -16,6 +18,17 @@ import numpy as np
 from app.runtime_log import log_event
 
 DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+_SHARED_MODELS: dict[str, Any] = {}
+_SHARED_LOCK = threading.Lock()
+
+
+def _resolve_fastembed_cache_dir() -> str | None:
+    """Use `FASTEMBED_CACHE_DIR` if explicitly set; otherwise use fastembed's default cache location."""
+    env_dir = os.environ.get("FASTEMBED_CACHE_DIR", "").strip()
+    if env_dir:
+        Path(env_dir).mkdir(parents=True, exist_ok=True)
+        return env_dir
+    return None
 
 
 class EmbedderProtocol(Protocol):
@@ -61,16 +74,30 @@ class LocalSemanticEmbedder:
             return True
         if self._failed:
             return False
-        with self._lock:
-            if self._model is not None:
+        with _SHARED_LOCK:
+            cached = _SHARED_MODELS.get(self._model_name)
+            if cached is not None:
+                self._model = cached
                 return True
             if self._failed:
                 return False
             try:
+                os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
                 from fastembed import TextEmbedding
 
-                self._model = TextEmbedding(model_name=self._model_name)
-                log_event("RAG/EMBED", "loaded local CPU ONNX embedder", model=self._model_name)
+                cache_dir = _resolve_fastembed_cache_dir()
+                kwargs: dict[str, Any] = {"model_name": self._model_name}
+                if cache_dir:
+                    kwargs["cache_dir"] = cache_dir
+                model = TextEmbedding(**kwargs)
+                _SHARED_MODELS[self._model_name] = model
+                self._model = model
+                log_event(
+                    "RAG/EMBED",
+                    "loaded local CPU ONNX embedder",
+                    model=self._model_name,
+                    cache_dir=cache_dir or "default",
+                )
                 return True
             except Exception as exc:
                 self._failed = True

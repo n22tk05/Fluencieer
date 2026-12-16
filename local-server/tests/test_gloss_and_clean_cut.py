@@ -62,6 +62,15 @@ def test_article_stripped_dedup_and_grammar_negation_guards() -> None:
     )
     assert deduped == ["Dedicated VPC", "adding idempotency keys"]
 
+    # Near-duplicate twin branches (`into` vs `to`) collapse to 1 crisp branch
+    twins = dedup_article_stripped(
+        [
+            "suite into plain Python scripts with temporal coverage",
+            "suite to plain Python scripts with temporal coverage",
+        ]
+    )
+    assert twins == ["suite into plain Python scripts with temporal coverage"]
+
     assert is_grammar_clash("The root cause was", "on", 0.12) is True
     assert is_grammar_clash("The root cause was", "unindexed", 0.40) is False
     assert needs_explicit_negation("We confirmed zero data loss and") is True

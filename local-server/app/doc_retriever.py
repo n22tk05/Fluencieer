@@ -73,6 +73,7 @@ _DAY_MON_TEXT_DATE_RE = re.compile(
 )
 _DAYS_AGO_RE = re.compile(r"\b(\d{1,2})\s*(?:days?|ngày)\s*(?:ago|trước)\b", re.IGNORECASE)
 _WEEKS_AGO_RE = re.compile(r"\b(\d{1,2})\s*(?:weeks?|tuần)\s*(?:ago|trước)\b", re.IGNORECASE)
+_LAST_ITEM_RE = re.compile(r"\b(?:the\s+)?last\s+(?!week\b|month\b|year\b|quarter\b)[a-z]+\b", re.IGNORECASE)
 
 
 _EPIC_RE = re.compile(
@@ -87,6 +88,31 @@ def _is_epic_chunk(heading: str, body: str) -> bool:
     if "epic(" in h_low or h_low.startswith("epic:") or " epic " in f" {h_low} ":
         return True
     return len(_EPIC_RE.findall(body)) >= 2
+
+
+_COMMIT_PREFIX_RE = re.compile(
+    r"\b(?:feat|fix|perf|docs|chore|refactor|test|ci|build)\(([^)]*)\):\s*",
+    re.IGNORECASE,
+)
+
+
+def _clean_commits_body_for_llm(body: str) -> str:
+    """Turn raw conventional-commit bullets (`test(local-server): ...`) into spoken-friendly prose."""
+    cleaned_lines: list[str] = []
+    for raw_ln in body.splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        # Replace `test(local-server): msg` -> `local server: msg` (no raw hyphenated commit tags)
+        ln = _COMMIT_PREFIX_RE.sub(
+            lambda m: f"{m.group(1).replace('-', ' ').strip()}: " if m.group(1).strip() else "",
+            ln,
+        )
+        # Strip trailing `(@author)` so LLM doesn't read handles aloud
+        ln = re.sub(r"\s*\(@[A-Za-z0-9_-]+\)\s*$", "", ln).strip()
+        if ln:
+            cleaned_lines.append(ln)
+    return "; ".join(cleaned_lines)
 
 
 _PHASE_SCOPE_RE = re.compile(r"\(((?:phase|m)[\s\-]?\d+)\)", re.IGNORECASE)
@@ -237,8 +263,15 @@ def _extract_temporal_intent(query: str, today: date) -> tuple[date | None, date
         d = explicit[-1]
         return d, d, False
 
-    wants_latest = any(
-        w in q for w in ("latest", "newest", "recent", "recently", "mới nhất", "gần đây")
+    wants_latest = (
+        any(
+            w in q
+            for w in (
+                "latest", "newest", "recent", "recently", "most recent",
+                "just pushed", "just updated", "mới nhất", "gần đây", "gần nhất", "vừa rồi",
+            )
+        )
+        or bool(_LAST_ITEM_RE.search(q))
     )
     return None, None, wants_latest
 
@@ -370,7 +403,8 @@ class DocumentChunk:
         h = _clean_heading_for_llm(self.heading)
         if h.lower().startswith("commits"):
             topic = f"Recent Commits ({self.date_label})" if self.date_label else "Recent Commits"
-            return f"{topic}: {b}" if b else topic
+            spoken_commits = _clean_commits_body_for_llm(self.body)
+            return f"{topic}: {spoken_commits}" if spoken_commits else topic
         topic = f"{h} ({self.date_label})" if (h and self.date_label) else (h or self.date_label)
         if b and len(b.split()) >= 8:
             # Put topic label cleanly without raw `[#1 [open] feat(...):]` so 1.5B LLM won't parrot titles
@@ -535,8 +569,13 @@ class LocalDocumentRetriever:
             self._df[term] += 1
 
     def _fallback_newest_open(self, max_chunks: int, max_tokens: int) -> str:
-        """Return newest OPEN chunks (or all chunks if all closed) for generic openers."""
-        open_first = [c for c in self._chunks if not c.is_closed] or self._chunks
+        """Return newest OPEN chunks (by descending chunk_date if dated) for generic openers."""
+        open_first = [c for c in self._chunks if not c.is_closed] or list(self._chunks)
+        # Prefer newest dated chunks first (domain-agnostic), keeping original order as tie-breaker
+        open_first = sorted(
+            open_first,
+            key=lambda c: (0 if c.chunk_date is not None else 1, -(c.chunk_date.toordinal()) if c.chunk_date else 0),
+        )
         chosen: list[str] = []
         used = 0
         for chunk in open_first:
