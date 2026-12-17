@@ -710,6 +710,11 @@ class BranchEngine:
             if len(starters) >= max_candidates:
                 continue
 
+            # Reject mid-word BPE suffix tokens (no leading space) when `spoken` ends on a word
+            # (e.g. `"I just refactor"` + `"ied"` -> broken `"I just refactor ied"`).
+            if spoken.strip() and spoken.strip()[-1].isalnum() and not tok[:1].isspace():
+                continue
+
             cleaned = tok.strip()
             has_digit = any(ch.isdigit() for ch in cleaned)
             min_len = 1 if has_digit else 2

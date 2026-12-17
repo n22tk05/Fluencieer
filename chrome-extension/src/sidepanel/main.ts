@@ -283,8 +283,12 @@ const audioPipeline = new AudioPipeline({
     // If the user already selected an ending branch (kết câu), never generate more branches for this turn
     if (store.snapshot.turnComplete) return;
     const spoken = foldLockedIntoPrefix();
-    // Never loop pause.trigger when branches are already visible for the exact same spoken prefix
-    if (store.snapshot.branchesVisible && lastTriggeredPrefix !== null && spoken === lastTriggeredPrefix) {
+    // Never overwrite fresh/in-flight chained branches for the exact same spoken prefix
+    if (
+      (store.snapshot.branchesVisible || store.snapshot.activeRequestId !== null) &&
+      lastTriggeredPrefix !== null &&
+      spoken === lastTriggeredPrefix
+    ) {
       return;
     }
     // Never loop empty-prefix generation repeatedly during silence / ambient hum
@@ -662,11 +666,10 @@ function handleServerMessage(msg: WsServerMsg): void {
     // Chained follow-up branches after branch.lock / voice.lock reveal immediately
     if (msg.payload.chained || tier2Revealed) {
       if (msg.payload.chained) {
-        // Record the chained prefix so subsequent silence doesn't immediately re-trigger pause.trigger
-        lastTriggeredPrefix = combineScriptNoDup(
-          store.snapshot.scriptPrefix,
-          store.snapshot.lockedText
-        );
+        // Record the exact chained prefix (canonical if available) so subsequent silence doesn't re-trigger pause.trigger
+        lastTriggeredPrefix =
+          lockedCanonicalScript ||
+          combineScriptNoDup(store.snapshot.scriptPrefix, store.snapshot.lockedText);
         if (store.snapshot.lockedText) {
           // Keep the locked phrase highlighted in scriptLocked while revealing the next 1-3 follow-up branches
           store.patch({ lockedBranchId: null });
