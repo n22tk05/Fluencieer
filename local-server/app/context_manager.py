@@ -26,10 +26,11 @@ from app.doc_retriever import LocalDocumentRetriever
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an English speaker in a technical meeting answering the partner's latest question directly. "
-    "Explain concrete details, causes, or actions from the context in natural spoken English — "
-    "never parrot ticket titles verbatim and never read raw underscores or slashes. "
+    "State concrete facts, causes, or actions from Relevant Document Context right away — "
+    "never stall with vague filler like 'a few key points' or 'let me explain in detail', "
+    "and never parrot raw commit prefixes, underscores, or slashes. "
     "Never invent names, dates, or numbers, and never repeat ideas already stated in this turn. "
-    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases like 'continue the conversation'."
+    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases."
 )
 
 CASUAL_SYSTEM_PROMPT = (
@@ -426,7 +427,7 @@ class ContextManager:
         # Strip trailing spaces so Qwen2.5 BPE `Ġword` tokens align cleanly without double spaces
         spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
 
-        # Unified Semantic Tail: retrieve top 1-2 semantic+temporal chunks (<= 200 tokens)
+        # Unified Semantic Tail: retrieve top 1-3 semantic+temporal chunks (<= 280 tokens)
         # placed AFTER conversation history so Pinned Prefix & dialogue KV-cache stay 100% warm
         # while Qwen2.5 1.5B gets sharp, domain-agnostic focus right before generation.
         excerpt_block = ""
@@ -437,23 +438,39 @@ class ContextManager:
                 r"[a-z0-9]{3,}|(?:phase|issue|bug|pr)[\s\-_#]+\d+", seed_spoken.lower()
             )
             spoken_terms = sorted({t for t in raw_terms if t not in _CACHE_KEY_STOP})
-            cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
-            if cache_key != self._cached_excerpt_turn or not self._cached_excerpt:
-                self._cached_excerpt_turn = cache_key
-                spoken_hit = (
-                    self._retriever.retrieve(seed_spoken, max_chunks=2, max_tokens=200)
-                    if len(spoken_terms) >= 2
-                    else ""
-                )
-                if spoken_hit:
-                    self._cached_excerpt = spoken_hit
-                else:
-                    query = f"{opp_turn} {seed_spoken}".strip()
-                    candidate = self._retriever.retrieve(query, max_chunks=2, max_tokens=200)
-                    if candidate:
-                        self._cached_excerpt = candidate
-            if self._cached_excerpt:
+
+            # Multi-sentence topic continuity: if the new clause is a short transition (`< 2` content words
+            # like "to say", "specifically", "first of all"), keep the previous topic excerpt or pull the
+            # last user sentence so RAG never resets on generic filler!
+            if len(spoken_terms) < 2 and self._cached_excerpt:
                 excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}"
+            else:
+                prev_user = ""
+                if len(spoken_terms) < 2:
+                    if completed:
+                        prev_user = completed[-1]
+                    else:
+                        for t in reversed(self._turns):
+                            if t.role == "user":
+                                prev_user = t.text
+                                break
+                cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
+                if cache_key != self._cached_excerpt_turn or not self._cached_excerpt:
+                    self._cached_excerpt_turn = cache_key
+                    spoken_hit = (
+                        self._retriever.retrieve(seed_spoken, max_chunks=3, max_tokens=280)
+                        if len(spoken_terms) >= 2
+                        else ""
+                    )
+                    if spoken_hit:
+                        self._cached_excerpt = spoken_hit
+                    else:
+                        query = f"{opp_turn} {prev_user} {seed_spoken}".strip()
+                        candidate = self._retriever.retrieve(query, max_chunks=3, max_tokens=280)
+                        if candidate:
+                            self._cached_excerpt = candidate
+                if self._cached_excerpt:
+                    excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}"
 
         return (
             f"<|im_start|>system\n{pinned}<|im_end|>\n"

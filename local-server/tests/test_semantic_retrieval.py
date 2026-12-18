@@ -203,6 +203,10 @@ def test_repo_overview_ingests_both_commits_and_issues_without_dropping_commits(
     assert len(commit_hints) == 1
     assert commit_hints[0]["label"].startswith("2026-12-14, today: feat(context):")
 
+    # Multi-sentence topic continuity: short transition clause ("To say") keeps previous topic context!
+    p_cont = cm.build_completion_prompt("The last commits I pushed were great. To say")
+    assert "temporal awareness" in p_cont
+
 
 if __name__ == "__main__":
     run_file(globals())

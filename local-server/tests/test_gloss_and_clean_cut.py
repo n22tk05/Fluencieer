@@ -54,6 +54,8 @@ def test_clean_cut_strips_unmatched_parens_dangling_verbs_and_cjk() -> None:
 
     ok, reason = is_speakable("unresponsive checkout button")
     assert ok is True and reason == "ok"
+    ok_dt, reason_dt = is_speakable("The commits were made on 2026-1")
+    assert ok_dt is False and reason_dt == "truncated_date:2026-1"
 
 
 def test_article_stripped_dedup_and_grammar_negation_guards() -> None:

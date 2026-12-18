@@ -51,6 +51,7 @@ STOP_WORDS: frozenset[str] = WEAK_STARTERS | DANGLING_ENDINGS | {"we", "i", "it"
 _CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 _UNMATCHED_OPEN_PAREN_TAIL_RE = re.compile(r"\s*\([^)]*$")
 _SPEAKER_PREFIX_RE = re.compile(r"^(?:Me|Partner|User|Assistant)\s*:\s*", re.IGNORECASE)
+_TRUNCATED_ISO_DATE_RE = re.compile(r"^20\d{2}-\d{1,2}$")
 
 
 _VALID_TWO_LETTER_ACRONYMS: frozenset[str] = frozenset(
@@ -210,6 +211,8 @@ def is_speakable(phrase: str, *, allow_single_fact: bool = False) -> tuple[bool,
         return False, f"dangling_end:{last}"
     if "-" in last and len(last.split("-")[-1]) <= 2 and not last.split("-")[-1].isdigit():
         return False, f"truncated_hyphen:{last}"
+    if _TRUNCATED_ISO_DATE_RE.fullmatch(last):
+        return False, f"truncated_date:{last}"
     if has_word_repeat_bug(phrase):
         return False, "word_repeat"
     return True, "ok"
