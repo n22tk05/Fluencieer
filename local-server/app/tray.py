@@ -224,7 +224,7 @@ class FluencieerTrayApp:
                         self._icon.update_menu()
                         try:
                             self._icon.notify(
-                                "Lần đầu khởi chạy: đang tự động tải llama-server và model Qwen2.5 (~1.1 GB)...",
+                                "Lần đầu khởi chạy: đang tự động tải llama-server và model Qwen2.5 3B (~2.0 GB)...",
                                 "Fluencieer",
                             )
                         except Exception:

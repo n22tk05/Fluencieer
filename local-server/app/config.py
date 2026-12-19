@@ -22,7 +22,7 @@ DEFAULT_LLAMA_PORT = 8081
 # Placeholder fixed extension ID for dev; override via FLUENCIEER_EXTENSION_ID in prod/CI.
 DEFAULT_EXTENSION_ID = "fluencieerdevextensionid00000000"
 
-QWEN_MODEL_FILENAME = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+QWEN_MODEL_FILENAME = "qwen2.5-3b-instruct-q4_k_m.gguf"
 ENVIT5_DIR_NAME = "envit5-ct2-int8"
 LLAMA_SERVER_EXE = "llama-server.exe" if sys.platform == "win32" else "llama-server"
 
@@ -67,7 +67,7 @@ def resolve_bin_dir() -> Path:
 
 
 def resolve_model_dir() -> Path:
-    """Resolve directory containing `qwen2.5-1.5b-instruct-q4_k_m.gguf` and `envit5-ct2-int8/`."""
+    """Resolve directory containing `qwen2.5-3b-instruct-q4_k_m.gguf` and `envit5-ct2-int8/`."""
     env_dir = os.environ.get("FLUENCIEER_MODEL_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()

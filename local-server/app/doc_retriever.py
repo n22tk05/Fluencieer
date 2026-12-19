@@ -19,7 +19,9 @@ import numpy as np
 from app.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
 
 _HEADING_RE = re.compile(r"^(?:#{1,6}\s+.+|(?:\d+\.)+\s+[A-Z].+|[A-Z][A-Za-z0-9 /\-]{2,60}:)$")
-_ISSUE_HEADING_RE = re.compile(r"^#{1,6}\s+(?:#\d+\b|Commits\b)", re.IGNORECASE)
+_ISSUE_HEADING_RE = re.compile(
+    r"^#{1,6}\s+(?:#\d+\b|Commits\b|Project Overview\b)", re.IGNORECASE
+)
 _BANNER_LINE_RE = re.compile(
     r"^GitHub (?:Repo Overview|Issues|Pull Requests|Recent Commits)\b",
     re.IGNORECASE,

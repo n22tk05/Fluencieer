@@ -29,14 +29,15 @@ DEFAULT_SYSTEM_PROMPT = (
     "State concrete facts, causes, or actions from Relevant Document Context right away — "
     "never stall with vague filler like 'a few key points' or 'let me explain in detail', "
     "and never parrot raw commit prefixes, underscores, or slashes. "
+    "Continue as a natural declarative statement unless the speaker is clearly asking a direct question. "
     "Never invent names, dates, or numbers, and never repeat ideas already stated in this turn. "
     "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases."
 )
 
 CASUAL_SYSTEM_PROMPT = (
     "You are an English speaker in a live conversation answering the partner's latest question directly and naturally. "
-    "Keep phrasing concise, move the topic forward, and never repeat ideas you already stated in this turn. "
-    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases like 'continue the conversation'."
+    "Keep phrasing concise, move the topic forward, and continue as a declarative statement unless clearly asking a question. "
+    "Never repeat ideas already stated in this turn, and never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases."
 )
 
 # Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 4 chars)
@@ -417,7 +418,9 @@ class ContextManager:
             else self._active_user_buf.decode("utf-8", errors="replace")
         )
         completed, latest_clause = split_completed_sentences(active_spoken)
-        for sent in completed:
+        # Keep only the 2 most recent completed sentences from an active monologue so long
+        # un-ended speech doesn't balloon prompt latency or snowball stale STT typos.
+        for sent in completed[-2:]:
             skey = _sentence_key(sent)
             if skey and skey not in seen_turn_keys:
                 dialogue_lines.append(f"Me: {sent}")

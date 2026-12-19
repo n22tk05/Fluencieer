@@ -13,6 +13,7 @@ Egress Allowlist contract:
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import re
 import time
@@ -363,6 +364,44 @@ def merge_github_notes(existing_notes: str, new_notes: str, repo: str) -> str:
     return "\n\n".join(kept_parts).strip()
 
 
+_MD_BADGE_RE = re.compile(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+
+
+def _extract_readme_summary(readme_data: dict[str, Any], *, max_chars: int = 800) -> str:
+    """Decode GitHub `/readme` payload and return a clean, concise project overview."""
+    raw_content = str(readme_data.get("content") or "")
+    if not raw_content.strip():
+        return ""
+    encoding = str(readme_data.get("encoding") or "").lower()
+    if encoding == "base64":
+        try:
+            decoded = base64.b64decode(raw_content).decode("utf-8", errors="replace")
+        except (ValueError, TypeError):
+            return ""
+    else:
+        decoded = raw_content
+
+    text = _MD_BADGE_RE.sub("", decoded)
+    text = _MD_IMAGE_RE.sub("", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = clean_github_markdown(text)
+    lines = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not re.fullmatch(r"[-=*_]{3,}", ln.strip())
+    ]
+    cleaned = "\n".join(lines).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[:max_chars]
+    last_break = max(cut.rfind("\n"), cut.rfind(". "))
+    if last_break > max_chars // 2:
+        cut = cut[: last_break + 1]
+    return cut.strip()
+
+
 def _format_github_notes(
     ref: ParsedGitHubRef,
     issue_data: dict[str, Any],
@@ -665,7 +704,7 @@ class GitHubContextFetcher:
                 f"?state=all&sort=updated&direction=desc&per_page={MAX_LIST_ISSUES}"
             )
             comments_url = commits_api_url
-            sub_issues_url = None
+            sub_issues_url = f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/readme"
         elif is_list:
             primary_url = (
                 f"{GITHUB_API_BASE}/repos/{ref.owner}/{ref.repo}/issues"
@@ -807,7 +846,17 @@ class GitHubContextFetcher:
                 commit_items,
                 today=today,
             )
+            readme_summary = ""
+            if sub_resp is not None and sub_resp.status_code == 200 and sub_resp.content:
+                try:
+                    raw_readme = sub_resp.json()
+                    if isinstance(raw_readme, dict):
+                        readme_summary = _extract_readme_summary(raw_readme, max_chars=800)
+                except (ValueError, TypeError):
+                    readme_summary = ""
             combined_parts = [f"GitHub Repo Overview ({ref.owner}/{ref.repo})"]
+            if readme_summary:
+                combined_parts.append(f"### Project Overview (README)\n{readme_summary}")
             if commit_count > 0:
                 combined_parts.append(commits_notes)
             if issue_count > 0:
