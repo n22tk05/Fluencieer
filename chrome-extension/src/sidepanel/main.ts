@@ -39,6 +39,7 @@ let branchHoldTimer: number | null = null;
 let sttPauseFallbackTimer: number | null = null;
 let sttDegradedGraceTimer: number | null = null;
 let lockedCanonicalScript = "";
+let endingLockScript = "";
 let lastSttDeltaText = "";
 
 const OFF_SCRIPT_DEBOUNCE_MS = 240; // FR-12: 200-300ms UI stabilizer before soft-dim
@@ -128,6 +129,7 @@ function finalizeTurnToListening(): void {
     ? lockedCanonicalScript
     : store.snapshot.scriptPrefix.trim();
   lockedCanonicalScript = "";
+  endingLockScript = "";
   lockedBranchConsumed = false;
   if (finalText) {
     historyTracker.appendTurn("user", "Bạn", finalText);
@@ -366,23 +368,38 @@ function handleServerMessage(msg: WsServerMsg): void {
     const liveSpoken = (msg.payload.live_text ?? msg.payload.text).trim();
     const canonicalText = msg.payload.text.trim();
     const hasLocked = store.snapshot.lockedText.length > 0;
-    const continuesNewSentence =
+    const serverReopened = Boolean(msg.payload.turn_reopened);
+    const continuedPastEndingLock =
+      store.snapshot.turnComplete &&
       !msg.payload.echo_consumed &&
-      canonicalText.length > 0 &&
-      !isEndingBranchText(canonicalText);
+      (serverReopened ||
+        (canonicalText.length > 0 &&
+          endingLockScript.length > 0 &&
+          canonicalText !== endingLockScript));
+    const continuesNewSentence =
+      continuedPastEndingLock ||
+      (!msg.payload.echo_consumed &&
+        canonicalText.length > 0 &&
+        !isEndingBranchText(canonicalText));
 
     if (hasLocked) {
-      // ONLY overwrite scriptPrefix with the locked branch once the user has genuinely read ALL of it;
-      // otherwise strictly follow the user's real live spoken words!
-      if (liveSpoken && hasReadFullBranch(liveSpoken, store.snapshot.lockedText)) {
+      // ONLY overwrite scriptPrefix with the locked branch once the user has genuinely read ALL of it
+      // (or the server confirmed the user spoke new words past the locked ending branch).
+      if (
+        continuedPastEndingLock ||
+        (liveSpoken && hasReadFullBranch(liveSpoken, store.snapshot.lockedText))
+      ) {
         lockedBranchConsumed = true;
-        // If user kept speaking past a lead-in ending branch (e.g. "...things. The first is"),
+        // If user kept speaking past a [KẾT CÂU] ending branch (e.g. "...connection. Sure, because..."),
         // keep the new clause from `canonicalText` and reopen `turnComplete` so branches fire again!
         const promoted = continuesNewSentence
           ? canonicalText
           : lockedCanonicalScript || combineScriptNoDup(liveSpoken, store.snapshot.lockedText);
         lockedCanonicalScript = "";
         const reopenTurn = store.snapshot.turnComplete && continuesNewSentence;
+        if (reopenTurn) {
+          endingLockScript = "";
+        }
         store.patch({
           turnEpoch: msg.payload.turn_epoch,
           scriptPrefix: promoted,
@@ -413,13 +430,18 @@ function handleServerMessage(msg: WsServerMsg): void {
 
     const displayLive = liveSpoken || canonicalText;
     const cleanDelta = displayLive.trim();
-    // If user finished a lead-in sentence (`turnComplete=true`) and immediately speaks a new unfinished
-    // clause ("The first is..."), reopen the turn so branch suggestions trigger normally!
+    // If user finished a [KẾT CÂU] sentence (`turnComplete=true`) and immediately continues speaking
+    // a new sentence, reopen the turn (even if STT places a '.' at the end of the new sentence!).
     const reopenedAfterLeadIn =
       store.snapshot.turnComplete &&
-      cleanDelta.length > 0 &&
-      cleanDelta !== lastSttDeltaText &&
-      !isEndingBranchText(cleanDelta);
+      (continuedPastEndingLock ||
+        (!msg.payload.echo_consumed &&
+          cleanDelta.length > 0 &&
+          cleanDelta !== lastSttDeltaText &&
+          !isEndingBranchText(cleanDelta)));
+    if (reopenedAfterLeadIn) {
+      endingLockScript = "";
+    }
 
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
@@ -461,6 +483,7 @@ function handleServerMessage(msg: WsServerMsg): void {
       typeof msg.payload.display_script === "string" && msg.payload.display_script.trim().length > 0
         ? msg.payload.display_script
         : combineScriptNoDup(basePrefix, msg.payload.text);
+    endingLockScript = isEnding ? lockedCanonicalScript.trim() : "";
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
       livePhase: "branch_locked",
@@ -522,6 +545,7 @@ function handleServerMessage(msg: WsServerMsg): void {
     const targetEpoch = msg.payload.turn_epoch;
     const latestText = msg.payload.text;
     // Update continuous script immediately so user sees accurate text from the off-script point onward
+    endingLockScript = "";
     store.patch({ scriptPrefix: latestText, turnComplete: false });
     if (offScriptDimTimer === null) {
       offScriptDimTimer = window.setTimeout(() => {
@@ -751,6 +775,7 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
   lastTriggeredPrefix = null;
 
   const isEnding = Boolean(chosen.is_ending) || isEndingBranchText(chosen.en);
+  endingLockScript = isEnding ? combineScriptNoDup(continuousPrefix, chosen.en).trim() : "";
 
   wsClient.sendJson({
     type: "branch.lock",

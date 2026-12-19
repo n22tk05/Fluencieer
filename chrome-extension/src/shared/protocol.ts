@@ -272,6 +272,7 @@ export type WsServerMsg =
         is_final: boolean;
         is_first_interim: boolean;
         echo_consumed: boolean;
+        turn_reopened?: boolean;
       };
     }
   | {

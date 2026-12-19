@@ -129,6 +129,7 @@ class FluencieerLocalServer:
         self._pause_task: asyncio.Task[None] | None = None
         self._pause_gen_seq: int = 0
         self._turn_completed_by_lock: bool = False
+        self._ending_lock_display_script: str = ""
         self._offered_ending_ids: set[int] = set()
         self._audio_frames_window = 0
         self._audio_bytes_window = 0
@@ -184,6 +185,7 @@ class FluencieerLocalServer:
         self._stt_started_for_session = False
         self._in_live_session = False
         self._turn_completed_by_lock = False
+        self._ending_lock_display_script = ""
         self._offered_ending_ids.clear()
         self.aligner.reset_turn()
         self.branch_engine.reset_state()
@@ -209,6 +211,7 @@ class FluencieerLocalServer:
                 or _is_ending_branch_text(upd.voice_locked_text)
             )
             self._turn_completed_by_lock = is_ending_lock
+            self._ending_lock_display_script = upd.display_script.strip() if is_ending_lock else ""
             self._offered_ending_ids.clear()
             next_req_id = None if is_ending_lock else self._launch_chained_branch_gen(upd.display_script)
             self.recorder.record_lock(
@@ -239,6 +242,27 @@ class FluencieerLocalServer:
             )
             return
 
+        # If the user previously locked a [KẾT CÂU] ending branch, stay quiet while they finish
+        # reading it (echo_consumed=True) or pause, but immediately reopen the turn as soon as they
+        # continue speaking new words past that sentence — even if STT puts '.' at the end!
+        turn_reopened = False
+        clean_display = upd.display_script.strip()
+        if (
+            self._turn_completed_by_lock
+            and not upd.echo_consumed
+            and clean_display
+            and clean_display != self._ending_lock_display_script
+        ):
+            self._turn_completed_by_lock = False
+            self._ending_lock_display_script = ""
+            turn_reopened = True
+            log_event(
+                "STREAM/STT",
+                "turn reopened (user continued speaking past ending branch)",
+                epoch=upd.turn_epoch,
+                chars=len(clean_display),
+            )
+
         if ev.is_first_interim:
             last_opp = self.context.latest_opponent_turn()
             log_event(
@@ -254,6 +278,7 @@ class FluencieerLocalServer:
             final=ev.is_final,
             first_interim=ev.is_first_interim,
             echo_consumed=upd.echo_consumed,
+            turn_reopened=turn_reopened,
             chars=len(upd.display_script),
         )
         await self.ws_server.send_json(
@@ -266,6 +291,7 @@ class FluencieerLocalServer:
                     "is_final": ev.is_final,
                     "is_first_interim": ev.is_first_interim,
                     "echo_consumed": upd.echo_consumed,
+                    "turn_reopened": turn_reopened,
                 },
             }
         )
@@ -284,6 +310,7 @@ class FluencieerLocalServer:
         elif upd.off_script:
             await self._cancel_pause_task()
             self._turn_completed_by_lock = False
+            self._ending_lock_display_script = ""
             log_event(
                 "STREAM/STT",
                 "off.script detected",
@@ -330,6 +357,7 @@ class FluencieerLocalServer:
         if ev.is_final:
             context_hints = self.context.retrieve_context_hints(ev.text, max_hints=2)
             self._turn_completed_by_lock = False
+            self._ending_lock_display_script = ""
             self._offered_ending_ids.clear()
             self.context.add_opponent_turn(ev.text)
             self.recorder.record_opponent(ev.text)
@@ -601,6 +629,7 @@ class FluencieerLocalServer:
         await self._cancel_pause_task()
         await self.stt.flush_turn_end()
         self._turn_completed_by_lock = False
+        self._ending_lock_display_script = ""
         self._offered_ending_ids.clear()
         self.aligner.reset_turn()
         self.stt.reset_turn_snapshot(suppress_until_audio=True)
@@ -627,6 +656,7 @@ class FluencieerLocalServer:
         await self.stt.flush_turn_end()
         self.stt.reset_turn_snapshot(suppress_until_audio=True)
         self._turn_completed_by_lock = False
+        self._ending_lock_display_script = ""
         self._offered_ending_ids.clear()
         self.aligner.reset_turn()
         final_text = envelope.payload.get("final_text")
@@ -750,6 +780,7 @@ class FluencieerLocalServer:
             or _is_ending_branch_text(locked_text)
         )
         self._turn_completed_by_lock = is_ending_lock
+        self._ending_lock_display_script = combined if is_ending_lock else ""
         self._offered_ending_ids.clear()
         next_req_id: str | None = None
         if combined:
@@ -806,6 +837,7 @@ class FluencieerLocalServer:
         self.translator.cancel_active()
         self.recorder.reset()
         self._turn_completed_by_lock = False
+        self._ending_lock_display_script = ""
         self._offered_ending_ids.clear()
         self.aligner.reset_turn()
         self.context.clear_dialogue()

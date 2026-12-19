@@ -591,5 +591,94 @@ def test_voice_lock_does_not_false_lock_different_question_sharing_topic_keyword
     assert "one is about" not in upd.display_script
 
 
+async def test_ending_voice_lock_reopens_turn_when_user_continues_speaking() -> None:
+    """Locking a [KẾT CÂU] branch suppresses chaining during silence, but speaking new words
+    past the locked sentence must immediately reopen `_turn_completed_by_lock` on the server
+    and emit `turn_reopened=True` in `stt.delta` (even if STT puts '.' on the new sentence)."""
+    from app.main import FluencieerLocalApp
+
+    sent: list[dict[str, object]] = []
+
+    class FakeWs:
+        async def send_json(self, msg: dict[str, object]) -> None:
+            sent.append(msg)
+
+    app = FluencieerLocalApp.__new__(FluencieerLocalApp)
+    app.aligner = TranscriptAligner()
+    app.ws_server = FakeWs()
+    app._turn_completed_by_lock = False
+    app._ending_lock_display_script = ""
+    app._offered_ending_ids = {1}
+    app._user_stt_last_ts = 0.0
+    app._pause_task = None
+
+    class DummyContext:
+        def set_active_user_utterance(self, _text: str) -> None:
+            pass
+
+        def latest_opponent_turn(self) -> str:
+            return ""
+
+    class DummyRecorder:
+        def record_lock(self, **_kwargs: object) -> None:
+            pass
+
+    app.context = DummyContext()
+    app.recorder = DummyRecorder()
+    app._schedule_prefill_if_sidecar_ready = lambda _text: None
+
+    async def _noop_cancel() -> float:
+        return 0.0
+
+    app._cancel_pause_task = _noop_cancel
+
+    prefix = "you can use it on your own computer without"
+    app.aligner.set_offered_branches(
+        [(1, "any special software or internet connection.")],
+        spoken_prefix=prefix,
+    )
+
+    # 1. Voice-lock ending branch -> server marks _turn_completed_by_lock=True
+    await app._on_stt_transcript(
+        SttTranscriptEvent(
+            text=f"{prefix} any special software",
+            is_final=False,
+            is_first_interim=False,
+        )
+    )
+    assert app._turn_completed_by_lock is True
+    assert sent[-1]["type"] == "voice.lock"
+    assert sent[-1]["payload"]["turn_complete"] is True
+
+    # 2. Finishing the locked ending branch (echo_consumed=True) -> stays turn_complete=True
+    await app._on_stt_transcript(
+        SttTranscriptEvent(
+            text=f"{prefix} any special software or internet connection.",
+            is_final=True,
+            is_first_interim=False,
+        )
+    )
+    assert app._turn_completed_by_lock is True
+    assert sent[-1]["type"] == "stt.delta"
+    assert sent[-1]["payload"]["echo_consumed"] is True
+    assert sent[-1]["payload"]["turn_reopened"] is False
+
+    # 3. User continues speaking a new sentence (even with '.' at the end!) -> immediately reopens!
+    await app._on_stt_transcript(
+        SttTranscriptEvent(
+            text=(
+                f"{prefix} any special software or internet connection. "
+                "Sure, because it runs locally on your computer."
+            ),
+            is_final=False,
+            is_first_interim=False,
+        )
+    )
+    assert app._turn_completed_by_lock is False
+    assert sent[-1]["type"] == "stt.delta"
+    assert sent[-1]["payload"]["echo_consumed"] is False
+    assert sent[-1]["payload"]["turn_reopened"] is True
+
+
 if __name__ == "__main__":
     run_file(globals())
