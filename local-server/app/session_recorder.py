@@ -94,7 +94,7 @@ class SessionRecorder:
         *,
         mode: str,
         total_ms: float,
-        branches: Iterable[tuple[int, str, bool]],
+        branches: Iterable[tuple[int, str, bool] | tuple[int, str, bool, str]],
         proactive: bool = False,
         chained: bool = False,
         spoken_prefix: str = "",
@@ -107,9 +107,12 @@ class SessionRecorder:
         block = [
             f"[{self._now_hms()}] [GỢI Ý] ({kind}, {mode}, {total_ms:.0f}ms){prefix_note}"
         ]
-        for bid, en_text, is_ending in items:
+        for item in items:
+            bid, en_text, is_ending = item[0], item[1], item[2]
+            intent_label = item[3] if len(item) >= 4 else ""
+            tag_prefix = f"[{intent_label}] " if intent_label else ""
             end_tag = " [KẾT CÂU]" if is_ending else ""
-            block.append(f"    [{bid}] {en_text}{end_tag}")
+            block.append(f"    [{bid}] {tag_prefix}{en_text}{end_tag}")
         self._append_lines(block)
 
     def record_lock(self, *, branch_id: int, text: str, source: str) -> None:

@@ -367,5 +367,65 @@ async def test_low_prob_relative_floor_and_grounded_fallback() -> None:
     assert res2.branches[0].speak_reason == "grounded_fallback"
 
 
+async def test_content_guided_intent_branching_uses_distinct_rag_slots_and_no_topk_probe() -> None:
+    """Content-Guided Intent Branching runs 3 parallel slots steered by 3 distinct RAG chunks
+    (carrying `intent_label` & `source_snippet`) with ZERO serial `n_probs` top-k probe."""
+    from datetime import date
+    from app.context_manager import ContextManager
+
+    ctx = ContextManager(today_provider=lambda: date(2026, 12, 20))
+    notes = (
+        "GitHub Repo Overview (n22tk05/Fluencieer)\n\n"
+        "### Project Overview (README)\n"
+        "Fluencieer runs Qwen2.5-3B locally on RTX 3050 so zero meeting documents leave 127.0.0.1.\n\n"
+        "### Commits 2026-12-20 (today)\n"
+        "- feat(stt): add Deepgram Nova-3 streaming STT backend for accented English.\n\n"
+        "### #4 [open] perf(phase-6): run 60-minute soak test | updated 2026-12-19 (yesterday)\n"
+        "- Verify 60-minute continuous run with GPU VRAM under 2.4 GB and Google Meet 720p."
+    )
+    ctx.set_meeting_notes(notes)
+    slot_prompts = ctx.build_intent_branch_prompts("Now let me tell you about Fluencieer", num_slots=3)
+    assert len(slot_prompts) == 3
+    assert all(sp.from_rag for sp in slot_prompts)
+    # All 3 slots share identical Pinned Prefix + Dialogue KV head
+    heads = [sp.prompt.split("\n\nRelevant Document Context:")[0] for sp in slot_prompts]
+    assert len(set(heads)) == 1
+    assert len({sp.intent_label for sp in slot_prompts}) >= 2
+
+    seen_n_probs = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen_n_probs
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("n_probs", 0) > 0:
+            seen_n_probs += 1
+        sid = body["id_slot"]
+        replies = [
+            [" it", " runs", " Qwen2.5", " locally", " with", " zero", " data", " leak."],
+            [" we", " just", " added", " Deepgram", " Nova-3", " for", " clearer", " English", " STT."],
+            [" next", " we", " will", " run", " the", " 60-minute", " soak", " test", " on", " Meet."],
+        ]
+        return httpx.Response(200, content=_sse_body(replies[sid]))
+
+    diag = DiagnosticsBuffer()
+    trie = GlossTrie({"soak test": "kiểm thử bền bỉ"})
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8081", transport=httpx.MockTransport(handler)
+    ) as client:
+        engine = BranchEngine(lambda: client, trie, diag, num_slots=3)
+        res = await engine.generate_branches(
+            request_id="req-intent",
+            prompt="",
+            spoken_prefix="Now let me tell you about Fluencieer",
+            slot_prompts=slot_prompts,
+        )
+
+    assert seen_n_probs == 0
+    assert res.mode.startswith("INTENT-RAG(")
+    assert len(res.branches) == 3
+    assert all(b.intent_label for b in res.branches)
+    assert all(b.source_snippet for b in res.branches)
+
+
 if __name__ == "__main__":
     run_file(globals())

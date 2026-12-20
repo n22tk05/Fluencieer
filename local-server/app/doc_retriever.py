@@ -295,15 +295,17 @@ def _temporal_score_adjustment(
         return 0.65, False
     if wants_latest:
         if chunk_date is None:
-            return 0.90, False
+            return 0.85, False
         age = max(0, (today - chunk_date).days)
-        if age <= 2:
-            return 1.35, False
+        if age == 0:
+            return 1.75, False
+        if age == 1:
+            return 1.45, False
+        if age <= 3:
+            return 1.12, False
         if age <= 7:
-            return 1.18, False
-        if age <= 14:
-            return 1.05, False
-        return 0.85, False
+            return 0.85, False
+        return 0.65, False
     return 1.0, False
 _STOP_TERMS = frozenset(
     {
@@ -378,6 +380,16 @@ class ContextHint:
     score: float
 
 
+@dataclass(frozen=True, slots=True)
+class RetrievedChunk:
+    """Single ranked document chunk for Content-Guided Intent Branching (1 chunk -> 1 GPU slot)."""
+
+    label: str
+    formatted: str
+    snippet: str
+    score: float
+
+
 @dataclass(slots=True)
 class DocumentChunk:
     heading_buf: bytearray
@@ -401,7 +413,10 @@ class DocumentChunk:
     @property
     def formatted(self) -> str:
         """Format chunk for LLM prompt as clean spoken-friendly facts (never raw commit/issue title syntax)."""
-        b = re.sub(r"\s+", " ", self.body).strip()
+        body_no_meta = "\n".join(
+            ln for ln in self.body.splitlines() if not ln.strip().lower().startswith("metadata:")
+        )
+        b = re.sub(r"\s+", " ", body_no_meta).strip()
         h = _clean_heading_for_llm(self.heading)
         if h.lower().startswith("commits"):
             topic = f"Recent Commits ({self.date_label})" if self.date_label else "Recent Commits"
@@ -696,6 +711,148 @@ class LocalDocumentRetriever:
                 break
 
         return "\n".join(chosen)
+
+    def _compact_chunk_label(self, chunk: DocumentChunk, today: date) -> str:
+        """Build a crisp <= 26-char topic/source label for branch UI pills and session logs."""
+        raw = _TIMELINE_TAG_RE.sub("", _LABEL_TAIL_RE.sub("", chunk.heading)).strip()
+        low = raw.lower()
+        if "project overview" in low or "readme" in low:
+            return "README"
+        if low.startswith("commits"):
+            if chunk.chunk_date is not None:
+                return f"Commits · {_format_compact_relative(chunk.chunk_date, today)}"
+            return "Commits"
+        m_num = re.match(r"^(#\d+)\s*(?:\[(?:open|closed|merged)\]\s*)?(.*)$", raw, re.IGNORECASE)
+        if m_num:
+            num = m_num.group(1)
+            rest = _LLM_HEADING_NOISE_RE.sub("", m_num.group(2)).strip()
+            base = f"{num} {rest}".strip() if rest else num
+        else:
+            base = _LLM_HEADING_NOISE_RE.sub("", raw).strip() or "Tài liệu"
+        if len(base) > 26:
+            base = base[:23].rstrip() + "..."
+        return base
+
+    def retrieve_chunks(
+        self,
+        query: str,
+        *,
+        max_chunks: int = 3,
+        max_tokens_per_chunk: int = 120,
+        min_rel_score: float = 0.65,
+    ) -> list[RetrievedChunk]:
+        """Minimal 2-signal retriever (Semantic ONNX + BM25, plus explicit date/ref match only)."""
+        if not self._chunks:
+            return []
+        today = self._today_provider()
+        q_clean = (query or "").strip()
+        if not q_clean:
+            return self._fallback_newest_open_chunks(max_chunks, today)
+
+        q_terms = set(_extract_terms(q_clean))
+        q_refs = set(_REF_ID_RE.findall(q_clean))
+        sem_scores = self._semantic_scores(q_clean)
+        if not q_terms and not q_refs and sem_scores is None:
+            return self._fallback_newest_open_chunks(max_chunks, today)
+
+        bm25_raw, _ = self._bm25_scores(q_terms)
+        max_bm25 = max(bm25_raw) if bm25_raw else 0.0
+        has_dated_chunks = any(c.chunk_date is not None for c in self._chunks)
+        temporal_intent = _extract_temporal_intent(q_clean, today) if has_dated_chunks else (None, None, False)
+
+        scored: list[tuple[float, float, int, DocumentChunk]] = []
+        for idx, chunk in enumerate(self._chunks):
+            explicit_ref = bool(
+                q_refs and chunk.heading and (q_refs & set(_REF_ID_RE.findall(chunk.heading)))
+            )
+            t_mult, exact_time = _temporal_score_adjustment(chunk.chunk_date, temporal_intent, today)
+            bm_val = bm25_raw[idx]
+            sem_val = max(0.0, sem_scores[idx]) if sem_scores is not None else 1.0
+            if sem_scores is not None:
+                norm_bm = (bm_val / max_bm25) if max_bm25 > 1e-6 else 0.0
+                score = (0.70 * sem_val) + (0.30 * norm_bm)
+                if explicit_ref:
+                    score += 0.65
+                if exact_time:
+                    score += 0.35
+                if sem_val < 0.42 and bm_val == 0.0 and not explicit_ref and not exact_time:
+                    score = 0.0
+            else:
+                score = bm_val + (3.0 if explicit_ref else 0.0) + (0.9 if exact_time else 0.0)
+
+            if score > 0.0:
+                score *= t_mult
+                scored.append((score, sem_val, idx, chunk))
+
+        if not scored:
+            return self._fallback_newest_open_chunks(max_chunks, today)
+
+        scored.sort(key=lambda item: (-item[0], item[2]))
+        top_score = scored[0][0]
+        floor_score = top_score * min_rel_score
+
+        out: list[RetrievedChunk] = []
+        seen_headings: set[str] = set()
+        for score, sem_val, _idx, chunk in scored:
+            if out and (score < floor_score or (sem_scores is not None and sem_val < 0.48)):
+                break
+            h_key = chunk.heading.strip().lower()
+            if h_key and h_key in seen_headings:
+                continue
+            if h_key:
+                seen_headings.add(h_key)
+            formatted = chunk.formatted
+            if _est_tokens(formatted) > max_tokens_per_chunk:
+                max_chars = int(max_tokens_per_chunk * 3.8)
+                formatted = formatted[:max_chars].rsplit(" ", 1)[0].strip()
+            body_lines = [
+                ln.strip()
+                for ln in chunk.body.splitlines()
+                if ln.strip() and not ln.strip().lower().startswith("metadata:")
+            ]
+            snippet = body_lines[0] if body_lines else ""
+            if len(snippet) > 140:
+                snippet = snippet[:137].rstrip() + "..."
+            out.append(
+                RetrievedChunk(
+                    label=self._compact_chunk_label(chunk, today),
+                    formatted=formatted,
+                    snippet=snippet,
+                    score=round(score, 3),
+                )
+            )
+            if len(out) >= max_chunks:
+                break
+        return out
+
+    def _fallback_newest_open_chunks(self, max_chunks: int, today: date) -> list[RetrievedChunk]:
+        open_first = [c for c in self._chunks if not c.is_closed] or list(self._chunks)
+        open_first = sorted(
+            open_first,
+            key=lambda c: (0 if c.chunk_date is not None else 1, -(c.chunk_date.toordinal()) if c.chunk_date else 0),
+        )
+        out: list[RetrievedChunk] = []
+        seen_headings: set[str] = set()
+        for chunk in open_first:
+            h_key = chunk.heading.strip().lower()
+            if h_key and h_key in seen_headings:
+                continue
+            if h_key:
+                seen_headings.add(h_key)
+            snippet = chunk.body.strip().splitlines()[0].strip() if chunk.body.strip() else ""
+            if len(snippet) > 140:
+                snippet = snippet[:137].rstrip() + "..."
+            out.append(
+                RetrievedChunk(
+                    label=self._compact_chunk_label(chunk, today),
+                    formatted=chunk.formatted,
+                    snippet=snippet,
+                    score=0.5,
+                )
+            )
+            if len(out) >= max_chunks:
+                break
+        return out
 
     def retrieve_hints(
         self,

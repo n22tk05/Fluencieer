@@ -27,6 +27,8 @@ DANGLING_ENDINGS: frozenset[str] = frozenset(
         "new", "other", "more",
         "specifically", "especially", "primarily", "directly", "automatically",
         "seamlessly", "mainly", "currently", "actually", "basically",
+        "what", "how", "why", "where", "when", "whether", "because", "while",
+        "since", "until", "before", "after", "through",
     }
 )
 
@@ -92,7 +94,7 @@ def strip_unmatched_parens(text: str) -> str:
     return text
 
 
-def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
+def clean_cut_branch(raw_text: str, hit_length_limit: bool, *, max_words: int = 8) -> str:
     """Anti-Dangling Clean-Cut (< 1ms):
 
     1. Reject CJK leaks and collapse whitespace.
@@ -158,22 +160,85 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
             words = words[:idx]
             break
 
-    if len(words) > 8:
-        words = words[:8]
+    if len(words) > max_words:
+        words = words[:max_words]
 
     while len(words) > 2 and (
         words[-1].strip(".,!?").lower() in DANGLING_ENDINGS
+        or words[-1].strip(".,!?").lower().endswith(("'s", "\u2019s"))
         or _is_truncated_acronym_tail(words[-1])
     ):
         words.pop()
     if len(words) == 2 and (
         words[-1].strip(".,!?").lower() in DANGLING_ENDINGS
+        or words[-1].strip(".,!?").lower().endswith(("'s", "\u2019s"))
         or _is_truncated_acronym_tail(words[-1])
     ):
         words.pop()
 
     result = " ".join(words).rstrip(",;:-").strip()
     return strip_unmatched_parens(result)
+
+
+def clean_complete_sentence(raw_text: str, hit_length_limit: bool, *, max_words: int = 18) -> str:
+    """Clean a standalone complete spoken cue sentence (8-18 words, clean punctuation, no leaks)."""
+    text = raw_text.strip()
+    if not text:
+        return ""
+    text = text.split("\n", 1)[0].strip()
+    text = _SPEAKER_PREFIX_RE.sub("", text).strip()
+    if re.search(r"\b(?:me|partner|user|opponent|assistant|speaker)\s*:", text, re.IGNORECASE):
+        return ""
+    if re.search(
+        r"\b(?:continue\s+the\s+(?:conversation|meeting)|continue\s+it\s+naturally|"
+        r"sentence\s+you(?:'ve|\s+have)?\s+provided|current\s+sentence\s+naturally|"
+        r"how\s+(?:can|may)\s+i\s+(?:assist|help)\s+you)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return ""
+    text = text.replace("`", "").replace("**", "")
+    text = re.sub(r"\s*[—–]\s*", ", ", text).strip().strip('"').strip("'").lstrip(",;:- ").strip()
+    if not text or contains_cjk(text):
+        return ""
+    text = strip_unmatched_parens(text)
+    if not text:
+        return ""
+
+    # Keep strictly the first complete sentence (protecting decimals like 1.5B, 127.0.0.1)
+    m_end = re.search(r"(?<!\d)\.(?!\d)|[?!]", text)
+    if m_end:
+        first_sent = text[: m_end.end()].strip()
+        if len(first_sent.split()) >= 3:
+            text = first_sent
+
+    has_punct = text.endswith((".", "!", "?"))
+    punct = text[-1] if has_punct else ""
+    body = text[:-1].strip() if has_punct else text
+
+    words = body.split()
+    if not words:
+        return ""
+    if hit_length_limit and not has_punct and len(words) > 4:
+        words.pop()
+    if len(words) > max_words:
+        words = words[:max_words]
+        has_punct = False
+        punct = ""
+
+    while len(words) > 3 and (
+        words[-1].strip(".,!?").lower() in DANGLING_ENDINGS
+        or words[-1].strip(".,!?").lower().endswith(("'s", "\u2019s"))
+        or _is_truncated_acronym_tail(words[-1])
+    ):
+        words.pop()
+        has_punct = False
+        punct = ""
+
+    cleaned = strip_unmatched_parens(" ".join(words).rstrip(",;:-").strip())
+    if len(cleaned.split()) < 3:
+        return ""
+    return f"{cleaned}{punct or '.'}"
 
 
 def has_word_repeat_bug(phrase: str) -> bool:

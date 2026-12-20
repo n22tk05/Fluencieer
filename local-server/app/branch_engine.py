@@ -29,6 +29,9 @@ from app.clean_cut import (
     CLAUSE_BREAK_WORDS,
     NEGATION_STARTERS,
     WEAK_STARTERS,
+    _is_near_duplicate,
+    _norm_no_articles,
+    clean_complete_sentence,
     clean_cut_branch,
     contains_cjk,
     content_word_set,
@@ -40,6 +43,7 @@ from app.clean_cut import (
     pairwise_max_overlap,
     strip_unmatched_parens,
 )
+from app.context_manager import SlotPrompt
 from app.diagnostics import DiagnosticsBuffer
 from app.gloss_trie import GlossTrie
 from app.runtime_log import log_event
@@ -51,7 +55,7 @@ LOW_PROB_TRIGGER = 0.15
 LOW_PROB_FLOOR_ABS = 0.008
 LOW_PROB_FLOOR_REL = 0.25
 STARTER_N_PROBS = 32
-DEFAULT_N_PREDICT = 11
+DEFAULT_N_PREDICT = 28
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
 EOS_STOP_THRESHOLD = 0.45
 CHAINED_EOS_STOP_THRESHOLD = 0.25
@@ -104,6 +108,8 @@ class BranchOption:
     speakable: bool
     speak_reason: str
     is_ending: bool = False
+    intent_label: str = ""
+    source_snippet: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +119,8 @@ class BranchOption:
             "speakable": self.speakable,
             "speak_reason": self.speak_reason,
             "is_ending": self.is_ending,
+            "intent_label": self.intent_label,
+            "source_snippet": self.source_snippet,
         }
 
 
@@ -319,22 +327,35 @@ class BranchEngine:
         prompt: str,
         spoken_prefix: str = "",
         chained: bool = False,
+        slot_prompts: list[SlotPrompt] | None = None,
         on_partial: PartialBranchCallback | None = None,
     ) -> BranchGenerationResult:
-        """Run the 5-layer parallel branch generator for a pause-trigger event."""
+        """Run parallel branch generation (Content-Guided Intent Branching when `slot_prompts` is set)."""
         # Cancel any prior in-flight generation or background prefill immediately
         await self.cancel_active()
 
-        task = asyncio.create_task(
-            self._run_generation(
-                request_id=request_id,
-                prompt=prompt,
-                spoken_prefix=spoken_prefix,
-                chained=chained,
-                on_partial=on_partial,
-            ),
-            name=f"branch-gen-{request_id}",
-        )
+        if slot_prompts:
+            task = asyncio.create_task(
+                self._run_intent_generation(
+                    request_id=request_id,
+                    slot_prompts=slot_prompts,
+                    spoken_prefix=spoken_prefix,
+                    chained=chained,
+                    on_partial=on_partial,
+                ),
+                name=f"branch-gen-{request_id}",
+            )
+        else:
+            task = asyncio.create_task(
+                self._run_generation(
+                    request_id=request_id,
+                    prompt=prompt,
+                    spoken_prefix=spoken_prefix,
+                    chained=chained,
+                    on_partial=on_partial,
+                ),
+                name=f"branch-gen-{request_id}",
+            )
         self._active_gen_task = task
         self._active_request_id = request_id
         try:
@@ -354,6 +375,120 @@ class BranchEngine:
             if self._active_gen_task is task:
                 self._active_gen_task = None
                 self._active_request_id = None
+
+    async def _run_intent_generation(
+        self,
+        *,
+        request_id: str,
+        slot_prompts: list[SlotPrompt],
+        spoken_prefix: str,
+        chained: bool = False,
+        on_partial: PartialBranchCallback | None,
+    ) -> BranchGenerationResult:
+        """Content-Guided Intent Branching: 1..3 parallel GPU slots, each steered by a distinct
+        relevant RAG chunk (if available) or speaking intent (Ý chính / Chi tiết / Bước tiếp).
+        Zero serial 1-token top-k probe; shares 100% Pinned Prefix + Dialogue KV-cache across slots.
+        """
+        t0 = time.perf_counter()
+        active_slots = slot_prompts[: self._num_slots]
+        temps = (0.20, 0.35, 0.45)
+        spoken_words = len(re.findall(r"[A-Za-z0-9']+", spoken_prefix))
+        allow_ending = chained or spoken_words >= 8
+
+        coros = [
+            self._stream_completion(
+                prompt=sp.prompt,
+                slot_id=idx,
+                temperature=temps[min(idx, len(temps) - 1)],
+                prefix_text="",
+                request_id=request_id,
+                branch_idx=idx,
+                on_partial=on_partial,
+                stop_on_clause_words=False,
+            )
+            for idx, sp in enumerate(active_slots)
+        ]
+        raw_results = await asyncio.gather(*coros)
+        decode_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        kept_options: list[BranchOption] = []
+        kept_norms: list[str] = []
+        kept_word_sets: list[set[str]] = []
+        rag_labels: list[str] = []
+
+        for idx, res in enumerate(raw_results):
+            sp = active_slots[idx]
+            raw_text = str(res.get("raw_text") or "")
+            sentence = clean_complete_sentence(raw_text, bool(res.get("hit_limit")), max_words=18)
+            if not sentence or contains_cjk(sentence):
+                continue
+            ok_sp, sp_reason = is_speakable(sentence, allow_single_fact=False)
+            if not ok_sp:
+                continue
+
+            norm_p = _norm_no_articles(sentence)
+            if not norm_p:
+                continue
+            # Deduplicate exact, prefix, near-duplicate, or high semantic overlap across slots
+            is_dup = False
+            for existing_norm in kept_norms:
+                if (
+                    norm_p == existing_norm
+                    or norm_p.startswith(existing_norm + " ")
+                    or existing_norm.startswith(norm_p + " ")
+                    or _is_near_duplicate(norm_p, existing_norm)
+                ):
+                    is_dup = True
+                    break
+            cset = content_word_set(sentence)
+            if not is_dup and cset:
+                for prev_set in kept_word_sets:
+                    if prev_set and (len(cset & prev_set) / min(len(cset), len(prev_set))) > 0.72:
+                        is_dup = True
+                        break
+            if is_dup:
+                continue
+
+            kept_norms.append(norm_p)
+            kept_word_sets.append(cset)
+            if sp.from_rag and sp.intent_label:
+                rag_labels.append(sp.intent_label)
+            kept_options.append(
+                BranchOption(
+                    id=len(kept_options) + 1,
+                    en=sentence,
+                    gloss=self._gloss.lookup(sentence),
+                    speakable=True,
+                    speak_reason=sp_reason,
+                    is_ending=False,
+                    intent_label=sp.intent_label,
+                    source_snippet=sp.source_snippet,
+                )
+            )
+
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        max_ov = pairwise_max_overlap([o.en for o in kept_options])
+        mode_tag = f"INTENT-RAG({len(rag_labels)})" if rag_labels else "INTENT-3"
+        self._diagnostics.record("BRANCH_GEN_OK", ttft_ms=0.0, decode_ms=decode_ms)
+        log_event(
+            "INFER/BRANCH",
+            "intent branches generated",
+            req=request_id,
+            mode=mode_tag,
+            count=len(kept_options),
+            sources=", ".join(o.intent_label for o in kept_options) or "(none)",
+            total_ms=total_ms,
+            max_overlap=max_ov,
+        )
+        return BranchGenerationResult(
+            request_id=request_id,
+            mode=mode_tag,
+            branches=kept_options,
+            topk_ms=0.0,
+            decode_ms=decode_ms,
+            total_ms=total_ms,
+            max_overlap=max_ov,
+        )
 
     async def _run_generation(
         self,
@@ -792,6 +927,7 @@ class BranchEngine:
         request_id: str,
         branch_idx: int,
         on_partial: PartialBranchCallback | None,
+        stop_on_clause_words: bool = True,
     ) -> dict[str, Any]:
         client = self._get_client()
         payload = {
@@ -842,7 +978,7 @@ class BranchEngine:
                         if re.search(r"(?<!\d)\.\s*$|[?!]\s*$", acc):
                             ended_sentence = True
                         break
-                    if len(words) >= 5:
+                    if stop_on_clause_words and len(words) >= 5:
                         last_w = words[-1].strip(".,!?").lower()
                         if last_w in CLAUSE_BREAK_WORDS:
                             early_stopped = True

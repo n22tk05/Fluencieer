@@ -22,21 +22,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 
-from app.doc_retriever import LocalDocumentRetriever
+from app.doc_retriever import LocalDocumentRetriever, RetrievedChunk
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are an English speaker in a technical meeting answering the partner's latest question directly. "
-    "Use simple, natural spoken English — explain facts from Relevant Document Context in everyday words "
-    "instead of copying dense README slogans, em-dashes, raw commit prefixes, underscores, or slashes. "
-    "Continue as a natural declarative statement unless the speaker is clearly asking a direct question. "
-    "Never invent names, dates, or numbers, never repeat ideas already stated in this turn, "
-    "and never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases."
+    "You are an English speaking coach in a live technical meeting. "
+    "Output ONE short, complete, natural spoken English sentence (8-15 words) that Me can say next. "
+    "Use simple everyday English grounded in Relevant Document Context — never copy raw commit tags, "
+    "em-dashes, underscores, markdown, or speaker labels, and never repeat what Me just said. "
+    "Write a declarative statement unless clearly asking a question, and end cleanly with a period."
 )
 
 CASUAL_SYSTEM_PROMPT = (
-    "You are an English speaker in a live conversation answering the partner's latest question directly and naturally. "
-    "Keep phrasing concise, move the topic forward, and continue as a declarative statement unless clearly asking a question. "
-    "Never repeat ideas already stated in this turn, and never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases."
+    "You are an English speaking coach in a live conversation. "
+    "Output ONE short, complete, natural spoken English sentence (8-15 words) that Me can say next. "
+    "Keep phrasing concise and natural, never repeat what Me just said, "
+    "and never output speaker labels, markdown, or meta-phrases."
 )
 
 # Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 4 chars)
@@ -144,6 +144,16 @@ class DialogueTurn:
         self.token_count = 0
 
 
+@dataclass(frozen=True, slots=True)
+class SlotPrompt:
+    """Per-slot completion prompt sharing the KV-cache prefix with distinct content/intent steering."""
+
+    prompt: str
+    intent_label: str
+    source_snippet: str = ""
+    from_rag: bool = False
+
+
 class ContextManager:
     """Manages Pinned Prefix (<=512 tokens) + Sliding Window (1500-2048 tokens) for Qwen2.5."""
 
@@ -178,6 +188,8 @@ class ContextManager:
         self._retriever = LocalDocumentRetriever(today_provider=self._today_provider)
         self._cached_excerpt_turn: str = ""
         self._cached_excerpt: str = ""
+        self._cached_chunks_key: str = ""
+        self._cached_chunks: list[RetrievedChunk] = []
         self._version: int = 0
 
     @property
@@ -481,6 +493,152 @@ class ContextManager:
             f"<|im_start|>assistant\n{spoken_clean}"
         )
 
+    def build_intent_branch_prompts(
+        self,
+        spoken_prefix: str | None = None,
+        *,
+        num_slots: int = 3,
+    ) -> list[SlotPrompt]:
+        """Build 1..3 parallel slot prompts sharing identical Pinned Prefix + Dialogue KV-cache.
+
+        - When Hybrid RAG finds 2-3 distinct relevant chunks (score >= 45% of top-1), each slot
+          is steered by a DIFFERENT relevant chunk (true semantic diversity).
+        - When only 0-1 relevant chunks exist, slots diversify across 3 speaking intents:
+          Ý chính (Direct), Chi tiết (Detail/Reason), Bước tiếp (Next/Wrap-up).
+        """
+        slots = max(1, min(3, num_slots))
+        pinned = self.build_pinned_prefix()
+        dialogue_lines: list[str] = []
+        seen_turn_keys: set[str] = set()
+        for turn in self._turns:
+            speaker = "Partner" if turn.role == "opponent" else "Me"
+            dialogue_lines.append(f"{speaker}: {turn.text}")
+            if turn.role == "user":
+                seen_turn_keys.add(_sentence_key(turn.text))
+
+        active_spoken = (
+            spoken_prefix
+            if spoken_prefix is not None
+            else self._active_user_buf.decode("utf-8", errors="replace")
+        )
+        completed, latest_clause = split_completed_sentences(active_spoken)
+        for sent in completed[-2:]:
+            skey = _sentence_key(sent)
+            if skey and skey not in seen_turn_keys:
+                dialogue_lines.append(f"Me: {sent}")
+                seen_turn_keys.add(skey)
+
+        transcript_block = "\n".join(dialogue_lines) if dialogue_lines else "Partner: Hello."
+        spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
+        if spoken_clean:
+            transcript_block = f"{transcript_block}\nMe (speaking now): {spoken_clean}"
+
+        chunks: list[RetrievedChunk] = []
+        if self._retriever.chunk_count > 0:
+            opp_turn = self.latest_opponent_turn()
+            seed_spoken = " ".join(spoken_clean.split()[:16])
+            raw_terms = re.findall(
+                r"[a-z0-9]{3,}|(?:phase|issue|bug|pr)[\s\-_#]+\d+", seed_spoken.lower()
+            )
+            spoken_terms = sorted({t for t in raw_terms if t not in _CACHE_KEY_STOP})
+            if len(spoken_terms) < 2 and self._cached_chunks:
+                chunks = list(self._cached_chunks[:slots])
+            else:
+                prev_user = ""
+                if len(spoken_terms) < 2:
+                    if completed:
+                        prev_user = completed[-1]
+                    else:
+                        for t in reversed(self._turns):
+                            if t.role == "user":
+                                prev_user = t.text
+                                break
+                cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
+                if cache_key != self._cached_chunks_key or not self._cached_chunks:
+                    self._cached_chunks_key = cache_key
+                    query = (
+                        seed_spoken
+                        if len(spoken_terms) >= 2
+                        else f"{opp_turn} {prev_user} {seed_spoken}".strip()
+                    )
+                    found = self._retriever.retrieve_chunks(
+                        query, max_chunks=slots, max_tokens_per_chunk=120, min_rel_score=0.65
+                    )
+                    if not found and len(spoken_terms) >= 2:
+                        fallback_q = f"{opp_turn} {prev_user} {seed_spoken}".strip()
+                        found = self._retriever.retrieve_chunks(
+                            fallback_q, max_chunks=slots, max_tokens_per_chunk=120, min_rel_score=0.65
+                        )
+                    self._cached_chunks = found
+                chunks = list(self._cached_chunks[:slots])
+
+        # Shared KV-cache head across all 3 slots; `<|im_start|>assistant\n` starts CLEAN so every
+        # cue is a complete, grammatically sound short sentence independent of noisy STT fragments!
+        shared_head = (
+            f"<|im_start|>system\n{pinned}<|im_end|>\n"
+            f"<|im_start|>user\nConversation so far:\n{transcript_block}"
+        )
+
+        def _make_prompt(ctx_text: str, direction: str) -> str:
+            ctx_block = f"\n\nRelevant Document Context:\n{ctx_text}" if ctx_text else ""
+            return (
+                f"{shared_head}{ctx_block}\n"
+                f"Direction: {direction} Give ONE complete short sentence (8-15 words) Me can say next.<|im_end|>\n"
+                f"<|im_start|>assistant\n"
+            )
+
+        slot_prompts: list[SlotPrompt] = []
+        if len(chunks) >= 2:
+            directions = (
+                "State the key point directly from the context above.",
+                "Highlight this second point or detail from the context above.",
+                "Offer this alternative point or status from the context above.",
+            )
+            for idx, ch in enumerate(chunks[:slots]):
+                slot_prompts.append(
+                    SlotPrompt(
+                        prompt=_make_prompt(ch.formatted, directions[idx]),
+                        intent_label=ch.label,
+                        source_snippet=ch.snippet,
+                        from_rag=True,
+                    )
+                )
+            if len(slot_prompts) < slots:
+                lead = chunks[0]
+                slot_prompts.append(
+                    SlotPrompt(
+                        prompt=_make_prompt(
+                            lead.formatted,
+                            "Give a concise next step, practical impact, or clean wrap-up.",
+                        ),
+                        intent_label="Bước tiếp",
+                        source_snippet=lead.snippet,
+                        from_rag=True,
+                    )
+                )
+            return slot_prompts
+
+        # 0 or 1 relevant chunk -> diversify across 3 distinct speaking intents
+        only_chunk = chunks[0] if chunks else None
+        ctx_str = only_chunk.formatted if only_chunk is not None else ""
+        snip_str = only_chunk.snippet if only_chunk is not None else ""
+        primary_label = only_chunk.label if only_chunk is not None else "Ý chính"
+        intent_specs = (
+            (primary_label, "State the main point or direct answer clearly."),
+            ("Chi tiết", "Give a short concrete reason, mechanism, or example."),
+            ("Bước tiếp", "State the next step, practical impact, or a concise wrap-up."),
+        )
+        for label, direction in intent_specs[:slots]:
+            slot_prompts.append(
+                SlotPrompt(
+                    prompt=_make_prompt(ctx_str, direction),
+                    intent_label=label,
+                    source_snippet=snip_str,
+                    from_rag=only_chunk is not None,
+                )
+            )
+        return slot_prompts
+
     def wipe(self) -> float:
         """Zero-fill all mutable buffers and clear session state (`FR-15`). Returns elapsed ms."""
         t0 = time.perf_counter()
@@ -492,6 +650,8 @@ class ContextManager:
         self._retriever.wipe()
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
+        self._cached_chunks_key = ""
+        self._cached_chunks.clear()
         for turn in self._turns:
             turn.zero_fill()
         self._turns.clear()

@@ -198,136 +198,44 @@ class FluencieerLocalServer:
         return round((time.perf_counter() - t0) * 1000.0, 2)
 
     async def _on_stt_transcript(self, ev: SttTranscriptEvent) -> None:
-        if ev.text.strip():
+        clean_text = ev.text.strip()
+        if clean_text:
             self._user_stt_last_ts = time.monotonic()
-        upd = self.aligner.process_stt_snapshot(ev.text, is_final=ev.is_final)
-        self.context.set_active_user_utterance(upd.display_script)
-        self._schedule_prefill_if_sidecar_ready(upd.display_script)
+        # STT is the Single Source of Truth (no auto Voice-Lock or script stitching)
+        self.context.set_active_user_utterance(clean_text)
+        self._schedule_prefill_if_sidecar_ready(clean_text)
 
-        # On Voice-Lock, send voice.lock + chain next branches ONLY if locked branch is not a [KẾT CÂU] ending
-        if upd.voice_locked_branch_id is not None and upd.voice_locked_text is not None:
-            await self._cancel_pause_task()
-            is_ending_lock = (
-                upd.voice_locked_branch_id in self._offered_ending_ids
-                or _is_ending_branch_text(upd.voice_locked_text)
-            )
-            self._turn_completed_by_lock = is_ending_lock
-            self._ending_lock_display_script = upd.display_script.strip() if is_ending_lock else ""
-            self._offered_ending_ids.clear()
-            next_req_id = None if is_ending_lock else self._launch_chained_branch_gen(upd.display_script)
-            self.recorder.record_lock(
-                branch_id=upd.voice_locked_branch_id,
-                text=upd.voice_locked_text,
-                source="voice-lock",
-            )
-            log_event(
-                "STREAM/STT",
-                "voice.lock matched -> turn complete" if is_ending_lock else "voice.lock matched -> chaining next branches",
-                epoch=upd.turn_epoch,
-                branch_id=upd.voice_locked_branch_id,
-                next_req=next_req_id,
-            )
-            await self.ws_server.send_json(
-                {
-                    "type": "voice.lock",
-                    "payload": {
-                        "turn_epoch": upd.turn_epoch,
-                        "branch_id": upd.voice_locked_branch_id,
-                        "text": upd.voice_locked_text,
-                        "prefix": upd.committed_prefix if upd.committed_prefix is not None else "",
-                        "display_script": upd.display_script,
-                        "next_request_id": next_req_id,
-                        "turn_complete": is_ending_lock,
-                    },
-                }
-            )
-            return
-
-        # If the user previously locked a [KẾT CÂU] ending branch, stay quiet while they finish
-        # reading it (echo_consumed=True) or pause, but immediately reopen the turn as soon as they
-        # continue speaking new words past that sentence — even if STT puts '.' at the end!
-        turn_reopened = False
-        clean_display = upd.display_script.strip()
-        if (
-            self._turn_completed_by_lock
-            and not upd.echo_consumed
-            and clean_display
-            and clean_display != self._ending_lock_display_script
-        ):
-            self._turn_completed_by_lock = False
-            self._ending_lock_display_script = ""
-            turn_reopened = True
-            log_event(
-                "STREAM/STT",
-                "turn reopened (user continued speaking past ending branch)",
-                epoch=upd.turn_epoch,
-                chars=len(clean_display),
-            )
-
+        epoch = self.aligner.turn_epoch
         if ev.is_first_interim:
             last_opp = self.context.latest_opponent_turn()
             log_event(
                 "STREAM/CC",
                 "user turn started (latest opponent context)",
-                epoch=upd.turn_epoch,
+                epoch=epoch,
                 last_opponent=last_opp or "(none)",
             )
         log_event(
             "STREAM/STT",
             "stt.delta",
-            epoch=upd.turn_epoch,
+            epoch=epoch,
             final=ev.is_final,
             first_interim=ev.is_first_interim,
-            echo_consumed=upd.echo_consumed,
-            turn_reopened=turn_reopened,
-            chars=len(upd.display_script),
+            chars=len(clean_text),
         )
         await self.ws_server.send_json(
             {
                 "type": "stt.delta",
                 "payload": {
-                    "turn_epoch": upd.turn_epoch,
-                    "text": upd.display_script,
-                    "live_text": ev.text,
+                    "turn_epoch": epoch,
+                    "text": clean_text,
+                    "live_text": clean_text,
                     "is_final": ev.is_final,
                     "is_first_interim": ev.is_first_interim,
-                    "echo_consumed": upd.echo_consumed,
-                    "turn_reopened": turn_reopened,
+                    "echo_consumed": False,
+                    "turn_reopened": False,
                 },
             }
         )
-
-        if upd.on_script_recovered:
-            log_event("STREAM/STT", "on.script recovered (reversible un-dim)", epoch=upd.turn_epoch)
-            await self.ws_server.send_json(
-                {
-                    "type": "on.script",
-                    "payload": {
-                        "turn_epoch": upd.turn_epoch,
-                        "text": upd.display_script,
-                    },
-                }
-            )
-        elif upd.off_script:
-            await self._cancel_pause_task()
-            self._turn_completed_by_lock = False
-            self._ending_lock_display_script = ""
-            log_event(
-                "STREAM/STT",
-                "off.script detected",
-                epoch=upd.turn_epoch,
-                word=upd.off_script_word or "",
-            )
-            await self.ws_server.send_json(
-                {
-                    "type": "off.script",
-                    "payload": {
-                        "turn_epoch": upd.turn_epoch,
-                        "word": upd.off_script_word or "",
-                        "text": upd.display_script,
-                    },
-                }
-            )
 
     async def _on_stt_degraded(self, degraded: bool, reason_code: str) -> None:
         await self.ws_server.send_json(
@@ -762,39 +670,26 @@ class FluencieerLocalServer:
         )
 
     async def _ws_branch_lock(self, envelope: ClientEnvelope) -> None:
+        """Record manual `1/2/3` cue highlight without stitching into STT or auto-chaining."""
         payload = envelope.payload
         abort_ms = await self._cancel_pause_task()
         locked_text = str(payload.get("text") or "").strip()
-        spoken = str(payload.get("spoken_prefix") or "").strip()
         branch_id_raw = payload.get("branch_id")
         if isinstance(branch_id_raw, int) and locked_text:
-            self.aligner.lock_branch_manual(branch_id_raw, locked_text, spoken)
             self.recorder.record_lock(
                 branch_id=branch_id_raw,
                 text=locked_text,
                 source="key/click",
             )
-        combined = f"{spoken} {locked_text}".strip() if spoken else locked_text
-        is_ending_lock = (
-            bool(payload.get("is_ending"))
-            or (isinstance(branch_id_raw, int) and branch_id_raw in self._offered_ending_ids)
-            or _is_ending_branch_text(locked_text)
-        )
-        self._turn_completed_by_lock = is_ending_lock
-        self._ending_lock_display_script = combined if is_ending_lock else ""
+        self._turn_completed_by_lock = False
+        self._ending_lock_display_script = ""
         self._offered_ending_ids.clear()
-        next_req_id: str | None = None
-        if combined:
-            self.context.set_active_user_utterance(combined)
-            if not is_ending_lock:
-                next_req_id = self._launch_chained_branch_gen(combined)
         log_event(
             "INFER/BRANCH",
-            "branch.lock -> turn complete" if is_ending_lock else "branch.lock -> chaining next branches",
+            "cue highlighted (manual 1/2/3)",
             branch_id=branch_id_raw,
             epoch=self.aligner.turn_epoch,
             abort_ms=abort_ms,
-            next_req=next_req_id,
         )
         await self.ws_server.send_json(
             {
@@ -804,8 +699,8 @@ class FluencieerLocalServer:
                     "branch_id": branch_id_raw,
                     "turn_epoch": self.aligner.turn_epoch,
                     "abort_ms": abort_ms,
-                    "next_request_id": next_req_id,
-                    "turn_complete": is_ending_lock,
+                    "next_request_id": None,
+                    "turn_complete": False,
                 },
             }
         )
@@ -953,11 +848,15 @@ class FluencieerLocalServer:
             )
 
         try:
+            slot_prompts = self.context.build_intent_branch_prompts(
+                spoken, num_slots=self.config.llama_parallel_slots
+            )
             result = await self.branch_engine.generate_branches(
                 request_id=request_id,
                 prompt=prompt,
                 spoken_prefix=spoken,
                 chained=chained,
+                slot_prompts=slot_prompts,
                 on_partial=_relay_partial,
             )
             if not result.cancelled and gen_seq == self._pause_gen_seq:
@@ -971,7 +870,10 @@ class FluencieerLocalServer:
                     self.recorder.record_branches(
                         mode=result.mode,
                         total_ms=result.total_ms,
-                        branches=[(b.id, b.en, b.is_ending) for b in result.branches],
+                        branches=[
+                            (b.id, b.en, b.is_ending, b.intent_label)
+                            for b in result.branches
+                        ],
                         proactive=proactive,
                         chained=chained,
                         spoken_prefix=spoken,
