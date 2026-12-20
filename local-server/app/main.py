@@ -18,7 +18,7 @@ from app.cli import cli_main
 from app.config import ServerConfig
 from app.context_manager import ContextManager
 from app.diagnostics import DiagnosticsBuffer
-from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent, resolve_gemini_api_key
+from app.gemini_stt import SttTranscriptEvent, resolve_gemini_api_key
 from app.github_context import GitHubContextFetcher, merge_github_notes
 from app.gloss_trie import GlossTrie
 from app.opponent_stt import (
@@ -31,6 +31,7 @@ from app.runtime_log import log_event
 from app.session_recorder import SessionRecorder
 from app.sidecar import LlamaSidecarManager
 from app.translator_gemini import GeminiFlashTranslator, TranslationResult
+from app.user_stt import UserSttProxy, create_user_stt
 from app.vocab_extractor import extract_context_from_notes
 from app.wasapi_loopback import WasapiLoopbackCapture
 from app.ws_server import ClientEnvelope, LocalWebSocketServer
@@ -87,7 +88,7 @@ class FluencieerLocalServer:
             num_slots=self.config.llama_parallel_slots,
         )
         self.aligner = TranscriptAligner()
-        self.stt = GeminiLiveSttProxy(
+        self.stt: UserSttProxy = create_user_stt(
             self.diagnostics,
             on_transcript=self._on_stt_transcript,
             on_degraded_change=self._on_stt_degraded,

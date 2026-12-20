@@ -680,5 +680,99 @@ async def test_ending_voice_lock_reopens_turn_when_user_continues_speaking() -> 
     assert sent[-1]["payload"]["turn_reopened"] is True
 
 
+async def test_deepgram_user_stt_url_streaming_and_factory() -> None:
+    """Verify Deepgram Nova-3 URL keyterms, cumulative interim/final stitching, and factory routing."""
+    from _runner import patch_env
+    from app.user_stt import (
+        DeepgramLiveSttProxy,
+        WhisperUserSttProxy,
+        build_deepgram_ws_url,
+        create_user_stt,
+    )
+
+    url = build_deepgram_ws_url(model="nova-3", vocabulary=["Fluencieer", "Google Meet", "Fluencieer"])
+    assert "model=nova-3" in url
+    assert "punctuate=true" in url
+    assert "smart_format=true" in url
+    assert "keyterm=Fluencieer" in url
+    assert "keyterm=Google+Meet" in url
+    assert url.count("keyterm=Fluencieer") == 1
+
+    class FakeDeepgramWs:
+        def __init__(self) -> None:
+            self.sent: list[Any] = []
+            self.closed = False
+            self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def send(self, payload: Any) -> None:
+            self.sent.append(payload)
+
+        async def close(self) -> None:
+            self.closed = True
+            await self._queue.put(None)
+
+        def push_result(self, transcript: str, *, is_final: bool) -> None:
+            self._queue.put_nowait(
+                json.dumps(
+                    {
+                        "type": "Results",
+                        "is_final": is_final,
+                        "channel": {"alternatives": [{"transcript": transcript}]},
+                    }
+                )
+            )
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            item = await self._queue.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    fake_ws = FakeDeepgramWs()
+    events: list[SttTranscriptEvent] = []
+
+    async def on_tr(ev: SttTranscriptEvent) -> None:
+        events.append(ev)
+
+    async def connector(_uri: str, _key: str) -> FakeDeepgramWs:
+        return fake_ws
+
+    diag = DiagnosticsBuffer()
+    proxy = DeepgramLiveSttProxy(
+        diag,
+        on_transcript=on_tr,
+        api_key_provider=lambda: "dg-fake-key",
+        ws_connector=connector,
+    )
+    try:
+        assert await proxy.start(["Fluencieer"]) is True
+        fake_ws.push_result("First, Fluencieer", is_final=False)
+        fake_ws.push_result("First, Fluencieer works locally.", is_final=True)
+        fake_ws.push_result("Second, it supports Google Meet.", is_final=True)
+        await asyncio.sleep(0.05)
+
+        assert len(events) == 3
+        assert events[0].is_first_interim is True
+        assert events[0].text == "First, Fluencieer"
+        assert events[1].is_final is True
+        assert events[1].text == "First, Fluencieer works locally."
+        assert events[2].text == "First, Fluencieer works locally. Second, it supports Google Meet."
+
+        await proxy.flush_turn_end()
+        assert any(isinstance(m, str) and '"Finalize"' in m for m in fake_ws.sent)
+    finally:
+        await proxy.stop()
+
+    with patch_env(FLUENCIEER_USER_STT="deepgram"):
+        assert isinstance(create_user_stt(diag), DeepgramLiveSttProxy)
+    with patch_env(FLUENCIEER_USER_STT="whisper"):
+        assert isinstance(create_user_stt(diag), WhisperUserSttProxy)
+    with patch_env(FLUENCIEER_USER_STT="gemini"):
+        assert isinstance(create_user_stt(diag), GeminiLiveSttProxy)
+
+
 if __name__ == "__main__":
     run_file(globals())

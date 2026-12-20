@@ -93,11 +93,12 @@ export class AudioPipeline {
     }
 
     try {
-      // Never force sampleRate (protects Bluetooth HFP headsets on Windows/macOS)
+      // Never force sampleRate (protects Bluetooth HFP headsets on Windows/macOS).
+      // Disable aggressive noiseSuppression so soft English final consonants (/t/, /d/, /s/, /k/) aren't clipped.
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: true,
+          noiseSuppression: false,
           autoGainControl: true,
         },
         video: false,
