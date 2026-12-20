@@ -12,6 +12,7 @@ import type { SidePanelState } from "./state-store";
 interface BranchRowEls {
   row: HTMLButtonElement;
   en: HTMLSpanElement;
+  tagBadge: HTMLSpanElement;
   endBadge: HTMLSpanElement;
   gloss: HTMLSpanElement;
 }
@@ -67,18 +68,21 @@ export class SidePanelRenderer {
     {
       row: mustGet<HTMLButtonElement>("branch-row-1"),
       en: mustGet<HTMLSpanElement>("branch-en-1"),
+      tagBadge: mustGet<HTMLSpanElement>("branch-tag-1"),
       endBadge: mustGet<HTMLSpanElement>("branch-end-1"),
       gloss: mustGet<HTMLSpanElement>("branch-gloss-1"),
     },
     {
       row: mustGet<HTMLButtonElement>("branch-row-2"),
       en: mustGet<HTMLSpanElement>("branch-en-2"),
+      tagBadge: mustGet<HTMLSpanElement>("branch-tag-2"),
       endBadge: mustGet<HTMLSpanElement>("branch-end-2"),
       gloss: mustGet<HTMLSpanElement>("branch-gloss-2"),
     },
     {
       row: mustGet<HTMLButtonElement>("branch-row-3"),
       en: mustGet<HTMLSpanElement>("branch-en-3"),
+      tagBadge: mustGet<HTMLSpanElement>("branch-tag-3"),
       endBadge: mustGet<HTMLSpanElement>("branch-end-3"),
       gloss: mustGet<HTMLSpanElement>("branch-gloss-3"),
     },
@@ -190,6 +194,10 @@ export class SidePanelRenderer {
       rowEls.row.dataset["locked"] = String(state.lockedBranchId === branch.id);
       const isEnding = Boolean(branch.is_ending);
       rowEls.row.dataset["ending"] = String(isEnding);
+      const intentTag = (branch.intent_label ?? "").trim();
+      rowEls.tagBadge.classList.toggle("hidden", intentTag.length === 0);
+      rowEls.tagBadge.textContent = intentTag;
+      rowEls.tagBadge.title = (branch.source_snippet ?? "").trim();
       rowEls.endBadge.classList.toggle("hidden", !isEnding);
       rowEls.en.textContent = branch.en;
       const hasGloss = branch.gloss.trim().length > 0;

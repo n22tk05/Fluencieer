@@ -15,7 +15,6 @@ import { PrepControls } from "./prep-controls";
 import { SidePanelRenderer } from "./renderer";
 import {
   combineScriptNoDup,
-  hasReadFullBranch,
   isEndingBranchText,
   isProgressiveRevision,
 } from "./script-utils";
@@ -107,7 +106,7 @@ function armSttPauseFallbackTimer(snapshotText: string): void {
     ) {
       return;
     }
-    const cur = combineScriptNoDup(s.scriptPrefix, s.lockedText);
+    const cur = s.scriptPrefix.trim();
     if (!cur || cur === lastTriggeredPrefix || !wsClient.isConnected) return;
     dispatchPauseTrigger(cur, true);
   }, STT_PAUSE_FALLBACK_MS);
@@ -123,11 +122,8 @@ function finalizeTurnToListening(): void {
   bufferedMode = "";
   lastTriggeredPrefix = null;
   emptyPrefixTriggeredForTurn = false;
-  // ONLY promote locked branch text if the user actually finished reading the entire branch;
-  // otherwise keep strictly what the user actually spoke!
-  const finalText = lockedBranchConsumed && lockedCanonicalScript
-    ? lockedCanonicalScript
-    : store.snapshot.scriptPrefix.trim();
+  // STT is the Single Source of Truth — always record strictly what the user actually spoke!
+  const finalText = store.snapshot.scriptPrefix.trim();
   lockedCanonicalScript = "";
   endingLockScript = "";
   lockedBranchConsumed = false;
@@ -165,11 +161,11 @@ function armBranchHoldTimer(): void {
 
 function foldLockedIntoPrefix(): string {
   const s = store.snapshot;
-  const combined = combineScriptNoDup(s.scriptPrefix, s.lockedText);
+  const cleanPrefix = s.scriptPrefix.trim();
   if (s.lockedText) {
-    store.patch({ scriptPrefix: combined, lockedText: "", lockedBranchId: null });
+    store.patch({ lockedText: "", lockedBranchId: null });
   }
-  return combined;
+  return cleanPrefix;
 }
 
 function revealBufferedBranches(): void {
@@ -256,13 +252,12 @@ const audioPipeline = new AudioPipeline({
   },
   onSpeechResume() {
     clearBranchHoldTimer();
-    // Keep locked branch & continuous script intact while reading aloud or speaking continuously
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
     const s = store.snapshot;
+    const spoken = s.scriptPrefix.trim();
     if (s.livePhase === "branch_locked" || s.lockedText.length > 0) {
-      const spoken = combineScriptNoDup(s.scriptPrefix, s.lockedText);
       wsClient.sendJson({
         type: "turn.user_delta",
         payload: { spoken_prefix: spoken },
@@ -270,7 +265,6 @@ const audioPipeline = new AudioPipeline({
       return;
     }
 
-    const spoken = foldLockedIntoPrefix();
     store.patch({
       activeRequestId: null,
       branchesDimmed: s.branchesVisible,
@@ -365,99 +359,20 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "stt.delta") {
     if (msg.payload.turn_epoch < store.snapshot.turnEpoch) return;
-    const liveSpoken = (msg.payload.live_text ?? msg.payload.text).trim();
-    const canonicalText = msg.payload.text.trim();
-    const hasLocked = store.snapshot.lockedText.length > 0;
-    const serverReopened = Boolean(msg.payload.turn_reopened);
-    const continuedPastEndingLock =
-      store.snapshot.turnComplete &&
-      !msg.payload.echo_consumed &&
-      (serverReopened ||
-        (canonicalText.length > 0 &&
-          endingLockScript.length > 0 &&
-          canonicalText !== endingLockScript));
-    const continuesNewSentence =
-      continuedPastEndingLock ||
-      (!msg.payload.echo_consumed &&
-        canonicalText.length > 0 &&
-        !isEndingBranchText(canonicalText));
-
-    if (hasLocked) {
-      // ONLY overwrite scriptPrefix with the locked branch once the user has genuinely read ALL of it
-      // (or the server confirmed the user spoke new words past the locked ending branch).
-      if (
-        continuedPastEndingLock ||
-        (liveSpoken && hasReadFullBranch(liveSpoken, store.snapshot.lockedText))
-      ) {
-        lockedBranchConsumed = true;
-        // If user kept speaking past a [KẾT CÂU] ending branch (e.g. "...connection. Sure, because..."),
-        // keep the new clause from `canonicalText` and reopen `turnComplete` so branches fire again!
-        const promoted = continuesNewSentence
-          ? canonicalText
-          : lockedCanonicalScript || combineScriptNoDup(liveSpoken, store.snapshot.lockedText);
-        lockedCanonicalScript = "";
-        const reopenTurn = store.snapshot.turnComplete && continuesNewSentence;
-        if (reopenTurn) {
-          endingLockScript = "";
-        }
-        store.patch({
-          turnEpoch: msg.payload.turn_epoch,
-          scriptPrefix: promoted,
-          lockedText: "",
-          lockedBranchId: null,
-          proactiveReady: false,
-          ...(reopenTurn ? { turnComplete: false, livePhase: "speaking_active" } : {}),
-        });
-        if (reopenTurn && promoted !== lastSttDeltaText) {
-          lastSttDeltaText = promoted;
-          armSttPauseFallbackTimer(promoted);
-        }
-        return;
-      }
-      if (msg.payload.echo_consumed) {
-        if (liveSpoken) {
-          store.patch({
-            turnEpoch: msg.payload.turn_epoch,
-            scriptPrefix: liveSpoken,
-          });
-        }
-        return;
-      }
-      // User moved off-script without finishing the locked branch -> discard locked cue & follow user's real voice
-      lockedBranchConsumed = false;
-      lockedCanonicalScript = "";
-    }
-
-    const displayLive = liveSpoken || canonicalText;
-    const cleanDelta = displayLive.trim();
-    // If user finished a [KẾT CÂU] sentence (`turnComplete=true`) and immediately continues speaking
-    // a new sentence, reopen the turn (even if STT places a '.' at the end of the new sentence!).
-    const reopenedAfterLeadIn =
-      store.snapshot.turnComplete &&
-      (continuedPastEndingLock ||
-        (!msg.payload.echo_consumed &&
-          cleanDelta.length > 0 &&
-          cleanDelta !== lastSttDeltaText &&
-          !isEndingBranchText(cleanDelta)));
-    if (reopenedAfterLeadIn) {
-      endingLockScript = "";
-    }
-
+    // STT is the Single Source of Truth: never overwrite scriptPrefix with locked cue cards.
+    const cleanDelta = (msg.payload.live_text ?? msg.payload.text).trim();
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
-      scriptPrefix: displayLive,
+      scriptPrefix: cleanDelta,
       proactiveReady: false,
-      ...(reopenedAfterLeadIn ? { turnComplete: false, livePhase: "speaking_active" } : {}),
+      turnComplete: false,
       ...(store.snapshot.livePhase === "listening" && cleanDelta.length > 0
         ? { livePhase: "speaking_active" }
         : {}),
-      ...(hasLocked ? { lockedText: "", lockedBranchId: null } : {}),
     });
     if (cleanDelta && cleanDelta !== lastSttDeltaText) {
       lastSttDeltaText = cleanDelta;
-      if (!store.snapshot.turnComplete) {
-        armSttPauseFallbackTimer(cleanDelta);
-      }
+      armSttPauseFallbackTimer(cleanDelta);
     }
     return;
   }
@@ -469,8 +384,8 @@ function handleServerMessage(msg: WsServerMsg): void {
     lockedBranchConsumed = false;
     const isEnding = Boolean(msg.payload.turn_complete) || isEndingBranchText(msg.payload.text);
     const nextReqId = isEnding ? null : (msg.payload.next_request_id ?? null);
-    // If server immediately chained follow-up branches, mark tier2Revealed=true so they appear right away
-    tier2Revealed = !isEnding && nextReqId !== null;
+    // Pre-fetch chained branches silently in background; keep locked branch steady while reading!
+    tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
     lastTriggeredPrefix = null;
@@ -518,7 +433,7 @@ function handleServerMessage(msg: WsServerMsg): void {
         turnComplete: true,
       });
     } else if (nextReqId) {
-      tier2Revealed = true;
+      tier2Revealed = false;
       bufferedBranches = [];
       bufferedMode = "";
       store.patch({ turnEpoch: serverEpoch, activeRequestId: nextReqId });
@@ -687,17 +602,17 @@ function handleServerMessage(msg: WsServerMsg): void {
     bufferedBranches = msg.payload.branches;
     store.patch({ turnComplete: false });
 
-    // Chained follow-up branches after branch.lock / voice.lock reveal immediately
-    if (msg.payload.chained || tier2Revealed) {
-      if (msg.payload.chained) {
-        // Record the exact chained prefix (canonical if available) so subsequent silence doesn't re-trigger pause.trigger
-        lastTriggeredPrefix =
-          lockedCanonicalScript ||
-          combineScriptNoDup(store.snapshot.scriptPrefix, store.snapshot.lockedText);
-        if (store.snapshot.lockedText) {
-          // Keep the locked phrase highlighted in scriptLocked while revealing the next 1-3 follow-up branches
-          store.patch({ lockedBranchId: null });
-        }
+    if (msg.payload.chained) {
+      // Record the exact chained prefix so subsequent silence doesn't re-trigger pause.trigger
+      lastTriggeredPrefix =
+        lockedCanonicalScript ||
+        combineScriptNoDup(store.snapshot.scriptPrefix, store.snapshot.lockedText);
+    }
+
+    // Only reveal when user has finished reading the locked branch or paused (never flip mid-read!)
+    if (tier2Revealed || store.snapshot.lockedText.length === 0) {
+      if (msg.payload.chained && store.snapshot.lockedText) {
+        store.patch({ lockedBranchId: null });
       }
       revealBufferedBranches();
     }
@@ -761,21 +676,13 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
   const chosen = s.branches.find((b) => b.id === branchIndex) ?? s.branches[branchIndex - 1];
   if (!chosen) return;
 
-  // Fold any previously locked phrase into continuous scriptPrefix before showing the new locked cue strip
-  const continuousPrefix = lockedCanonicalScript || combineScriptNoDup(s.scriptPrefix, s.lockedText);
-  lockedCanonicalScript = combineScriptNoDup(continuousPrefix, chosen.en);
-
-  // Clear in-flight request & hide key relay immediately so late partials/double-presses cannot race (D-09)
+  // Visual cue highlight only: never mutate scriptPrefix or lock out future pauses
   clearOffScriptTimer();
   clearSttPauseFallbackTimer();
-  lockedBranchConsumed = false;
   tier2Revealed = false;
   bufferedBranches = [];
   bufferedMode = "";
   lastTriggeredPrefix = null;
-
-  const isEnding = Boolean(chosen.is_ending) || isEndingBranchText(chosen.en);
-  endingLockScript = isEnding ? combineScriptNoDup(continuousPrefix, chosen.en).trim() : "";
 
   wsClient.sendJson({
     type: "branch.lock",
@@ -783,22 +690,20 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
     payload: {
       branch_id: chosen.id,
       text: chosen.en,
-      spoken_prefix: continuousPrefix,
-      is_ending: isEnding,
+      spoken_prefix: s.scriptPrefix.trim(),
+      is_ending: false,
     },
   });
 
   store.patch({
-    turnEpoch: s.turnEpoch + 1,
     livePhase: "branch_locked",
     activeRequestId: null,
     branchesVisible: false,
-    // Keep live scriptPrefix steady while user reads the locked cue strip underneath (no sudden overwrite!)
     lockedBranchId: chosen.id,
     lockedText: chosen.en,
     branchesDimmed: false,
     proactiveReady: false,
-    turnComplete: isEnding,
+    turnComplete: false,
   });
   armBranchHoldTimer();
 }

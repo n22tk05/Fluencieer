@@ -18,6 +18,8 @@ export interface BranchOption {
   speakable: boolean;
   speak_reason: string;
   is_ending?: boolean;
+  intent_label?: string;
+  source_snippet?: string;
 }
 
 export interface MeetStatePayload {

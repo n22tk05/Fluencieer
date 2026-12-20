@@ -45,6 +45,14 @@ export function isProgressiveRevision(prevText: string, nextText: string): boole
   return matched / prevW.length >= 0.65;
 }
 
+function stemWord(w: string): string {
+  const base = w.replace(/'s$/, "");
+  if (base.length >= 4 && base.endsWith("s") && !base.endsWith("ss")) {
+    return base.slice(0, -1);
+  }
+  return base;
+}
+
 export function combineScriptNoDup(prefix: string, locked: string): string {
   const p = prefix.trim();
   const l = locked.trim();
@@ -52,25 +60,36 @@ export function combineScriptNoDup(prefix: string, locked: string): string {
   if (!l) return p;
   if (p.toLowerCase().endsWith(l.toLowerCase())) return p;
 
-  // Fuzzy tail-overlap guard: if user already read the locked branch aloud (with 1-2 STT misheard words),
-  // never append `locked` a second time onto the end of `prefix`!
+  // Fuzzy tail-overlap guard: if user already read the locked branch aloud (even with STT
+  // mishearings like "what's" vs "what" or "commit" vs "commits"), never append `locked` twice!
   const pWords = normWords(p);
   const lWords = normWords(l);
-  if (lWords.length >= 3 && pWords.length >= lWords.length - 1) {
-    const tailWin = pWords.slice(-(lWords.length + 6));
+  if (lWords.length >= 3 && pWords.length >= lWords.length - 2) {
+    const pStems = pWords.map(stemWord);
+    const lStems = lWords.map(stemWord);
+    const tailWin = pStems.slice(-(lStems.length + 8));
+
+    // 1. If the leading 3-word phrase of `locked` (e.g. "an example of") already appears
+    // in the tail of `prefix`, the user is already reading/rephrasing `locked` aloud.
+    const lead3 = lStems.slice(0, 3).join(" ");
+    if (lead3 && tailWin.join(" ").includes(lead3)) {
+      return p;
+    }
+
+    // 2. Stemmed multiset coverage >= 50% in tail window -> already spoken!
     const tailCounts = new Map<string, number>();
     for (const w of tailWin) {
       tailCounts.set(w, (tailCounts.get(w) ?? 0) + 1);
     }
     let matched = 0;
-    for (const lw of lWords) {
+    for (const lw of lStems) {
       const avail = tailCounts.get(lw) ?? 0;
       if (avail > 0) {
         matched += 1;
         tailCounts.set(lw, avail - 1);
       }
     }
-    if (matched / lWords.length >= 0.6) {
+    if (matched / lStems.length >= 0.5) {
       return p;
     }
   }
@@ -94,11 +113,11 @@ export function isEndingBranchText(text: string): boolean {
 }
 
 export function hasReadFullBranch(liveSpoken: string, lockedBranch: string): boolean {
-  const lockedW = normWords(lockedBranch);
-  const liveW = normWords(liveSpoken);
-  if (lockedW.length === 0 || liveW.length < lockedW.length) return false;
+  const lockedW = normWords(lockedBranch).map(stemWord);
+  const liveW = normWords(liveSpoken).map(stemWord);
+  if (lockedW.length === 0 || liveW.length < Math.max(1, lockedW.length - 1)) return false;
 
-  const tailWindow = liveW.slice(-(lockedW.length + 5));
+  const tailWindow = liveW.slice(-(lockedW.length + 6));
   const tailCounts = new Map<string, number>();
   for (const w of tailWindow) {
     tailCounts.set(w, (tailCounts.get(w) ?? 0) + 1);
@@ -112,7 +131,7 @@ export function hasReadFullBranch(liveSpoken: string, lockedBranch: string): boo
     }
   }
   const coverage = matched / lockedW.length;
-  if (coverage < 0.75) return false;
+  if (coverage < 0.65) return false;
 
   const endNeed = lockedW.slice(-Math.min(2, lockedW.length));
   const liveEnd = liveW.slice(-4);

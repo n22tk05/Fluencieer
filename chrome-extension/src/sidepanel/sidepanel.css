@@ -621,6 +621,21 @@ body {
   gap: 6px;
 }
 
+.branch-intent-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+  white-space: nowrap;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .branch-end-badge {
   flex-shrink: 0;
   font-size: 10px;
