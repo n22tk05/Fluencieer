@@ -367,10 +367,22 @@ def merge_github_notes(existing_notes: str, new_notes: str, repo: str) -> str:
 _MD_BADGE_RE = re.compile(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)")
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_README_BOILERPLATE_HEADING_RE = re.compile(
+    r"\b(?:install(?:ation)?|setup|getting\s+started|quick\s*start|prerequisites?|"
+    r"requirements?|troubleshoot(?:ing)?|faq|license|contributing|directory\s+structure|"
+    r"folder\s+structure|project\s+structure|cài\s+đặt|khởi\s+chạy|yêu\s+cầu|sự\s+cố|"
+    r"cấu\s+trúc\s+thư\s+mục|bản\s+quyền|kiểm\s+thử)\b",
+    re.IGNORECASE,
+)
 
 
-def _extract_readme_summary(readme_data: dict[str, Any], *, max_chars: int = 800) -> str:
-    """Decode GitHub `/readme` payload and return a clean, concise project overview."""
+def _extract_readme_summary(readme_data: dict[str, Any], *, max_chars: int = 1400) -> str:
+    """Decode GitHub `/readme` payload and return a clean, multi-point project overview.
+
+    Keeps the top intro plus high-signal sections (Features, Architecture, Overview) while
+    skipping boilerplate installation/setup/troubleshooting/license blocks so the LLM has
+    multiple distinct facts instead of repeating a single tagline.
+    """
     raw_content = str(readme_data.get("content") or "")
     if not raw_content.strip():
         return ""
@@ -387,12 +399,30 @@ def _extract_readme_summary(readme_data: dict[str, Any], *, max_chars: int = 800
     text = _MD_IMAGE_RE.sub("", text)
     text = _MD_LINK_RE.sub(r"\1", text)
     text = clean_github_markdown(text)
-    lines = [
-        ln.strip()
-        for ln in text.splitlines()
-        if ln.strip() and not re.fullmatch(r"[-=*_]{3,}", ln.strip())
-    ]
-    cleaned = "\n".join(lines).strip()
+
+    # Split into level-2 (`## `) sections so install/setup guides don't crowd out real features
+    raw_sections = re.split(r"(?m)^(?=##\s+)", text)
+    kept_sections: list[str] = []
+    for idx, sec in enumerate(raw_sections):
+        sec_lines = [
+            ln.strip()
+            for ln in sec.splitlines()
+            if ln.strip() and not re.fullmatch(r"[-=*_]{3,}", ln.strip())
+        ]
+        if not sec_lines:
+            continue
+        heading_line = sec_lines[0]
+        if idx > 0 and _README_BOILERPLATE_HEADING_RE.search(heading_line):
+            continue
+        kept_sections.append("\n".join(sec_lines))
+
+    cleaned = "\n\n".join(kept_sections).strip()
+    if not cleaned:
+        cleaned = "\n".join(
+            ln.strip()
+            for ln in text.splitlines()
+            if ln.strip() and not re.fullmatch(r"[-=*_]{3,}", ln.strip())
+        ).strip()
     if len(cleaned) <= max_chars:
         return cleaned
     cut = cleaned[:max_chars]
@@ -851,7 +881,7 @@ class GitHubContextFetcher:
                 try:
                     raw_readme = sub_resp.json()
                     if isinstance(raw_readme, dict):
-                        readme_summary = _extract_readme_summary(raw_readme, max_chars=800)
+                        readme_summary = _extract_readme_summary(raw_readme, max_chars=1400)
                 except (ValueError, TypeError):
                     readme_summary = ""
             combined_parts = [f"GitHub Repo Overview ({ref.owner}/{ref.repo})"]

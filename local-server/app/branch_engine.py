@@ -44,7 +44,7 @@ from app.diagnostics import DiagnosticsBuffer
 from app.gloss_trie import GlossTrie
 from app.runtime_log import log_event
 
-FACT_LOCK_THRESHOLD = 0.68
+FACT_LOCK_THRESHOLD = 0.88
 CONFIDENCE_FLOOR_ABS = 0.05
 CONFIDENCE_FLOOR_REL = 0.15
 LOW_PROB_TRIGGER = 0.15
@@ -658,6 +658,7 @@ class BranchEngine:
         spoken: str,
         slot_id: int,
         max_candidates: int,
+        _allow_comma_step: bool = True,
     ) -> tuple[list[tuple[str, float]], float, float]:
         client = self._get_client()
         t0 = time.perf_counter()
@@ -687,6 +688,34 @@ class BranchEngine:
                 or comp_probs[0].get("probs")
                 or []
             )
+
+        # Discourse-marker comma step: after words like "First", "Second", "However", "Finally",
+        # Qwen2.5-3B often puts 80-97% probability on "," (which is rejected as non-word).
+        # Stepping past "," once (~15ms, KV-cached) unlocks all 3 real word starters cleanly!
+        if _allow_comma_step and probs and spoken.strip() and spoken.strip()[-1].isalnum():
+            first_item = probs[0]
+            first_tok = str(
+                first_item.get("token")
+                or first_item.get("tok_str")
+                or first_item.get("content")
+                or ""
+            )
+            if "prob" in first_item and first_item["prob"] is not None:
+                first_p = float(first_item["prob"])
+            elif "logprob" in first_item and first_item["logprob"] is not None:
+                first_p = math.exp(float(first_item["logprob"]))
+            else:
+                first_p = 0.0
+            if first_tok.strip() == "," and first_p >= 0.35:
+                sub_starters, sub_ms, sub_eos = await self._get_top_starters(
+                    prompt=prompt + ",",
+                    spoken=spoken + ",",
+                    slot_id=slot_id,
+                    max_candidates=max_candidates,
+                    _allow_comma_step=False,
+                )
+                comma_starters = [(f",{st}", prob) for st, prob in sub_starters]
+                return comma_starters, round(topk_ms + sub_ms, 2), sub_eos
 
         need_neg = needs_explicit_negation(spoken)
         starters: list[tuple[str, float]] = []
@@ -820,9 +849,20 @@ class BranchEngine:
                             break
 
                 if chunk.get("stop"):
-                    hit_limit = bool(chunk.get("stopped_limit", False))
-                    stopped_eos = bool(chunk.get("stopped_eos", False) or chunk.get("stopped_word", False))
+                    hit_limit = bool(
+                        chunk.get("stopped_limit", False)
+                        or chunk.get("stop_type") == "limit"
+                        or len(tokens) >= self._n_predict
+                    )
+                    stopped_eos = bool(
+                        chunk.get("stopped_eos", False)
+                        or chunk.get("stopped_word", False)
+                        or chunk.get("stop_type") in {"eos", "word"}
+                    )
                     break
+
+        if not early_stopped and not stopped_eos and len(tokens) >= max(1, self._n_predict - 1):
+            hit_limit = True
 
         return {
             "raw_text": "".join(tokens),

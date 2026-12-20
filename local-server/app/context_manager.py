@@ -26,12 +26,11 @@ from app.doc_retriever import LocalDocumentRetriever
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an English speaker in a technical meeting answering the partner's latest question directly. "
-    "State concrete facts, causes, or actions from Relevant Document Context right away — "
-    "never stall with vague filler like 'a few key points' or 'let me explain in detail', "
-    "and never parrot raw commit prefixes, underscores, or slashes. "
+    "Use simple, natural spoken English — explain facts from Relevant Document Context in everyday words "
+    "instead of copying dense README slogans, em-dashes, raw commit prefixes, underscores, or slashes. "
     "Continue as a natural declarative statement unless the speaker is clearly asking a direct question. "
-    "Never invent names, dates, or numbers, and never repeat ideas already stated in this turn. "
-    "Never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases."
+    "Never invent names, dates, or numbers, never repeat ideas already stated in this turn, "
+    "and never output speaker labels like Me: or Partner:, markdown backticks, or meta-phrases."
 )
 
 CASUAL_SYSTEM_PROMPT = (

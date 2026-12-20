@@ -25,6 +25,8 @@ DANGLING_ENDINGS: frozenset[str] = frozenset(
         "send", "consider", "considering", "provide", "providing",
         "include", "including", "require", "requiring", "verify", "confirm",
         "new", "other", "more",
+        "specifically", "especially", "primarily", "directly", "automatically",
+        "seamlessly", "mainly", "currently", "actually", "basically",
     }
 )
 
@@ -113,8 +115,9 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool) -> str:
         re.IGNORECASE,
     ):
         return ""
-    # Strip raw Markdown backticks / bold markers so spoken teleprompter stays clean
-    text = text.replace("`", "").replace("**", "").strip()
+    # Strip raw Markdown backticks / bold markers and normalize em/en-dashes for spoken teleprompter
+    text = text.replace("`", "").replace("**", "")
+    text = re.sub(r"\s*[—–]\s*", ", ", text).lstrip(",;:- ").strip()
     if not text or contains_cjk(text):
         return ""
 
@@ -247,13 +250,16 @@ def _is_near_duplicate(norm_a: str, norm_b: str, *, threshold: float = 0.85) -> 
     union_len = len(sa | sb)
     if union_len == 0:
         return False
-    # Jaccard overlap >= 0.85 or content-word exact match with <= 1 word length diff
+    # Jaccard overlap >= 0.85, or high content-word containment with <= 2 words length diff
+    # (e.g. "Fluencieer is designed for use with Google Meet" vs "Fluencieer is designed for Google Meet")
     if (len(sa & sb) / union_len) >= threshold:
         return True
     ca = {w for w in wa if len(w) >= 3 and w not in STOP_WORDS}
     cb = {w for w in wb if len(w) >= 3 and w not in STOP_WORDS}
-    if len(ca) >= 3 and ca == cb and abs(len(wa) - len(wb)) <= 1:
-        return True
+    if len(ca) >= 3 and len(cb) >= 3 and abs(len(wa) - len(wb)) <= 2:
+        containment = len(ca & cb) / min(len(ca), len(cb))
+        if containment >= 0.85:
+            return True
     return False
 
 

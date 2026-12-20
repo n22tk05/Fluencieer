@@ -37,7 +37,7 @@ async def test_branch_engine_parallel_fact_locking_and_3slot_prefill() -> None:
             prefilled_slots.append(body["id_slot"])
             return httpx.Response(200, json={"content": ""})
         if body.get("n_probs", 0) > 0:
-            # High top1 prob (>= 0.68) triggers parallel Fact-Locking
+            # High top1 prob (>= 0.88) triggers parallel Fact-Locking
             return httpx.Response(
                 200,
                 json={
@@ -194,7 +194,7 @@ async def test_context_prompt_and_branch_engine_have_no_double_space_and_block_c
                     "completion_probabilities": [
                         {
                             "top_logprobs": [
-                                {"token": " checkout", "prob": 0.80},
+                                {"token": " checkout", "prob": 0.90},
                             ]
                         }
                     ],
