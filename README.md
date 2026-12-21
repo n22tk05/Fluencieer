@@ -1,17 +1,20 @@
 # Fluencieer
 
-> **Hybrid Local–Cloud Real-Time Branching Teleprompter for Google Meet**  
-> Trợ lý nhắc chữ phân nhánh thời gian thực gắn trên **Chrome MV3 Side Panel** cạnh Google Meet, kết hợp **Local GPU LLM (`Qwen2.5 1.5B`)** sinh 1–3 nhánh tiếp nối trong ~103 ms và **Gemini Live STT** (Dual-Socket) để duy trì mạch phát biểu tiếng Anh trôi chảy mà không làm lộ tài liệu hay ngữ cảnh cuộc họp ra ngoài máy tính.
+> **Hybrid Local–Cloud Real-Time Teleprompter for Google Meet**  
+> Trợ lý nhắc câu nói thời gian thực gắn trên **Chrome MV3 Side Panel** cạnh Google Meet, kết hợp **Local GPU LLM (`Qwen2.5 3B Instruct Q4_K_M`)** sinh song song 1–3 câu gợi ý hoàn chỉnh theo ý định & ngữ cảnh **Hybrid RAG (`fastembed` ONNX + BM25)** cùng **User STT đa nguồn (`Deepgram Nova-3` | `faster-whisper` | `Gemini Live`)** — giữ toàn bộ tài liệu và ngữ cảnh cuộc họp trên `127.0.0.1`.
 
 ---
 
 ## Hướng dẫn cài đặt & khởi chạy chi tiết (Windows)
 
 ### Yêu cầu hệ thống
-- **Hệ điều hành:** Windows 10 / 11 64-bit (hỗ trợ Windows WASAPI Loopback để nghe âm thanh đối phương không cần popup chia sẻ tab).
-- **GPU:** NVIDIA hỗ trợ CUDA, tối thiểu **4 GB VRAM** (đã xác minh thực tế trên RTX 3050 4 GB dùng ~1.1 GB VRAM).
+- **Hệ điều hành:** Windows 10 / 11 64-bit (hỗ trợ Windows WASAPI Loopback thu âm thanh đối phương trực tiếp, không cần popup chia sẻ tab).
+- **GPU:** NVIDIA hỗ trợ CUDA, tối thiểu **4 GB VRAM** (đã chạy thực tế `Qwen2.5 3B Q4_K_M` trên RTX 3050 4 GB).
 - **Phần mềm nền:** **Python 3.11+** (khuyên dùng [`uv`](https://docs.astral.sh/uv/)), **Node.js 20+**, **Google Chrome `>= 116`**.
-- **API Key:** `GEMINI_API_KEY` (Google AI Studio) cho Gemini Live STT & dịch tiếng Việt có ngữ cảnh (có thể bỏ trống nếu chỉ chạy Local LLM ở chế độ giới hạn).
+- **API Key (tùy theo backend STT chọn):**
+  - `DEEPGRAM_API_KEY`: dùng cho `Deepgram Nova-3` Streaming WSS (khuyên dùng cho giọng Anh-Việt & dấu câu chuẩn).
+  - `GEMINI_API_KEY`: dùng cho `Gemini Live STT` (nếu chọn `gemini`) và dịch tiếng Việt có ngữ cảnh (`Gemini Flash`).
+  - *(Tùy chọn)* `GITHUB_TOKEN`: khi cần tải repo GitHub private ở bước chuẩn bị trước cuộc họp.
 
 ### Bước 1 — Clone mã nguồn & cài đặt môi trường (1 lần duy nhất)
 
@@ -47,14 +50,23 @@ npm run build
 Copy file mẫu [`local-server/.env.example`](local-server/.env.example) thành `local-server/.env` và điền:
 
 ```env
-# Bắt buộc để dùng Gemini Live STT & dịch tiếng Việt đối phương
-GEMINI_API_KEY=<DAN_GEMINI_API_KEY_CUA_BAN>
-
 # Khuyên dùng: khóa chặt Origin chỉ cho phép đúng Extension ID này kết nối WS
 FLUENCIEER_EXTENSION_ID=<DAN_EXTENSION_ID_32_KY_TU>
 
+# User STT backend: deepgram | whisper | gemini (mặc định: gemini)
+FLUENCIEER_USER_STT=deepgram
+DEEPGRAM_API_KEY=<DAN_DEEPGRAM_API_KEY_CUA_BAN>
+# FLUENCIEER_DEEPGRAM_MODEL=nova-3
+
+# Dịch tiếng Việt đối phương & fallback Gemini Live STT
+GEMINI_API_KEY=<DAN_GEMINI_API_KEY_CUA_BAN>
+# FLUENCIEER_GEMINI_STT_MODEL=gemini-3.5-transcribe-live
+
 # Tùy chọn: dùng "whisper" để nhận diện giọng đối phương 100% offline trên CPU (mặc định: gemini)
 # FLUENCIEER_OPPONENT_STT=gemini
+
+# Tùy chọn: chuyển thư mục lưu model GGUF sang ổ đĩa khác nếu ổ C: ít dung lượng
+# FLUENCIEER_MODEL_DIR=D:\Fluencieer\models
 ```
 
 ### Bước 4 — Chạy Local Server & dùng ngay trên Google Meet
@@ -64,55 +76,59 @@ cd Fluencieer\local-server
 .venv\Scripts\python.exe -m app.main
 ```
 
-- **Lần chạy đầu tiên:** Server **tự động tải và xác thực SHA-256** toàn bộ tài nguyên cần thiết (`llama-server.exe`, DLL CUDA 12.4 và model `Qwen2.5 1.5B Q4_K_M`, tổng ~1.8 GB) vào `%LOCALAPPDATA%\Fluencieer\` (hỗ trợ tải tiếp nếu rớt mạng). Từ lần thứ 2 trở đi khởi động chỉ mất **~1.6 giây**.
-- Khi terminal hiện dòng sau là đã sẵn sàng:
-  ```text
-  [HH:MM:SS.mmm] [SIDECAR] llama-server ready | port=8081 startup_ms=1588.6 vram_mb=1077.00 ...
-  [Fluencieer] Local Server ready on ws://127.0.0.1:8765 (auto-connect enabled)
-  ```
+- **Lần chạy đầu tiên:** Server **tự động tải và xác thực SHA-256** toàn bộ tài nguyên cần thiết (`llama-server.exe`, DLL CUDA 12.4 và model `qwen2.5-3b-instruct-q4_k_m.gguf`, ~2.0 GB) vào `FLUENCIEER_MODEL_DIR` hoặc `%LOCALAPPDATA%\Fluencieer\` (hỗ trợ tải tiếp khi rớt mạng).
 - **Trên Google Meet:**
   1. Mở một phòng **Google Meet** trên Chrome → bấm biểu tượng **Fluencieer** để mở **Side Panel** (tự động kết nối 0-click tới `127.0.0.1:8765`).
-  2. Bấm **Cấp quyền Micro** (1 lần), dán/tải file ghi chú `.txt / .md` nếu cần ngữ cảnh → bấm **Vào chế độ Live**.
-  3. Giọng đối phương được thu trực tiếp qua **Windows WASAPI Loopback** (`Nghe: Bật/Tắt`, `Dịch VI: Bật/Tắt`); chọn nhánh bằng cách **đọc theo (Voice-Lock)**, nhấn phím **`1 / 2 / 3`**, hoặc **click chuột**. Chọn nhánh có nhãn **`Kết câu ✓`** để dừng sinh thêm nhánh cho lượt đó.
+  2. Bấm **Cấp quyền Micro** (1 lần). Ở màn hình chuẩn bị, bạn có thể dán **link GitHub Repo** (`https://github.com/owner/repo`), `/issues`, `/commits`, `/issues/<n>`, `/pull/<n>` hoặc dán/tải tài liệu `.txt / .md` → bấm **Vào chế độ Live**.
+  3. Giọng đối phương được thu qua **Windows WASAPI Loopback** (`Nghe: Bật/Tắt`, `Dịch VI: Bật/Tắt`).
+  4. Khung script luôn bám theo **đúng giọng nói thật của bạn từ STT**. Mỗi lần ngừng nói, Side Panel hiển thị 1–3 **câu nói hoàn chỉnh** kèm thẻ nguồn RAG (`README`, `Commits · today`, `#4 Phase 6`, `Chi tiết`, `Bước tiếp` — rê chuột vào thẻ để xem trích đoạn gốc). Nhấn phím **`1 / 2 / 3`** hoặc **click chuột** để tô sáng câu bạn đang đọc.
 
 ### Xử lý sự cố thường gặp
 - **PowerShell báo lỗi không chạy được `Activate.ps1`:** Chạy kèm `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& .\local-server\.venv\Scripts\Activate.ps1)`.
 - **Side Panel chưa nhận tab Meet sau khi reload Extension:** Bấm nút **Làm mới** ngay trên màn hình chuẩn bị (không cần F5 trang Meet).
 - **Muốn tải trước model mà chưa bật server:** Chạy `.venv\Scripts\python.exe -m app.main --download-assets`.
+- **Ổ C: hết dung lượng khi tải model:** Đặt `FLUENCIEER_MODEL_DIR=D:\Fluencieer\models` trong `local-server/.env`.
 
 ---
 
-## 1. Tính năng hiện tại (Phases 1–4)
+## 1. Tính năng hiện tại
 
-- **Gợi ý 1–3 nhánh động siêu nhanh (`P50 = 113.96 ms`, first partial `40.41 ms` trên RTX 3050):**
-  - Prefill nền song song 3 slot (`n_predict=0`, `llama_ctx_size = 6144` / `2,048` tokens/slot, Sliding Window `1150 / 1400` tự động đẩy các câu đã nói xong vào ngữ cảnh để không bao giờ tràn KV trong cuộc họp 60 phút).
-  - **Parallel Fact-Locking** (`top1 >= 68%`, chống bịa tên/số/ngày), **Adaptive Relative Confidence Floor** (`DIVERGENT-LOWP`, bể `32` ứng viên đầu câu, nhiệt độ bảo thủ `0.15/0.22/0.28`) kết hợp **Grounded Free-Decode Fallback** (`+FALLBACK`) bảo đảm không bao giờ trả màn hình trắng khi xác suất thấp.
-  - Cắt câu sạch **Clean-Cut** đa ngành (không cắt nhầm danh từ họp phổ biến như `update`, `support`, `check`; `0%` lọt CJK), **loại bỏ thẳng nhánh trùng `overlap > 65%`** (`overlap = 0.00`).
-  - Tự động **chaining sinh ngay lượt nhánh kế tiếp** ngay khi bạn khóa nhánh bằng phím `1/2/3` (đồng bộ `turn_epoch` chống ghi đè) hoặc `Voice-Lock`, giữ nguyên script xuyên suốt mạch nói.
-  - Tra **Keyword & Collocation Gloss tiếng Việt** cục bộ (`< 1 ms`, **143** thuật ngữ họp đa ngành, không IPA, tương phản WCAG AAA `#475569`, tự ẩn dòng gloss khi nhánh không có từ cần chú thích).
-- **Chuyển giọng nói của bạn thành chữ live (`Gemini Live STT` — Dual-Socket):**
-  - `Dual-Socket Make-Before-Break` tự xoay vòng kết nối lúc `8:45` (trước mốc 10 phút), batch âm thanh `100 ms` (`3,200 bytes`), prewarm kết nối WSS ngay khi vào phiên Live, tự nhận `custom_vocabulary` tới **1,000 thuật ngữ**, và tự kết nối lại bền bỉ (backoff trần 30s) khi rớt mạng.
-  - Chống lặp khi Gemini tự sửa câu cũ (`SequenceMatcher >= 0.80`), **Anchor-Word Voice-Lock** (dung sai giọng Việt trên cửa sổ 5 từ đầu, biên `>= 15%`), **tự sửa ngay phần nghe nhầm thành đúng nhánh đã khóa** (vd: `"for you have"` -> `"for your help"`, chỉ hiện đúng 1 lần tô xanh), luật **2 từ lệch liên tiếp** mới báo `off.script`, và tự bỏ mờ hoàn nguyên (`on.script`).
-  - Tự rơi về **Degraded Mode** (kèm nút `Thử lại`) khi thiếu `GEMINI_API_KEY`, gặp `429` hoặc mất mạng — LLM cục bộ, phụ đề Meet và phím `1/2/3` vẫn chạy bình thường.
-- **Chrome MV3 Side Panel tối ưu cho Google Meet (`320–420px`, `<= 560px` chiều cao):**
-  - Chỉ gắn `MutationObserver` có phạm vi vào nút Mic, nút CC, sóng âm ô video và vùng phụ đề Meet (0 `document.body` observer, `< 3–5%` CPU), hỗ trợ giao diện Meet tiếng Anh & tiếng Việt, lọc phụ đề của chính mình thông minh (không bao giờ chặn phụ đề đối phương đã có tên rõ ràng).
-  - **Hybrid VAD** (ưu tiên tín hiệu nói gốc của Google Meet `self_caption` / `self_tile` `0ms` + RMS thích ứng dự phòng `120ms`), `AudioWorklet` resample về `16 kHz PCM16` (an toàn tai nghe Bluetooth), pre-roll `300ms`, tự kiểm tra `permissions.query` & xử lý `devicechange` / rút tai nghe, hiện script live ngay trong pha `speaking_active`, dừng giọng `1.5s` hiện nhánh và giữ nhánh đọc `12s`.
-  - Chọn nhanh nhánh bằng phím `1 / 2 / 3` ngay trên tab Meet (không ảnh hưởng khung chat), `Alt+1/2/3`, click chuột, hoặc đọc thẳng theo nhánh.
-- **Bảo mật & vòng đời an toàn (`FR-13`, `FR-15`, `§5.5`):**
-  - `llama-server.exe` gắn **Win32 Job Object** (`KILL_ON_JOB_CLOSE`, 0 tiến trình zombie), khóa `--api-key` ngẫu nhiên 256-bit, watchdog `/health` tự phục hồi mỗi 2s.
-  - WebSocket chỉ mở trên `127.0.0.1`, kiểm tra chặt `Origin`, mã ghép nối 6 ký tự Crockford Base32 (TTL 5 phút, dùng 1 lần, khóa sau 5 lần sai) -> token phiên 256-bit chỉ giữ trong RAM (`0` secret trong `chrome.storage.local`), `max_clients=1`.
-  - Xóa sạch bộ đệm RAM (`0x00`) và 3 KV slot GPU trong `~36 ms` (`< 1 giây` SLA, chặn wipe trùng thừa khi ngắt kết nối).
+- **Gợi ý câu nói hoàn chỉnh theo Ý định & Hybrid RAG (`Qwen2.5 3B Instruct Q4_K_M`):**
+  - **Standalone Cue Cards (STT là nguồn sự thật duy nhất):** Khung script chỉ hiển thị đúng những gì bạn thực sự nói (không ghép đè, không lặp chữ, không tự lật nhánh sớm khi đang đọc).
+  - **3-Slot Parallel Intent Branching:** Cả 3 slot GPU trên `llama-server` dùng chung **100% KV-cache head** (`Pinned Prefix <= 512t` + `Conversation so far:`). Mỗi slot nhận 1 chunk RAG khác nhau (`min_rel_score = 0.65`) hoặc tự phân bổ theo 3 ý định (**`Ý chính`** / **`Chi tiết`** / **`Bước tiếp`**), xuất **1 câu tiếng Anh ngắn hoàn chỉnh (8–18 từ)** qua `clean_complete_sentence()`.
+  - **Minimal 2-Signal Hybrid RAG (`fastembed` ONNX `BAAI/bge-small-en-v1.5` + `BM25`):** Kết hợp `0.70 × ONNX cosine + 0.30 × BM25` + nhận diện mốc thời gian (`today`, `yesterday`, `last week`, `the last <noun>`) và số hiệu (`#4`, `phase-6`). Không hardcode luật theo lĩnh vực.
+  - **Thẻ nguồn RAG minh bạch & Gloss tiếng Việt:** Mỗi nhánh hiển thị pill nguồn (rê chuột xem `source_snippet`) và tra cứu chú thích từ khóa **GlossTrie** cục bộ (`< 1 ms`, **143** mục).
+  - **Hậu xử lý sạch:** Chặn rò rỉ CJK, meta-prompt, nhãn `Me:/Partner:`, dấu gạch ngang `—`, từ sở hữu cách/từ nối cụt, và khử trùng câu gần giống.
+- **User STT đa nguồn (`FLUENCIEER_USER_STT=deepgram|whisper|gemini`):**
+  - **`deepgram` (khuyên dùng):** `Deepgram Nova-3` Streaming WSS (`smart_format=true`, `punctuate=true`, `interim_results=true`, `endpointing=300`, boost tối đa 25 `keyterm` từ ngữ cảnh dự án, tự `KeepAlive` & reconnect).
+  - **`whisper`:** `faster-whisper` chạy CPU INT8 (`small.en` mặc định, `0 MB VRAM`, 100% offline).
+  - **`gemini`:** `GeminiLiveSttProxy` (`gemini-3.5-transcribe-live` Dual-Socket Make-Before-Break xoay vòng mỗi `8:45`).
+  - Mic tắt `noiseSuppression` gắt (giữ `echoCancellation: true` + `autoGainControl: true`) để không cắt mất phụ âm cuối `/t/, /d/, /s/, /k/`.
+- **Thu thập ngữ cảnh GitHub trước cuộc họp (`github_context.py`):**
+  - Dán trực tiếp link repo gốc `https://github.com/owner/repo` để tải song song **`README`** (tự lọc bỏ mục cài đặt/bản quyền), **10 commit gần nhất**, và **danh sách Issue** kèm mốc thời gian tương đối (`today`, `yesterday`, `X days ago`).
+  - Hỗ trợ cả link lẻ `/issues`, `/commits`, `/issues/<n>`, `/pull/<n>` và tự thay thế bản snapshot cũ cùng repo (`merge_github_notes()`).
+- **Nghe đối phương & Dịch tiếng Việt có ngữ cảnh:**
+  - Thu âm thanh tab Meet qua **Windows WASAPI Loopback** (`wasapi_loopback.py`), STT đối phương chọn qua `FLUENCIEER_OPPONENT_STT=gemini|whisper`, dịch tiếng Việt có ngữ cảnh qua `GeminiFlashTranslator` (`translator_gemini.py`).
+  - Hiển thị gợi ý ngữ cảnh nhỏ (`ContextHint`) cạnh câu nói của đối phương khi câu hỏi khớp với Issue/Commit/tài liệu.
+- **Bảo mật & vòng đời an toàn (`FR-13`, `FR-15`):**
+  - `llama-server.exe` gắn **Win32 Job Object** (`KILL_ON_JOB_CLOSE`, 0 tiến trình zombie), khóa `--api-key` ngẫu nhiên 256-bit, watchdog `/health` tự phục hồi.
+  - WebSocket chỉ mở trên `127.0.0.1`, kiểm tra chặt `Origin`, token phiên chỉ giữ trong RAM (`0` secret trong `chrome.storage.local`), `max_clients=1`.
+  - Xóa sạch bộ đệm RAM (`0x00`), embedding vectors và 3 KV slot GPU khi kết thúc phiên.
 
 ---
 
 ## 2. Kiến trúc hệ thống (Hybrid Local–Cloud · Zero-Leak Boundary)
+
+Sơ đồ tương tác HTML tự chứa (Minimal Dark) nằm trong `docs/diagrams/`:
+- **Kiến trúc tổng thể:** [`docs/diagrams/fluencieer-architecture-overview.html`](docs/diagrams/fluencieer-architecture-overview.html)
+- **Chi tiết phân tích âm thanh & sinh nhánh:** [`docs/diagrams/fluencieer-audio-branching-pipeline.html`](docs/diagrams/fluencieer-audio-branching-pipeline.html)
 
 ```mermaid
 flowchart TB
     subgraph EXT["Chrome MV3 Extension (chrome-extension/)"]
         MEET["Google Meet Tab (content-meet.ts)"]
         SW["Stateless Service Worker (background.ts)"]
-        AUD["AudioWorklet + VAD Gate (audio-pipeline.ts)"]
+        AUD["AudioWorklet + 2-Tier VAD (audio-pipeline.ts)"]
         UI["Side Panel Surgical DOM (renderer.ts)"]
         WSC["Loopback WS Client (ws-client.ts)"]
     end
@@ -120,79 +136,76 @@ flowchart TB
     subgraph LOCAL["Windows Local Server (local-server/ · 127.0.0.1)"]
         WSS["WS Server + Auth (ws_server.py · auth.py)"]
         COORD["Coordinator + Live Logs (main.py · runtime_log.py)"]
-        CTX["Pinned Prefix + Sliding Window (context_manager.py)"]
+        USTT["User STT Router (user_stt.py)"]
+        OPP["WASAPI Loopback + Opp STT (wasapi_loopback.py · opponent_stt.py)"]
+        CTX["Pinned Prefix + 2-Signal Hybrid RAG (context_manager.py · doc_retriever.py)"]
         GLOSS["EN-VI Collocation Trie (gloss_trie.py)"]
-        ALIGN["Voice-Lock + Alignment (alignment.py)"]
-        ENG["3-Slot BranchEngine (branch_engine.py · clean_cut.py)"]
-        GPU["llama-server.exe · Qwen2.5 1.5B GPU"]
-        CPU["EnViT5-CT2-INT8 CPU (Phase 5 · 0 VRAM)"]
+        ENG["3-Slot Intent BranchEngine (branch_engine.py · clean_cut.py)"]
+        GPU["llama-server.exe · Qwen2.5 3B Q4_K_M"]
     end
 
     subgraph CLOUD["External Egress Allowlist"]
-        STT["Gemini Live STT WSS (User PCM16 Only)"]
-        GH["GitHub REST API (Phase 5 · 1x Pre-Meeting)"]
+        STT["Deepgram Nova-3 / Gemini Live (User PCM16 Only)"]
+        TR["Gemini Flash (Opponent VI Translation)"]
+        GH["GitHub REST API (1x Pre-Meeting Prep)"]
     end
 
     MEET <-->|"MEET_STATE · CAPTION · KEY_RELAY"| SW
     SW <-->|"BRANCHES_VISIBLE · VAD_SPEECH"| UI
     AUD -->|"16kHz PCM16 + Pause Trigger"| WSC
-    UI <-->|"stt.delta · branch.result · voice.lock"| WSC
+    UI <-->|"stt.delta · branch.result"| WSC
 
-    WSC <==>|"ws://127.0.0.1:8765 (6-char -> 256-bit)"| WSS
+    WSC <==>|"ws://127.0.0.1:8765"| WSS
     WSS <--> COORD
+    COORD <--> USTT
+    COORD <--> OPP
     COORD <--> CTX
     COORD <--> GLOSS
-    COORD <--> ALIGN
     COORD <--> ENG
     ENG <-->|"HTTP Keep-Alive + SSE"| GPU
-    COORD <-->|"User Audio Only"| STT
-    COORD -.->|"Opponent EN -> VI"| CPU
-    COORD -.->|"Pre-Meeting Issue/PR"| GH
+    USTT <-->|"User Audio Only"| STT
+    OPP -.->|"EN -> VI"| TR
+    COORD -.->|"README + Commits + Issues"| GH
 ```
 
-> **Cam kết ranh giới dữ liệu (`0 byte` rò rỉ):** Tài liệu `.txt/.md`, ghi chú cuộc họp, phụ đề đối phương, ngữ cảnh LLM và bộ sinh nhánh **không bao giờ rời `127.0.0.1`**. Kênh ra ngoài duy nhất trong lúc họp là luồng PCM16 giọng nói của chính bạn (khi Mic Meet đang bật) tới Gemini Live STT.
+> **Cam kết ranh giới dữ liệu (`0 byte` rò rỉ):** Tài liệu `.txt/.md`, ghi chú cuộc họp, nội dung GitHub đã tải, ngữ cảnh LLM và bộ sinh nhánh **không bao giờ rời `127.0.0.1`**.
 
 ---
 
-## 3. Thông số đo thực tế trên RTX 3050 (4 GB VRAM, `llama_ctx_size = 6144`)
-
-| Chỉ số | Kết quả đo thực tế | Mục tiêu |
-|---|---:|---:|
-| Khởi động `llama-server.exe` (`startup_ms`) | **1,588.6 ms (~1.59s)** | `<= 5,000 ms` |
-| GPU VRAM riêng sidecar (`Qwen2.5 1.5B Q4_K_M`, `q8_0` KV) | **~1,077 MB (~1.05 GB)** | `<= 1,800 MB` |
-| Windows Host RAM (Private / RSS) | **1,667 MB / 1,434 MB** | `<= 2,400 MB` |
-| Độ trễ sinh nhánh warm 3-slot (`P50` / `P95`) | **113.96 ms / 117.56 ms** | `<= 180 ms / 250 ms` |
-| Live E2E Voice-Cut Demo (`L03_20s.wav @ 6.5s`) | **First partial `40.41 ms` · Total `228.16 ms` · `overlap=0.00`** | `<= 250 ms` P95 |
-| Xóa 3 slot KV (`wipe_ms` / disconnect teardown) | **35.6 – 37.5 ms / 0.16 ms** | `< 1,000 ms` |
-| Bộ 5 cấp độ chất lượng nhánh (`test_10`) | **20/20 Recall · 20/20 Anti-Trap · 0/20 CJK** | `100%` sạch |
-| Tra cứu Keyword Gloss (`GlossTrie`, 143 từ) | **`< 1 ms`** | `< 5 ms` |
-
----
-
-## 4. Cấu trúc thư mục
+## 3. Cấu trúc thư mục
 
 ```text
 .
 ├── local-server/                 # Python 3.11+ asyncio Local Server
 │   ├── app/
-│   │   ├── main.py               # Điều phối WS, STT, Alignment, BranchEngine & CLI
+│   │   ├── main.py               # Điều phối WS, STT, Context, BranchEngine & CLI
 │   │   ├── config.py             # Giải quyết đường dẫn asset & tự đọc local-server/.env
 │   │   ├── auth.py               # Crockford Base32 6 ký tự, token 256-bit, Origin check
 │   │   ├── sidecar.py            # Win32 Job Object, llama-server.exe, watchdog /health
 │   │   ├── ws_server.py          # Loopback WS server (127.0.0.1, 1s auth, max_clients=1)
-│   │   ├── branch_engine.py      # 3-slot parallel prefill, Fact-Locking, SSE early-stop
-│   │   ├── clean_cut.py          # 5 lớp lọc câu lửng, ngoặc lẻ, CJK, dedup
-│   │   ├── context_manager.py    # Pinned Prefix (<=512) + Sliding Window + zero-fill wipe
-│   │   ├── vocab_extractor.py    # Trích xuất từ vựng TF-IDF & tóm tắt cục bộ (<200ms)
-│   │   ├── gloss_trie.py         # Trie collocation EN->VI (<1ms, không IPA)
+│   │   ├── user_stt.py           # Router User STT (Deepgram Nova-3 | Whisper | Gemini)
 │   │   ├── gemini_stt.py         # Dual-Socket Make-Before-Break Gemini Live STT proxy
-│   │   ├── alignment.py          # Anchor-Word Voice-Lock, Alignment & 2-word Off-Script
-│   │   ├── downloader.py         # Tải model HTTP Range resumable + SHA-256 + chống Zip-Slip
+│   │   ├── opponent_stt.py       # STT giọng đối phương (Gemini Live / faster-whisper CPU)
+│   │   ├── wasapi_loopback.py    # Thu âm thanh tab Meet qua Windows WASAPI Loopback
+│   │   ├── translator_gemini.py  # Dịch tiếng Việt đối phương có ngữ cảnh (Gemini Flash)
+│   │   ├── github_context.py     # Tải README + 10 commits + Issues (dedup & mốc thời gian)
+│   │   ├── doc_retriever.py      # 2-Signal Hybrid RAG (fastembed ONNX + BM25 + temporal)
+│   │   ├── semantic_embedder.py  # Singleton CPU ONNX embedder (BAAI/bge-small-en-v1.5)
+│   │   ├── context_manager.py    # Pinned Prefix (<=512) + per-slot Intent/RAG prompts
+│   │   ├── branch_engine.py      # 3-slot parallel intent decoding & SSE streaming
+│   │   ├── clean_cut.py          # Làm sạch câu hoàn chỉnh, chặn CJK/meta/trùng lặp
+│   │   ├── vocab_extractor.py    # Trích xuất từ vựng TF-IDF cục bộ
+│   │   ├── gloss_trie.py         # Trie collocation EN->VI (<1ms, 143 mục)
+│   │   ├── alignment.py          # Theo dõi turn_epoch & aligner
+│   │   ├── session_recorder.py   # Tự lưu transcript phiên (session-*.txt)
+│   │   ├── downloader.py         # Tải model HTTP Range resumable + SHA-256 + Zip-Slip guard
 │   │   ├── diagnostics.py        # Ring buffer chỉ lưu số liệu (không lưu text/audio)
-│   │   └── runtime_log.py        # Log thời gian thực có timestamp & độ trễ ms
-│   ├── assets/                   # model_manifest.json, en_vi_gloss_core.json (143 mục đa ngành)
-│   ├── scripts/                  # demo_voice_cut.py (Demo E2E cắt file WAV + Context + STT + LLM)
-│   ├── tests/                    # Bộ unit & integration tests (pytest)
+│   │   ├── runtime_log.py        # Log thời gian thực có timestamp & độ trễ ms
+│   │   ├── tray.py               # System Tray (pystray)
+│   │   └── cli.py                # CLI phụ trợ (--print-config, --check-assets, ...)
+│   ├── assets/                   # model_manifest.json, en_vi_gloss_core.json
+│   ├── scripts/                  # demo_voice_cut.py, soak_monitor.py, eval_translation_context.py
+│   ├── tests/                    # Bộ kiểm thử thuần Python (run_all.py + 6 file test lõi)
 │   ├── .env.example              # Mẫu biến môi trường (copy sang local-server/.env)
 │   └── pyproject.toml
 ├── chrome-extension/             # Chrome MV3 Extension (Vanilla TypeScript + esbuild)
@@ -205,56 +218,50 @@ flowchart TB
 │       ├── content/              # Scoped ARIA observer Google Meet + relay phím 1/2/3
 │       ├── worklet/              # AudioWorklet resample 16 kHz PCM16 (20ms)
 │       ├── permissions/          # Trang cấp quyền Micro một lần
-│       └── sidepanel/            # WS client, AudioPipeline/VAD, StateStore, Renderer, CSS
-└── sandbox-test/                 # Bộ benchmark phần cứng (test_1..test_10) & model dev
+│       └── sidepanel/            # audio-pipeline, history, main, prep-controls, renderer, script-utils, sidepanel.css, state-store, ws-client
+└── docs/diagrams/                # Sơ đồ kiến trúc HTML/SVG (diagram-design, Minimal Dark)
 ```
 
 ---
 
-## 5. Kiểm thử, Benchmark & Demo E2E trên máy
+## 4. Kiểm thử, Benchmark & Soak Test
+
+Bộ test trong `local-server/tests/` được viết bằng **Python thuần** (in trực tiếp log thực thi):
 
 ```powershell
-# Chạy toàn bộ unit & WS integration tests (Phases 1-4)
-local-server\.venv\Scripts\pytest.exe local-server/tests -q
-
-# Kiểm tra đường dẫn model/binary tự động phát hiện
 cd local-server
+
+# Chạy toàn bộ 6 file test lõi
+.venv\Scripts\python.exe tests/run_all.py
+
+# Hoặc chạy từng nhóm cụ thể
+.venv\Scripts\python.exe tests/test_branch_engine.py
+.venv\Scripts\python.exe tests/test_semantic_retrieval.py
+.venv\Scripts\python.exe tests/test_gemini_stt_and_alignment.py
+.venv\Scripts\python.exe tests/test_github_context.py
+.venv\Scripts\python.exe tests/test_context_and_vocab.py
+.venv\Scripts\python.exe tests/test_gloss_and_clean_cut.py
+
+# Kiểm tra cấu hình & asset
 .venv\Scripts\python.exe -m app.main --print-config
 .venv\Scripts\python.exe -m app.main --check-assets
-
-# Benchmark độ trễ sinh nhánh 3-slot warm trực tiếp trên GPU RTX 3050
-.venv\Scripts\python.exe -m app.main --benchmark-branch
-
-# Kiểm tra kết nối WS bằng mã ghép nối 6 ký tự (mở terminal thứ 2 khi server đang chạy)
-.venv\Scripts\python.exe -m app.main --probe-code <MA_6_KY_TU>
-```
-
-### Chạy Demo E2E cắt file voice thực tế (`demo_voice_cut.py`)
-Stream trực tiếp file `.wav` trong `sandbox-test/audio_samples/long/` (tự động xử lý cả `16 kHz mono` và `48 kHz stereo`) qua toàn bộ pipeline thật (`Context` + `Gemini Live STT` + `RTX 3050 Qwen2.5 1.5B`) và cắt tại một thời điểm bất kỳ:
-
-```powershell
-# Chọn ngẫu nhiên file voice & điểm cắt + phát loa Windows trong lúc demo
-local-server\.venv\Scripts\python.exe local-server\scripts\demo_voice_cut.py --play
-
-# Chỉ định file, thời điểm cắt (giây) và ngữ cảnh cuộc họp riêng
-local-server\.venv\Scripts\python.exe local-server\scripts\demo_voice_cut.py --file L03_20s.wav --cut 6.5 --play --notes-text "Q3 budget review with Finance. Target 15% savings before October 15." --opponent "Can you walk us through the current status and next steps?"
 ```
 
 ---
 
-## 6. Lộ trình phát triển (Roadmap)
+## 5. Lộ trình phát triển (Roadmap)
 
 | Phase | Milestone | Nội dung chính | Trạng thái |
 |---|---|---|---|
 | **Phase 1** | M1 | Local Server Core, Win32 Job Object sidecar, Loopback WS Auth, Resumable SHA-256 Downloader | Hoàn thành |
-| **Phase 2** | M1 | 3-Slot Branch Engine (`P50 = 114ms`, `DIVERGENT-LOWP`, `+FALLBACK`), Sliding Window tự tách câu, Gloss Trie 143 từ | Hoàn thành |
-| **Phase 3** | M1 | Chrome MV3 Extension (Vanilla TS + esbuild), ARIA Meet Observer, AudioWorklet + Hybrid Meet VAD | Hoàn thành |
-| **Phase 4** | M2 | Gemini Live Dual-Socket STT (`100ms` batch, prewarm), Anchor-Word Voice-Lock sửa phần nghe nhầm, Instant Chaining, Demo E2E Voice-Cut | Hoàn thành |
-| **Phase 5** | M2 | Dịch phụ đề đối phương trên CPU (`EnViT5-CT2-INT8`, `0 VRAM`) & GitHub Issue/PR Fetcher trước họp | Kế tiếp |
-| **Phase 6** | M2 | System Tray (`pystray`), OS Keychain (`keyring`), BYOK UI, đóng gói `.exe` & Soak Test 60 phút | Kế hoạch |
+| **Phase 2** | M1 | 3-Slot Branch Engine, Sliding Window, Gloss Trie 143 từ | Hoàn thành |
+| **Phase 3** | M1 | Chrome MV3 Extension (Vanilla TS + esbuild), ARIA Meet Observer, AudioWorklet + Hybrid VAD | Hoàn thành |
+| **Phase 4** | M2 | WASAPI Loopback, User STT đa nguồn (`Deepgram Nova-3` / `Whisper` / `Gemini`), dịch VI có ngữ cảnh | Hoàn thành |
+| **Phase 5** | M2 | GitHub Prep Fetcher (README + 10 Commits + Issues), 2-Signal Hybrid RAG (`fastembed` ONNX + BM25), Standalone Cue Cards | Hoàn thành |
+| **Phase 6** | M2 | Nâng cấp `Qwen2.5 3B Q4_K_M`, System Tray, OS Keychain (`keyring`) & Soak Test 60 phút (`soak_monitor.py`) | Đang thực hiện |
 
 ---
 
-## 7. Bản quyền
+## 6. Bản quyền
 
 Dự án được phát triển và phân phối nội bộ bởi nhóm **Fluencieer**.
