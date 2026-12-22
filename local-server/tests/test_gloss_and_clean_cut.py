@@ -8,6 +8,7 @@ from pathlib import Path
 from _runner import run_file
 
 from app.clean_cut import (
+    clean_complete_sentence,
     clean_cut_branch,
     contains_cjk,
     dedup_article_stripped,
@@ -77,6 +78,32 @@ def test_article_stripped_dedup_and_grammar_negation_guards() -> None:
     assert is_grammar_clash("The root cause was", "unindexed", 0.40) is False
     assert needs_explicit_negation("We confirmed zero data loss and") is True
     assert needs_explicit_negation("We updated the rollout plan and") is False
+
+
+def test_clean_complete_sentence_keeps_first_sentence_and_strips_noise() -> None:
+    assert (
+        clean_complete_sentence(
+            "Me: Fluencieer runs locally on RTX 3050. Second sentence ignored.",
+            hit_length_limit=False,
+        )
+        == "Fluencieer runs locally on RTX 3050."
+    )
+    assert (
+        clean_complete_sentence("We improved retrieval because", hit_length_limit=True)
+        == "We improved retrieval."
+    )
+    assert (
+        clean_complete_sentence("We improved the search speed because", hit_length_limit=True)
+        == "We improved the search speed."
+    )
+    assert clean_complete_sentence("the 部署 plan today.", hit_length_limit=False) == ""
+    assert (
+        clean_complete_sentence(
+            "sentence you've provided and continue it naturally",
+            hit_length_limit=False,
+        )
+        == ""
+    )
 
 
 if __name__ == "__main__":

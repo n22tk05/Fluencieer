@@ -237,7 +237,7 @@ cd local-server
 # Hoặc chạy từng nhóm cụ thể
 .venv\Scripts\python.exe tests/test_branch_engine.py
 .venv\Scripts\python.exe tests/test_semantic_retrieval.py
-.venv\Scripts\python.exe tests/test_gemini_stt_and_alignment.py
+.venv\Scripts\python.exe tests/test_user_stt.py
 .venv\Scripts\python.exe tests/test_github_context.py
 .venv\Scripts\python.exe tests/test_context_and_vocab.py
 .venv\Scripts\python.exe tests/test_gloss_and_clean_cut.py
