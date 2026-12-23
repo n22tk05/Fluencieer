@@ -1,0 +1,725 @@
+"""Step 1 Pre-meeting GraphRAG Builder & Grounded Hotword Extractor (`FR-15` zero-retention).
+
+Builds an in-memory `KnowledgeGraph` once before a meeting:
+- Primary engine: Gemini REST API (`response_mime_type="application/json"`) using BYOK `GEMINI_API_KEY`.
+- Fallback engine: deterministic Markdown/GitHub structural parser (`local_fallback`) when
+  no key is configured, network fails, or Gemini returns invalid JSON.
+- Grounded hotwords: extracts proper nouns, product/repo names, acronyms, and domain terms
+  and verifies every Gemini-suggested term actually appears in the source document before
+  returning it (ready to feed into Deepgram Nova-3 `keyterm` boosting and `Key Terms`).
+- Zero-retention (`FR-15`): stores text payloads in mutable `bytearray` buffers and wipes them
+  with `0x00` on `KnowledgeGraph.wipe()`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any
+
+import httpx
+
+from app.gemini_stt import resolve_gemini_api_key
+from app.runtime_log import log_event
+from app.translator_gemini import DEFAULT_TRANSLATOR_MODEL, GEMINI_REST_BASE
+
+VALID_NODE_TYPES = frozenset({"project", "feature", "issue", "commit", "metric", "concept"})
+VALID_EDGE_RELS = frozenset(
+    {"has_feature", "fixes", "implements", "modified_by", "related_to", "blocks", "part_of"}
+)
+DEFAULT_MAX_HOTWORDS = 50
+DEFAULT_GRAPH_TIMEOUT_S = 18.0
+MAX_DOC_CHARS_FOR_GEMINI = 14000
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_GITHUB_REPO_RE = re.compile(r"\(([A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+))\)")
+_PHASE_RE = re.compile(r"\b(phase[\s\-_]?\d+|m\d+|milestone[\s\-_]?\d+)\b", re.IGNORECASE)
+_ISSUE_REF_RE = re.compile(r"#(\d{1,6})\b")
+_TICKET_RE = re.compile(r"\b([A-Z]{2,6}-\d{1,5})\b")
+_ACRONYM_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,7})\b")
+_CAMEL_RE = re.compile(r"\b([A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Za-z]+[0-9]+\.[0-9]+[A-Za-z0-9\-]*)\b")
+_PROPER_PHRASE_RE = re.compile(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z0-9]{2,}){1,2})\b")
+_CAP_WORD_RE = re.compile(r"\b([A-Z][a-z]{2,24})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_COMMIT_PREFIX_RE = re.compile(
+    r"^(?:[-*]\s*)?(?:feat|fix|perf|docs|chore|refactor|test|ci|build)\(([^)]*)\):\s*",
+    re.IGNORECASE,
+)
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_NORM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_HOTWORD_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "have", "will", "would",
+        "could", "should", "about", "there", "their", "which", "when", "where", "what",
+        "were", "been", "being", "into", "onto", "also", "just", "very", "more", "some",
+        "than", "then", "them", "they", "your", "ours", "only", "both", "each", "other",
+        "here", "does", "done", "make", "need", "want", "okay", "yeah", "well", "like",
+        "now", "are", "was", "not", "can", "you", "all", "but", "how", "why", "who",
+        "project", "feature", "features", "helper", "helpers", "recent", "update", "updates",
+        "updated", "closed", "open", "created", "overview", "tracking", "issue", "issues",
+        "commit", "commits", "summary", "notes", "meeting", "labels", "enhancement", "bug",
+        "documentation", "phase", "using", "based", "after", "before", "without", "through",
+        "current", "first", "second", "third", "today", "yesterday", "week", "days", "ago",
+        "add", "added", "adds", "fix", "fixed", "run", "runs", "keep", "keeps", "main",
+        "local", "real", "time", "new", "old", "high", "low", "fast", "clean", "simple",
+        "http", "https", "www", "com", "org", "net", "true", "false", "none", "null",
+        "readme", "todo", "note", "notes", "section", "title", "body", "repo", "github",
+        "sub", "key", "points", "point", "list", "step", "steps", "part", "mode", "type",
+        "allow", "verify", "confirm", "enable", "disable", "store", "sync", "pass", "fail",
+        "metadata", "status", "details", "context", "history", "system", "model", "models",
+    }
+)
+
+_ACRONYM_STOPWORDS = frozenset({"HTTP", "HTTPS", "URL", "URLS", "TODO", "NOTE", "OPEN", "PR", "MD", "TXT"})
+
+
+def _norm_key(text: str) -> str:
+    return " ".join(_NORM_TOKEN_RE.findall(text.lower()))
+
+
+def _zero_buf(buf: bytearray) -> None:
+    if buf:
+        buf[:] = b"\x00" * len(buf)
+        buf.clear()
+
+
+def _clean_fact_text(raw: str) -> str:
+    text = re.sub(r"\s+", " ", raw).strip(" -*•\t")
+    text = _COMMIT_PREFIX_RE.sub(
+        lambda m: f"{m.group(1).replace('-', ' ').strip()}: " if m.group(1).strip() else "",
+        text,
+    )
+    text = re.sub(r"\s*\(@[A-Za-z0-9_-]+\)\s*$", "", text).strip()
+    text = re.sub(r"[`*_]+", "", text).strip()
+    return text[:220]
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        t
+        for t in _NORM_TOKEN_RE.findall(text.lower())
+        if len(t) >= 3 and t not in _HOTWORD_STOPWORDS
+    }
+
+
+def _is_valid_hotword_candidate(term: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", term).strip(" ,.;:()[]{}\"'`#")
+    if not cleaned or len(cleaned) < 2 or len(cleaned) > 42:
+        return False
+    words = cleaned.split()
+    if len(words) > 3:
+        return False
+    low = cleaned.lower()
+    if low in _HOTWORD_STOPWORDS:
+        return False
+    if len(words) == 1 and cleaned.isupper() and cleaned in _ACRONYM_STOPWORDS:
+        return False
+    # Reject all-lowercase single short/generic words
+    if len(words) == 1 and cleaned.islower() and len(cleaned) < 4:
+        return False
+    if all(w.lower() in _HOTWORD_STOPWORDS for w in words):
+        return False
+    return bool(re.search(r"[A-Za-z]", cleaned))
+
+
+def _is_grounded_in_source(term: str, source_lower: str, source_norm: str) -> bool:
+    """Return True only if `term` actually appears in the source document (anti-hallucination)."""
+    t_low = term.lower().strip()
+    if not t_low:
+        return False
+    if re.search(rf"(?<![a-z0-9]){re.escape(t_low)}(?![a-z0-9])", source_lower):
+        return True
+    t_norm = _norm_key(term)
+    if t_norm and len(t_norm) >= 2:
+        return f" {t_norm} " in f" {source_norm} "
+    return False
+
+
+def extract_verified_hotwords(
+    raw_text: str,
+    *,
+    gemini_terms: list[str] | None = None,
+    max_terms: int = DEFAULT_MAX_HOTWORDS,
+) -> list[str]:
+    """Extract and verify high-value STT hotwords (`Deepgram Nova-3 keyterm` / `Key Terms`).
+
+    Priority order:
+    1. Repo/product names (from GitHub headers like `(owner/repo)` or title headings)
+    2. CamelCase / versioned tech names (`Qwen2.5`, `FastEmbed`, `GitHub`) & ticket/phase IDs
+    3. Proper noun phrases (`Google Meet`, `Windows Credential Manager`, `Deepgram Nova`)
+    4. Acronyms (`WASAPI`, `STT`, `RAG`, `ONNX`, `VRAM`, `WSS`, `BYOK`)
+    5. Gemini-suggested terms **only if grounded in `raw_text`**
+    6. Repeated capitalized technical terms (freq >= 2)
+    """
+    if not raw_text or not raw_text.strip() or max_terms <= 0:
+        return []
+
+    source_lower = raw_text.lower()
+    source_norm = _norm_key(raw_text)
+    scores: Counter[str] = Counter()
+    display_form: dict[str, str] = {}
+
+    def _add(raw_term: str, weight: int) -> None:
+        cleaned = re.sub(r"\s+", " ", raw_term).strip(" ,.;:()[]{}\"'`#")
+        if not _is_valid_hotword_candidate(cleaned):
+            return
+        if not _is_grounded_in_source(cleaned, source_lower, source_norm):
+            return
+        key = _norm_key(cleaned)
+        if not key:
+            return
+        scores[key] += weight
+        prev = display_form.get(key)
+        # Prefer richer casing (e.g. `Fluencieer` over `fluencieer`, `WASAPI` over `Wasapi`)
+        if prev is None or (sum(1 for c in cleaned if c.isupper()) > sum(1 for c in prev if c.isupper())):
+            display_form[key] = cleaned
+
+    # 1. Repo / product names
+    for m in _GITHUB_REPO_RE.finditer(raw_text):
+        _add(m.group(2), 10)
+
+    # 2. CamelCase / versioned tech terms & ticket/phase IDs
+    for m in _CAMEL_RE.finditer(raw_text):
+        _add(m.group(1), 6)
+    for m in _TICKET_RE.finditer(raw_text):
+        _add(m.group(1), 5)
+    for m in _PHASE_RE.finditer(raw_text):
+        _add(m.group(1), 4)
+
+    # 3. Proper noun phrases (2-3 capitalized words)
+    for m in _PROPER_PHRASE_RE.finditer(raw_text):
+        phrase = m.group(1).strip()
+        if phrase.split()[0].lower() not in {"the", "this", "that", "for", "with", "when", "new"}:
+            _add(phrase, 5)
+
+    # 4. Technical acronyms
+    for m in _ACRONYM_RE.finditer(raw_text):
+        acr = m.group(1)
+        if acr not in _ACRONYM_STOPWORDS:
+            _add(acr, 5)
+
+    # 5. Grounded Gemini suggestions
+    if gemini_terms:
+        for gt in gemini_terms:
+            if isinstance(gt, str):
+                _add(gt, 4)
+
+    # 6. Repeated capitalized domain terms (freq >= 2)
+    cap_counts = Counter(m.group(1) for m in _CAP_WORD_RE.finditer(raw_text))
+    for word, cnt in cap_counts.items():
+        if cnt >= 2:
+            _add(word, 2 + min(cnt, 4))
+
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], len(display_form[kv[0]])))
+    return [display_form[k] for k, _ in ranked[:max_terms]]
+
+
+@dataclass(slots=True)
+class FactItem:
+    """Single atomic, spoken-friendly fact inside a `GraphNode` with coverage tracking."""
+
+    _text_buf: bytearray
+    covered: bool = False
+
+    @classmethod
+    def create(cls, text: str, *, covered: bool = False) -> FactItem:
+        return cls(_text_buf=bytearray(_clean_fact_text(text).encode("utf-8")), covered=covered)
+
+    @property
+    def text(self) -> str:
+        return self._text_buf.decode("utf-8", errors="replace")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"text": self.text, "covered": self.covered}
+
+    def zero_fill(self) -> None:
+        _zero_buf(self._text_buf)
+        self.covered = False
+
+
+@dataclass(slots=True)
+class GraphNode:
+    """Entity/section node inside the in-memory `KnowledgeGraph`."""
+
+    id: str
+    node_type: str  # project | feature | issue | commit | metric | concept
+    _title_buf: bytearray
+    _summary_buf: bytearray
+    facts: list[FactItem] = field(default_factory=list)
+    source_ref: str = ""
+    date: str = ""
+    mention_count: int = 0
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        node_id: str,
+        node_type: str,
+        title: str,
+        summary: str = "",
+        facts: list[str] | None = None,
+        source_ref: str = "",
+        date_iso: str = "",
+        mention_count: int = 0,
+    ) -> GraphNode:
+        ntype = node_type.strip().lower()
+        if ntype not in VALID_NODE_TYPES:
+            ntype = "concept"
+        clean_facts: list[FactItem] = []
+        seen_f: set[str] = set()
+        for raw_f in facts or []:
+            cf = _clean_fact_text(raw_f)
+            fk = _norm_key(cf)
+            if not cf or not fk or fk in seen_f:
+                continue
+            seen_f.add(fk)
+            clean_facts.append(FactItem.create(cf))
+        return cls(
+            id=node_id.strip()[:64] or "node",
+            node_type=ntype,
+            _title_buf=bytearray(re.sub(r"\s+", " ", title).strip()[:160].encode("utf-8")),
+            _summary_buf=bytearray(re.sub(r"\s+", " ", summary).strip()[:320].encode("utf-8")),
+            facts=clean_facts[:8],
+            source_ref=source_ref.strip()[:64],
+            date=date_iso.strip()[:10],
+            mention_count=max(0, int(mention_count)),
+        )
+
+    @property
+    def title(self) -> str:
+        return self._title_buf.decode("utf-8", errors="replace")
+
+    @property
+    def summary(self) -> str:
+        return self._summary_buf.decode("utf-8", errors="replace")
+
+    def unsaid_facts(self) -> list[str]:
+        return [f.text for f in self.facts if not f.covered]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "node_type": self.node_type,
+            "title": self.title,
+            "summary": self.summary,
+            "facts": [f.to_dict() for f in self.facts],
+            "source_ref": self.source_ref,
+            "date": self.date,
+            "mention_count": self.mention_count,
+        }
+
+    def zero_fill(self) -> None:
+        _zero_buf(self._title_buf)
+        _zero_buf(self._summary_buf)
+        for fact in self.facts:
+            fact.zero_fill()
+        self.facts.clear()
+        self.mention_count = 0
+
+
+@dataclass(frozen=True, slots=True)
+class GraphEdge:
+    """Directed relationship edge linking two `GraphNode` IDs."""
+
+    src: str
+    dst: str
+    rel: str  # has_feature | fixes | implements | modified_by | related_to | blocks | part_of
+    weight: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"src": self.src, "dst": self.dst, "rel": self.rel, "weight": round(self.weight, 3)}
+
+
+@dataclass(slots=True)
+class KnowledgeGraph:
+    """In-memory GraphRAG structure with FR-15 zero-fill teardown."""
+
+    nodes: list[GraphNode] = field(default_factory=list)
+    edges: list[GraphEdge] = field(default_factory=list)
+    hotwords: list[str] = field(default_factory=list)
+    builder: str = "local_fallback"
+
+    def node_by_id(self, node_id: str) -> GraphNode | None:
+        for n in self.nodes:
+            if n.id == node_id:
+                return n
+        return None
+
+    def neighbors(self, node_id: str) -> list[tuple[GraphEdge, GraphNode]]:
+        """Return all 1-hop neighbors (both outgoing and incoming) connected to `node_id`."""
+        node_map = {n.id: n for n in self.nodes}
+        out: list[tuple[GraphEdge, GraphNode]] = []
+        seen_ids: set[str] = set()
+        for edge in self.edges:
+            target_id = ""
+            if edge.src == node_id:
+                target_id = edge.dst
+            elif edge.dst == node_id:
+                target_id = edge.src
+            if not target_id or target_id == node_id or target_id in seen_ids:
+                continue
+            target = node_map.get(target_id)
+            if target is not None:
+                seen_ids.add(target_id)
+                out.append((edge, target))
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "builder": self.builder,
+            "node_count": len(self.nodes),
+            "edge_count": len(self.edges),
+            "hotwords": list(self.hotwords),
+            "nodes": [n.to_dict() for n in self.nodes],
+            "edges": [e.to_dict() for e in self.edges],
+        }
+
+    def wipe(self) -> float:
+        """Zero-fill all mutable buffers and clear graph structures (`FR-15`)."""
+        t0 = time.perf_counter()
+        for node in self.nodes:
+            node.zero_fill()
+        self.nodes.clear()
+        self.edges.clear()
+        self.hotwords.clear()
+        self.builder = ""
+        return round((time.perf_counter() - t0) * 1000.0, 3)
+
+
+def _infer_node_type_and_ref(heading: str) -> tuple[str, str]:
+    h_low = heading.lower()
+    if "project overview" in h_low or "readme" in h_low:
+        return "project", "README"
+    if h_low.startswith("commits"):
+        m_date = _ISO_DATE_RE.search(heading)
+        return "commit", f"Commits · {m_date.group(1)}" if m_date else "Commits"
+    m_issue = _ISSUE_REF_RE.search(heading)
+    if m_issue:
+        num = m_issue.group(1)
+        m_phase = _PHASE_RE.search(heading)
+        ref = f"#{num} {m_phase.group(1).title()}" if m_phase else f"#{num}"
+        return "issue", ref
+    if "feature" in h_low:
+        return "feature", heading[:36]
+    if "metric" in h_low or "perf" in h_low or "latency" in h_low:
+        return "metric", heading[:36]
+    return "concept", heading[:36]
+
+
+def build_knowledge_graph_fallback(
+    raw_text: str,
+    *,
+    max_hotwords: int = DEFAULT_MAX_HOTWORDS,
+    today: date | None = None,
+) -> KnowledgeGraph:
+    """Deterministic zero-network Markdown/GitHub parser producing a valid `KnowledgeGraph`."""
+    _ = today  # Reserved for future relative date normalization
+    if not raw_text or not raw_text.strip():
+        return KnowledgeGraph(builder="local_fallback")
+
+    sections: list[tuple[str, list[str]]] = []
+    cur_heading = "Overview"
+    cur_lines: list[str] = []
+
+    for raw_ln in raw_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        m_h = _HEADING_RE.match(ln)
+        if m_h:
+            if cur_lines:
+                sections.append((cur_heading, cur_lines))
+                cur_lines = []
+            cur_heading = m_h.group(2).strip()
+            continue
+        if ln.lower().startswith("metadata:"):
+            continue
+        cur_lines.append(ln)
+    if cur_lines:
+        sections.append((cur_heading, cur_lines))
+
+    nodes: list[GraphNode] = []
+    node_tokens: dict[str, set[str]] = {}
+    issue_num_to_id: dict[str, str] = {}
+    project_node_id = ""
+
+    for idx, (heading, lines) in enumerate(sections, start=1):
+        ntype, src_ref = _infer_node_type_and_ref(heading)
+        m_date = _ISO_DATE_RE.search(heading) or _ISO_DATE_RE.search(" ".join(lines[:2]))
+        date_iso = m_date.group(1) if m_date else ""
+        facts: list[str] = []
+        for ln in lines:
+            for piece in _SENT_SPLIT_RE.split(ln):
+                cf = _clean_fact_text(piece)
+                if len(cf) >= 12:
+                    facts.append(cf)
+                if len(facts) >= 6:
+                    break
+            if len(facts) >= 6:
+                break
+        summary = facts[0] if facts else _clean_fact_text(heading)
+        node_id = f"{ntype}_{idx}"
+        node = GraphNode.create(
+            node_id=node_id,
+            node_type=ntype,
+            title=re.sub(r"\s*\|.*$", "", heading).strip(),
+            summary=summary,
+            facts=facts,
+            source_ref=src_ref,
+            date_iso=date_iso,
+        )
+        nodes.append(node)
+        node_tokens[node_id] = _content_tokens(f"{heading} {' '.join(lines)}")
+        if ntype == "project" and not project_node_id:
+            project_node_id = node_id
+        m_issue = _ISSUE_REF_RE.search(heading)
+        if m_issue:
+            issue_num_to_id[m_issue.group(1)] = node_id
+
+    if not project_node_id and nodes:
+        project_node_id = nodes[0].id
+
+    edges: list[GraphEdge] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+
+    def _add_edge(src: str, dst: str, rel: str, weight: float) -> None:
+        if not src or not dst or src == dst:
+            return
+        key = (src, dst, rel)
+        if key in seen_edges:
+            return
+        seen_edges.add(key)
+        edges.append(GraphEdge(src=src, dst=dst, rel=rel, weight=weight))
+
+    for i, node in enumerate(nodes):
+        # Connect top-level features/issues/commits back to project hub
+        if project_node_id and node.id != project_node_id:
+            if node.node_type == "feature":
+                _add_edge(project_node_id, node.id, "has_feature", 0.9)
+            elif node.node_type == "issue":
+                _add_edge(project_node_id, node.id, "part_of", 0.7)
+            elif node.node_type == "commit":
+                _add_edge(project_node_id, node.id, "modified_by", 0.45)
+
+        # Explicit `#N` cross-references inside facts/title
+        blob = f"{node.title} " + " ".join(f.text for f in node.facts)
+        for m_ref in _ISSUE_REF_RE.finditer(blob):
+            target = issue_num_to_id.get(m_ref.group(1))
+            if target and target != node.id:
+                rel = "fixes" if "fix" in node.title.lower() else "related_to"
+                _add_edge(node.id, target, rel, 0.85)
+
+        # Shared content-keyword edges (only when overlap is meaningful)
+        toks_a = node_tokens.get(node.id, set())
+        for j in range(i + 1, len(nodes)):
+            other = nodes[j]
+            toks_b = node_tokens.get(other.id, set())
+            overlap = toks_a & toks_b
+            if len(overlap) >= 2:
+                rel = "modified_by" if "commit" in {node.node_type, other.node_type} else "related_to"
+                weight = min(0.95, 0.35 + 0.12 * len(overlap))
+                _add_edge(node.id, other.id, rel, weight)
+
+    hotwords = extract_verified_hotwords(raw_text, max_terms=max_hotwords)
+    return KnowledgeGraph(nodes=nodes, edges=edges, hotwords=hotwords, builder="local_fallback")
+
+
+def parse_gemini_graph_json(
+    raw_json: str,
+    source_text: str,
+    *,
+    max_hotwords: int = DEFAULT_MAX_HOTWORDS,
+) -> KnowledgeGraph | None:
+    """Validate and construct a `KnowledgeGraph` from Gemini's JSON payload.
+
+    Returns `None` if JSON is malformed or contains zero usable nodes.
+    """
+    cleaned = raw_json.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    try:
+        payload = json.loads(cleaned)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    raw_nodes = payload.get("nodes")
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        return None
+
+    nodes: list[GraphNode] = []
+    valid_ids: set[str] = set()
+    for idx, item in enumerate(raw_nodes[:24], start=1):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        node_id = str(item.get("id") or f"n{idx}").strip()[:64]
+        if node_id in valid_ids:
+            node_id = f"{node_id}_{idx}"
+        raw_facts = item.get("facts")
+        facts_list = [str(f) for f in raw_facts if isinstance(f, (str, int, float))] if isinstance(raw_facts, list) else []
+        node = GraphNode.create(
+            node_id=node_id,
+            node_type=str(item.get("type") or item.get("node_type") or "concept"),
+            title=title,
+            summary=str(item.get("summary") or ""),
+            facts=facts_list,
+            source_ref=str(item.get("source_ref") or ""),
+            date_iso=str(item.get("date") or ""),
+        )
+        valid_ids.add(node.id)
+        nodes.append(node)
+
+    if not nodes:
+        return None
+
+    edges: list[GraphEdge] = []
+    seen_e: set[tuple[str, str, str]] = set()
+    raw_edges = payload.get("edges")
+    if isinstance(raw_edges, list):
+        for item in raw_edges[:64]:
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("src") or "").strip()
+            dst = str(item.get("dst") or "").strip()
+            if src not in valid_ids or dst not in valid_ids or src == dst:
+                continue
+            rel = str(item.get("rel") or "related_to").strip().lower()
+            if rel not in VALID_EDGE_RELS:
+                rel = "related_to"
+            try:
+                weight = max(0.1, min(1.0, float(item.get("weight", 0.7))))
+            except (TypeError, ValueError):
+                weight = 0.7
+            key = (src, dst, rel)
+            if key not in seen_e:
+                seen_e.add(key)
+                edges.append(GraphEdge(src=src, dst=dst, rel=rel, weight=weight))
+
+    gemini_hw = payload.get("hotwords")
+    hw_candidates = [str(x) for x in gemini_hw if isinstance(x, str)] if isinstance(gemini_hw, list) else None
+    hotwords = extract_verified_hotwords(source_text, gemini_terms=hw_candidates, max_terms=max_hotwords)
+    return KnowledgeGraph(nodes=nodes, edges=edges, hotwords=hotwords, builder="gemini")
+
+
+_GRAPH_PROMPT_TEMPLATE = """You are building a concise Knowledge Graph for a live English technical meeting teleprompter.
+Extract nodes, directed relationship edges, and STT hotwords strictly from the document below.
+Return ONLY valid JSON matching this exact schema:
+{{
+  "nodes": [
+    {{
+      "id": "short_snake_id",
+      "type": "project|feature|issue|commit|metric|concept",
+      "title": "Short title",
+      "summary": "1 natural spoken English sentence (<= 20 words)",
+      "facts": ["Atomic spoken English fact 1", "Atomic spoken English fact 2"],
+      "source_ref": "README | #4 Phase 6 | Commits · 2d ago | section name",
+      "date": "YYYY-MM-DD or empty string"
+    }}
+  ],
+  "edges": [
+    {{"src": "node_id", "dst": "node_id", "rel": "has_feature|fixes|implements|modified_by|related_to|blocks|part_of", "weight": 0.8}}
+  ],
+  "hotwords": ["ExactProperNounOrAcronymFromDocument"]
+}}
+Rules:
+- Keep 4 to 14 high-value nodes; merge trivial commits cleanly.
+- Every fact must be natural spoken English (no raw commit tags like feat(x):, no markdown, no underscores).
+- Every hotword MUST appear verbatim in the document (product names, repo names, acronyms, tech terms only — no generic verbs/nouns).
+- Never invent facts, dates, or names.
+
+DOCUMENT:
+{document}
+"""
+
+
+class KnowledgeGraphBuilder:
+    """Async Step 1 builder: Gemini API (BYOK) primary with deterministic local fallback."""
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        api_key_provider: Callable[[], str | None] = resolve_gemini_api_key,
+        timeout_s: float = DEFAULT_GRAPH_TIMEOUT_S,
+        max_hotwords: int = DEFAULT_MAX_HOTWORDS,
+    ) -> None:
+        self._model = model or os.environ.get("FLUENCIEER_GRAPH_MODEL", DEFAULT_TRANSLATOR_MODEL)
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_s, connect=4.0),
+            limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
+        )
+        self._api_key_provider = api_key_provider
+        self._max_hotwords = max_hotwords
+
+    async def build(self, raw_text: str, *, use_gemini: bool = True) -> KnowledgeGraph:
+        """Build a `KnowledgeGraph` from pre-meeting notes / GitHub context."""
+        t0 = time.perf_counter()
+        if not raw_text or not raw_text.strip():
+            return KnowledgeGraph(builder="local_fallback")
+
+        api_key = self._api_key_provider() if use_gemini else None
+        if api_key:
+            try:
+                raw_json = await self._call_gemini(raw_text[:MAX_DOC_CHARS_FOR_GEMINI], api_key)
+                graph = parse_gemini_graph_json(raw_json, raw_text, max_hotwords=self._max_hotwords)
+                if graph is not None:
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    log_event(
+                        "GRAPH/BUILD",
+                        "built via gemini",
+                        nodes=len(graph.nodes),
+                        edges=len(graph.edges),
+                        hotwords=len(graph.hotwords),
+                        elapsed_ms=elapsed_ms,
+                    )
+                    return graph
+                log_event("GRAPH/BUILD", "gemini returned invalid graph JSON -> fallback")
+            except Exception as exc:
+                log_event("GRAPH/BUILD", "gemini graph build failed -> fallback", err=type(exc).__name__)
+
+        graph = build_knowledge_graph_fallback(raw_text, max_hotwords=self._max_hotwords)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        log_event(
+            "GRAPH/BUILD",
+            "built via local_fallback",
+            nodes=len(graph.nodes),
+            edges=len(graph.edges),
+            hotwords=len(graph.hotwords),
+            elapsed_ms=elapsed_ms,
+        )
+        return graph
+
+    async def _call_gemini(self, document: str, api_key: str) -> str:
+        url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
+        body = {
+            "contents": [{"parts": [{"text": _GRAPH_PROMPT_TEMPLATE.format(document=document)}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        resp = await self._client.post(url, params={"key": api_key}, json=body)
+        resp.raise_for_status()
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return ""
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
