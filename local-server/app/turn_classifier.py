@@ -1,0 +1,476 @@
+"""Compact 3-state Turn Classifier (v1) for Fluencieer Mechanism 3.
+
+Pure-stdlib, CPU-only, 0 MB VRAM classifier that separates:
+- **SPEAKING**: User is actively talking (never trigger suggestions).
+- **THINKING_PAUSE**: User paused mid-thought (~900ms silence with incomplete clause,
+  filler tail, or connector tail). Fires suggestion trigger **once** and holds steady
+  until new words arrive (no flicker / premature triggers).
+- **TURN_END**: User finished their turn (~1500ms silence on complete clause,
+  3500ms lingering pause cap, or substantive partner takeover).
+
+Robustness choices:
+- First-order high-pass filter (~80Hz at 16kHz) + dynamic noise-floor RMS tracking
+  so laptop fans / desk rumble do not masquerade as speech.
+- Deepgram `filler_words=true` signals are detected here via `has_filler_tail()`
+  and stripped via `strip_fillers()` before reaching RAG / LLM prompts.
+- Short partner backchannels ("yeah", "mm-hmm", "right", "okay") are ignored so
+  cue cards do not get cancelled mid-thought.
+- Heavy prosodic features (F0 pitch, periodicity, spectral flux, expected_pause_ms)
+  are intentionally deferred until real session logs justify adding them.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import struct
+from dataclasses import dataclass
+from enum import Enum
+
+DEFAULT_SAMPLE_RATE = 16000
+DEFAULT_HPF_CUTOFF_HZ = 80.0
+
+# Timing defaults (milliseconds) — tuned to avoid annoying premature pop-ups.
+THINKING_PAUSE_MS = 900.0
+COMPLETE_TURN_END_MS = 1500.0
+MAX_THINKING_PAUSE_MS = 3500.0
+PARTNER_TAKEOVER_MIN_WORDS = 2
+PARTNER_TAKEOVER_MIN_MS = 300.0
+
+# Dynamic noise-floor RMS gating (normalized 0.0..1.0 PCM16 amplitude).
+MIN_NOISE_FLOOR_RMS = 0.004
+SPEECH_SNR_RATIO = 2.8
+SPEECH_MIN_RMS = 0.015
+NOISE_FLOOR_ALPHA_DOWN = 0.15
+NOISE_FLOOR_ALPHA_UP = 0.02
+
+_FILLER_TOKENS: frozenset[str] = frozenset(
+    {"um", "uh", "er", "ah", "hmm", "hm", "mm", "uhm", "erm", "umm", "uhh", "eh"}
+)
+_FILLER_PHRASES_RE = re.compile(
+    r"\b(?:um+|uh+|er+|ah+|hm+|mm+|uhm+|erm+|eh+)\b[,.\s]*",
+    re.IGNORECASE,
+)
+_CONNECTOR_TAILS: frozenset[str] = frozenset(
+    {
+        "and",
+        "but",
+        "or",
+        "so",
+        "because",
+        "since",
+        "though",
+        "although",
+        "while",
+        "when",
+        "where",
+        "which",
+        "that",
+        "who",
+        "with",
+        "for",
+        "to",
+        "of",
+        "in",
+        "on",
+        "at",
+        "from",
+        "about",
+        "into",
+        "then",
+        "also",
+        "like",
+        "the",
+        "a",
+        "an",
+        "is",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "can",
+        "could",
+        "should",
+        "if",
+    }
+)
+_BACKCHANNEL_PHRASES: frozenset[str] = frozenset(
+    {
+        "yeah",
+        "yes",
+        "yep",
+        "yup",
+        "right",
+        "ok",
+        "okay",
+        "sure",
+        "uh huh",
+        "uh-huh",
+        "mm hmm",
+        "mm-hmm",
+        "mhm",
+        "hmm",
+        "got it",
+        "i see",
+        "makes sense",
+        "exactly",
+        "true",
+        "cool",
+        "nice",
+        "great",
+        "alright",
+    }
+)
+_TERMINAL_PUNCT_RE = re.compile(r"[.!?]+[\"')\]]*$")
+_WORD_RE = re.compile(r"[a-zA-Z0-9']+")
+
+
+class TurnState(str, Enum):
+    """High-level speaking state of the local user (`Me`)."""
+
+    SPEAKING = "speaking"
+    THINKING_PAUSE = "thinking_pause"
+    TURN_END = "turn_end"
+
+
+@dataclass(frozen=True)
+class LinguisticSignals:
+    """Lightweight tail features extracted from the latest Deepgram transcript."""
+
+    raw_text: str
+    clean_text: str
+    word_count: int
+    has_filler_tail: bool
+    has_connector_tail: bool
+    clause_complete: bool
+
+
+@dataclass(frozen=True)
+class TurnDecision:
+    """Classifier output for a single update tick."""
+
+    state: TurnState
+    silence_ms: float
+    rms: float
+    noise_floor_rms: float
+    should_trigger_suggestions: bool
+    should_commit_turn: bool
+    reason: str
+    signals: LinguisticSignals
+
+
+def strip_fillers(text: str) -> str:
+    """Remove hesitation fillers (`um`, `uh`, `er`, ...) before RAG / LLM prompts."""
+    if not text:
+        return ""
+    cleaned = _FILLER_PHRASES_RE.sub(" ", text)
+    cleaned = re.sub(r"\s+([,.!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def analyze_linguistic_tail(text: str) -> LinguisticSignals:
+    """Inspect the trailing words/punctuation of the user's current utterance."""
+    raw = (text or "").strip()
+    if not raw:
+        return LinguisticSignals(
+            raw_text="",
+            clean_text="",
+            word_count=0,
+            has_filler_tail=False,
+            has_connector_tail=False,
+            clause_complete=False,
+        )
+
+    raw_words = [w.lower() for w in _WORD_RE.findall(raw)]
+    has_filler_tail = bool(raw_words) and raw_words[-1] in _FILLER_TOKENS
+
+    clean = strip_fillers(raw)
+    clean_words = [w.lower() for w in _WORD_RE.findall(clean)]
+    has_connector_tail = bool(clean_words) and clean_words[-1] in _CONNECTOR_TAILS
+
+    # Trailing comma, ellipsis, or dash always signals an unfinished thought.
+    trailing_continuation = bool(re.search(r"(?:,|\.{2,}|…|-|—)\s*$", clean))
+    has_terminal = bool(_TERMINAL_PUNCT_RE.search(clean)) and not trailing_continuation
+    clause_complete = (
+        has_terminal
+        and not has_filler_tail
+        and not has_connector_tail
+        and len(clean_words) >= 3
+    )
+
+    return LinguisticSignals(
+        raw_text=raw,
+        clean_text=clean,
+        word_count=len(clean_words),
+        has_filler_tail=has_filler_tail,
+        has_connector_tail=has_connector_tail,
+        clause_complete=clause_complete,
+    )
+
+
+def is_partner_backchannel(text: str, duration_ms: float = 0.0) -> bool:
+    """Return True for short partner acknowledgements that should not cancel cue cards."""
+    cleaned = strip_fillers(text or "").lower()
+    normalized = re.sub(r"[^a-z0-9\s'-]+", " ", cleaned)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if not normalized:
+        return True
+    if normalized in _BACKCHANNEL_PHRASES:
+        return True
+    words = normalized.split()
+    if len(words) < PARTNER_TAKEOVER_MIN_WORDS and duration_ms < PARTNER_TAKEOVER_MIN_MS:
+        return True
+    return False
+
+
+class HighPassRmsMeter:
+    """First-order ~80Hz high-pass filter + adaptive noise-floor RMS meter for PCM16."""
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        cutoff_hz: float = DEFAULT_HPF_CUTOFF_HZ,
+        initial_noise_floor: float = MIN_NOISE_FLOOR_RMS,
+    ) -> None:
+        rc = 1.0 / (2.0 * math.pi * max(cutoff_hz, 1.0))
+        dt = 1.0 / float(max(sample_rate, 1))
+        self._alpha = rc / (rc + dt)
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._noise_floor = max(initial_noise_floor, MIN_NOISE_FLOOR_RMS)
+
+    @property
+    def noise_floor_rms(self) -> float:
+        return self._noise_floor
+
+    def process_pcm16(self, pcm_bytes: bytes) -> tuple[float, bool]:
+        """Filter a PCM16 little-endian chunk and return `(rms, is_speech)`."""
+        sample_count = len(pcm_bytes) // 2
+        if sample_count <= 0:
+            return 0.0, False
+
+        samples = struct.unpack_from(f"<{sample_count}h", pcm_bytes, 0)
+        alpha = self._alpha
+        prev_x = self._prev_x
+        prev_y = self._prev_y
+        sum_sq = 0.0
+        inv_scale = 1.0 / 32768.0
+
+        for s in samples:
+            x = s * inv_scale
+            y = alpha * (prev_y + x - prev_x)
+            prev_x = x
+            prev_y = y
+            sum_sq += y * y
+
+        self._prev_x = prev_x
+        self._prev_y = prev_y
+        rms = math.sqrt(sum_sq / sample_count)
+
+        threshold = max(SPEECH_MIN_RMS, self._noise_floor * SPEECH_SNR_RATIO)
+        is_speech = rms >= threshold
+
+        # Adapt noise floor slowly upward, quickly downward when room gets quieter.
+        if not is_speech:
+            rate = NOISE_FLOOR_ALPHA_DOWN if rms < self._noise_floor else NOISE_FLOOR_ALPHA_UP
+            self._noise_floor = max(
+                MIN_NOISE_FLOOR_RMS,
+                (1.0 - rate) * self._noise_floor + rate * rms,
+            )
+
+        return rms, is_speech
+
+    def reset(self) -> None:
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._noise_floor = MIN_NOISE_FLOOR_RMS
+
+
+class TurnClassifier:
+    """Compact 3-state turn classifier with hysteresis and separated trigger/commit timers."""
+
+    def __init__(
+        self,
+        *,
+        thinking_pause_ms: float = THINKING_PAUSE_MS,
+        complete_turn_end_ms: float = COMPLETE_TURN_END_MS,
+        max_thinking_pause_ms: float = MAX_THINKING_PAUSE_MS,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        cutoff_hz: float = DEFAULT_HPF_CUTOFF_HZ,
+    ) -> None:
+        self.thinking_pause_ms = float(thinking_pause_ms)
+        self.complete_turn_end_ms = float(complete_turn_end_ms)
+        self.max_thinking_pause_ms = float(max_thinking_pause_ms)
+        self._meter = HighPassRmsMeter(sample_rate=sample_rate, cutoff_hz=cutoff_hz)
+
+        self._state: TurnState = TurnState.TURN_END
+        self._last_speech_ms: float | None = None
+        self._last_rms: float = 0.0
+        self._current_text: str = ""
+        self._triggered_for_text: str = ""
+        self._committed_for_turn: bool = True
+
+    @property
+    def state(self) -> TurnState:
+        return self._state
+
+    def reset(self) -> None:
+        self._meter.reset()
+        self._state = TurnState.TURN_END
+        self._last_speech_ms = None
+        self._last_rms = 0.0
+        self._current_text = ""
+        self._triggered_for_text = ""
+        self._committed_for_turn = True
+
+    def update(
+        self,
+        *,
+        now_ms: float,
+        pcm_bytes: bytes = b"",
+        transcript: str | None = None,
+        partner_text: str = "",
+        partner_speaking_ms: float = 0.0,
+    ) -> TurnDecision:
+        """Advance classifier state with optional mic audio, user transcript, and partner text."""
+        if transcript is not None:
+            self._current_text = transcript
+
+        is_speech = False
+        rms = self._last_rms
+        if pcm_bytes:
+            rms, is_speech = self._meter.process_pcm16(pcm_bytes)
+            self._last_rms = rms
+
+        signals = analyze_linguistic_tail(self._current_text)
+
+        if is_speech:
+            self._last_speech_ms = now_ms
+            self._state = TurnState.SPEAKING
+            self._committed_for_turn = False
+            return TurnDecision(
+                state=TurnState.SPEAKING,
+                silence_ms=0.0,
+                rms=rms,
+                noise_floor_rms=self._meter.noise_floor_rms,
+                should_trigger_suggestions=False,
+                should_commit_turn=False,
+                reason="mic_speech_active",
+                signals=signals,
+            )
+
+        # No active user speech in this tick — compute silence duration.
+        if self._last_speech_ms is None:
+            silence_ms = 0.0
+        else:
+            silence_ms = max(0.0, now_ms - self._last_speech_ms)
+
+        # Partner substantive takeover (Gap confirmation), ignoring short backchannels.
+        if (
+            partner_text
+            and self._state != TurnState.TURN_END
+            and not is_partner_backchannel(partner_text, partner_speaking_ms)
+            and (signals.word_count > 0 or self._last_speech_ms is not None)
+        ):
+            return self._commit_turn(
+                silence_ms=silence_ms,
+                rms=rms,
+                reason="partner_takeover_gap",
+                signals=signals,
+            )
+
+        # Already committed & quiet: stay idle until new speech starts.
+        if self._committed_for_turn or self._last_speech_ms is None:
+            self._state = TurnState.TURN_END
+            return TurnDecision(
+                state=TurnState.TURN_END,
+                silence_ms=silence_ms,
+                rms=rms,
+                noise_floor_rms=self._meter.noise_floor_rms,
+                should_trigger_suggestions=False,
+                should_commit_turn=False,
+                reason="idle",
+                signals=signals,
+            )
+
+        # Max lingering pause cap -> auto-promote to TURN_END.
+        if silence_ms >= self.max_thinking_pause_ms:
+            return self._commit_turn(
+                silence_ms=silence_ms,
+                rms=rms,
+                reason="max_pause_timeout",
+                signals=signals,
+            )
+
+        # Complete clause held past the longer TURN_END threshold -> commit turn.
+        if signals.clause_complete and silence_ms >= self.complete_turn_end_ms:
+            return self._commit_turn(
+                silence_ms=silence_ms,
+                rms=rms,
+                reason="clause_complete_silence",
+                signals=signals,
+            )
+
+        # Confirmed mid-thought pause (~900ms default) -> trigger cue cards ONCE and hold steady.
+        if silence_ms >= self.thinking_pause_ms and signals.clean_text:
+            self._state = TurnState.THINKING_PAUSE
+            is_new_text = signals.clean_text != self._triggered_for_text
+            should_trigger = is_new_text and (
+                not signals.clause_complete
+                or signals.has_filler_tail
+                or signals.has_connector_tail
+            )
+            if should_trigger:
+                self._triggered_for_text = signals.clean_text
+            return TurnDecision(
+                state=TurnState.THINKING_PAUSE,
+                silence_ms=silence_ms,
+                rms=rms,
+                noise_floor_rms=self._meter.noise_floor_rms,
+                should_trigger_suggestions=should_trigger,
+                should_commit_turn=False,
+                reason="thinking_pause_trigger" if should_trigger else "thinking_pause_hold",
+                signals=signals,
+            )
+
+        # Brief breathing gap (< thinking_pause_ms): stay in SPEAKING to prevent flicker.
+        self._state = TurnState.SPEAKING
+        return TurnDecision(
+            state=TurnState.SPEAKING,
+            silence_ms=silence_ms,
+            rms=rms,
+            noise_floor_rms=self._meter.noise_floor_rms,
+            should_trigger_suggestions=False,
+            should_commit_turn=False,
+            reason="brief_gap_hold",
+            signals=signals,
+        )
+
+    def _commit_turn(
+        self,
+        *,
+        silence_ms: float,
+        rms: float,
+        reason: str,
+        signals: LinguisticSignals,
+    ) -> TurnDecision:
+        self._state = TurnState.TURN_END
+        self._committed_for_turn = True
+        self._current_text = ""
+        self._triggered_for_text = ""
+        return TurnDecision(
+            state=TurnState.TURN_END,
+            silence_ms=silence_ms,
+            rms=rms,
+            noise_floor_rms=self._meter.noise_floor_rms,
+            should_trigger_suggestions=False,
+            should_commit_turn=True,
+            reason=reason,
+            signals=signals,
+        )

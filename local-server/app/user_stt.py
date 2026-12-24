@@ -77,6 +77,7 @@ def build_deepgram_ws_url(
         ("punctuate", "true"),
         ("smart_format", "true"),
         ("interim_results", "true"),
+        ("filler_words", "true"),
         ("endpointing", "300"),
     ]
     if vocabulary:
