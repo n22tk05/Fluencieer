@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 DEFAULT_SAMPLE_RATE = 16000
-DEFAULT_HPF_CUTOFF_HZ = 80.0
+DEFAULT_HPF_CUTOFF_HZ = 100.0
 
 # Timing defaults (milliseconds) — tuned to avoid annoying premature pop-ups.
 THINKING_PAUSE_MS = 900.0
@@ -115,6 +115,9 @@ _BACKCHANNEL_PHRASES: frozenset[str] = frozenset(
         "mhm",
         "hmm",
         "got it",
+        "got your point",
+        "i get your point",
+        "i got your point",
         "i see",
         "makes sense",
         "exactly",
@@ -146,6 +149,7 @@ class LinguisticSignals:
     word_count: int
     has_filler_tail: bool
     has_connector_tail: bool
+    has_repetition_tail: bool
     clause_complete: bool
 
 
@@ -173,6 +177,41 @@ def strip_fillers(text: str) -> str:
     return cleaned
 
 
+def _has_filler_tail_with_repetition(raw_words: list[str]) -> tuple[bool, bool]:
+    """Detect trailing filler and hesitation word repetition in the tail.
+
+    Returns `(has_filler_tail, has_repetition_tail)`:
+    - `has_filler_tail` is True when:
+      1. The final word itself is a filler (`"is um"`), OR
+      2. A filler appears within the last 3 words AND the next 1-2 words repeat
+         either each other (`"um, the the"`) or the word immediately before the
+         filler (`"fix, um, fix"`).
+    - `has_repetition_tail` is True when the final two words repeat (`"the the"`),
+      or a filler-bridged repetition occurred above.
+    """
+    if not raw_words:
+        return False, False
+
+    has_immediate_repeat = len(raw_words) >= 2 and raw_words[-2] == raw_words[-1]
+
+    if raw_words[-1] in _FILLER_TOKENS:
+        return True, has_immediate_repeat
+
+    # Inspect up to 2 words after any filler near the end of the utterance.
+    tail_len = len(raw_words)
+    start_idx = max(0, tail_len - 3)
+    for idx in range(tail_len - 2, start_idx - 1, -1):
+        if raw_words[idx] not in _FILLER_TOKENS:
+            continue
+        after = raw_words[idx + 1 : idx + 3]
+        repeat_after = len(after) >= 2 and after[0] == after[1]
+        repeat_before = idx >= 1 and raw_words[idx - 1] in after
+        if repeat_after or repeat_before:
+            return True, True
+
+    return False, has_immediate_repeat
+
+
 def analyze_linguistic_tail(text: str) -> LinguisticSignals:
     """Inspect the trailing words/punctuation of the user's current utterance."""
     raw = (text or "").strip()
@@ -183,11 +222,12 @@ def analyze_linguistic_tail(text: str) -> LinguisticSignals:
             word_count=0,
             has_filler_tail=False,
             has_connector_tail=False,
+            has_repetition_tail=False,
             clause_complete=False,
         )
 
     raw_words = [w.lower() for w in _WORD_RE.findall(raw)]
-    has_filler_tail = bool(raw_words) and raw_words[-1] in _FILLER_TOKENS
+    has_filler_tail, has_repetition_tail = _has_filler_tail_with_repetition(raw_words)
 
     clean = strip_fillers(raw)
     clean_words = [w.lower() for w in _WORD_RE.findall(clean)]
@@ -200,6 +240,7 @@ def analyze_linguistic_tail(text: str) -> LinguisticSignals:
         has_terminal
         and not has_filler_tail
         and not has_connector_tail
+        and not has_repetition_tail
         and len(clean_words) >= 3
     )
 
@@ -209,6 +250,7 @@ def analyze_linguistic_tail(text: str) -> LinguisticSignals:
         word_count=len(clean_words),
         has_filler_tail=has_filler_tail,
         has_connector_tail=has_connector_tail,
+        has_repetition_tail=has_repetition_tail,
         clause_complete=clause_complete,
     )
 
@@ -229,7 +271,11 @@ def is_partner_backchannel(text: str, duration_ms: float = 0.0) -> bool:
 
 
 class HighPassRmsMeter:
-    """First-order ~80Hz high-pass filter + adaptive noise-floor RMS meter for PCM16."""
+    """Two-stage (2nd-order) ~100Hz high-pass filter + adaptive noise-floor RMS meter for PCM16.
+
+    Rejects both low-frequency fan/desk rumble (20Hz) and strong mains hum (50Hz)
+    while preserving spoken voice energy (~300Hz+).
+    """
 
     def __init__(
         self,
@@ -241,8 +287,10 @@ class HighPassRmsMeter:
         rc = 1.0 / (2.0 * math.pi * max(cutoff_hz, 1.0))
         dt = 1.0 / float(max(sample_rate, 1))
         self._alpha = rc / (rc + dt)
-        self._prev_x = 0.0
-        self._prev_y = 0.0
+        self._prev_x1 = 0.0
+        self._prev_y1 = 0.0
+        self._prev_x2 = 0.0
+        self._prev_y2 = 0.0
         self._noise_floor = max(initial_noise_floor, MIN_NOISE_FLOOR_RMS)
 
     @property
@@ -257,20 +305,27 @@ class HighPassRmsMeter:
 
         samples = struct.unpack_from(f"<{sample_count}h", pcm_bytes, 0)
         alpha = self._alpha
-        prev_x = self._prev_x
-        prev_y = self._prev_y
+        prev_x1 = self._prev_x1
+        prev_y1 = self._prev_y1
+        prev_x2 = self._prev_x2
+        prev_y2 = self._prev_y2
         sum_sq = 0.0
         inv_scale = 1.0 / 32768.0
 
         for s in samples:
             x = s * inv_scale
-            y = alpha * (prev_y + x - prev_x)
-            prev_x = x
-            prev_y = y
-            sum_sq += y * y
+            y1 = alpha * (prev_y1 + x - prev_x1)
+            prev_x1 = x
+            prev_y1 = y1
+            y2 = alpha * (prev_y2 + y1 - prev_x2)
+            prev_x2 = y1
+            prev_y2 = y2
+            sum_sq += y2 * y2
 
-        self._prev_x = prev_x
-        self._prev_y = prev_y
+        self._prev_x1 = prev_x1
+        self._prev_y1 = prev_y1
+        self._prev_x2 = prev_x2
+        self._prev_y2 = prev_y2
         rms = math.sqrt(sum_sq / sample_count)
 
         threshold = max(SPEECH_MIN_RMS, self._noise_floor * SPEECH_SNR_RATIO)
@@ -287,8 +342,10 @@ class HighPassRmsMeter:
         return rms, is_speech
 
     def reset(self) -> None:
-        self._prev_x = 0.0
-        self._prev_y = 0.0
+        self._prev_x1 = 0.0
+        self._prev_y1 = 0.0
+        self._prev_x2 = 0.0
+        self._prev_y2 = 0.0
         self._noise_floor = MIN_NOISE_FLOOR_RMS
 
 
@@ -425,6 +482,7 @@ class TurnClassifier:
                 not signals.clause_complete
                 or signals.has_filler_tail
                 or signals.has_connector_tail
+                or signals.has_repetition_tail
             )
             if should_trigger:
                 self._triggered_for_text = signals.clean_text

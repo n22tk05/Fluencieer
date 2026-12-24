@@ -53,15 +53,19 @@ def test_strip_fillers_and_linguistic_tail() -> None:
 
 def test_high_pass_filter_rejects_low_frequency_fan_rumble() -> None:
     meter = HighPassRmsMeter()
-    # Strong 20Hz rumble (desk/fan hum) should be heavily attenuated vs 300Hz voice.
-    low_hum = _sine_pcm16(20.0, 0.08, duration_ms=200)
+    # Strong 20Hz rumble (desk/fan hum) and 50Hz mains hum vs 300Hz voice.
+    low_hum_20 = _sine_pcm16(20.0, 0.08, duration_ms=200)
+    low_hum_50 = _sine_pcm16(50.0, 0.08, duration_ms=200)
     voice = _sine_pcm16(300.0, 0.08, duration_ms=200)
 
-    low_rms, low_speech = meter.process_pcm16(low_hum)
+    low_20_rms, low_20_speech = meter.process_pcm16(low_hum_20)
+    low_50_rms, low_50_speech = meter.process_pcm16(low_hum_50)
     voice_rms, voice_speech = meter.process_pcm16(voice)
 
-    assert low_rms < voice_rms * 0.5
-    assert low_speech is False
+    assert low_20_rms < voice_rms * 0.5
+    assert low_20_speech is False
+    assert low_50_rms < voice_rms * 0.65
+    assert low_50_speech is False
     assert voice_speech is True
 
 
@@ -100,6 +104,8 @@ def test_complete_clause_commits_at_1500ms_and_ignores_partner_backchannel() -> 
     assert is_partner_backchannel("yeah", 200.0) is True
     assert is_partner_backchannel("mm-hmm", 250.0) is True
     assert is_partner_backchannel("Could you explain the latency?", 1100.0) is False
+    assert is_partner_backchannel("I get your point ", 500.0) is True
+    assert is_partner_backchannel("I get your point, but what about latency?", 1100.0) is False
 
     clf = TurnClassifier()
     voice = _sine_pcm16(300.0, 0.08, duration_ms=100)
@@ -111,8 +117,8 @@ def test_complete_clause_commits_at_1500ms_and_ignores_partner_backchannel() -> 
     d_bc = clf.update(
         now_ms=400.0,
         pcm_bytes=silence,
-        partner_text="yeah",
-        partner_speaking_ms=180.0,
+        partner_text="I get your point",
+        partner_speaking_ms=300.0,
     )
     assert d_bc.should_commit_turn is False
 
@@ -123,4 +129,4 @@ def test_complete_clause_commits_at_1500ms_and_ignores_partner_backchannel() -> 
 
 
 if __name__ == "__main__":
-    run_file(__file__, globals())
+    run_file(globals())
