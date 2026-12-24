@@ -36,6 +36,7 @@ async def run_warm_branch_benchmark(config: ServerConfig) -> int:
 
         spoken = "Sure, for UI-104 I fixed the "
         prompt = app.context.build_completion_prompt(spoken)
+        slot_prompts = app.context.build_intent_branch_prompts(spoken, num_slots=3)
         prefill_ms = await app.branch_engine.prefill_all_slots(prompt)
 
         totals: list[float] = []
@@ -45,6 +46,7 @@ async def run_warm_branch_benchmark(config: ServerConfig) -> int:
                 request_id=f"bench-{idx}",
                 prompt=prompt,
                 spoken_prefix=spoken,
+                slot_prompts=slot_prompts,
             )
             totals.append(res.total_ms)
             last_result = res

@@ -1,14 +1,13 @@
-"""Low-latency async 3-slot Branch Engine (FR-6, FR-7, SM-1 <= 180ms P50 / <= 250ms P95).
+"""Low-latency async 3-slot Intent-Guided Branch Engine (FR-6, FR-7).
 
-Key Phase 2 latency optimizations over `test_10`:
+Architecture:
 1. Coalesced 3-slot parallel background prefill (`n_predict=0, cache_prompt=True`) with
-   150ms debounce so all 3 KV slots stay warm before pause-trigger fires.
+   debounce so all 3 KV slots stay warm before pause-trigger fires.
 2. Persistent `httpx.AsyncClient` keep-alive pool (`max_keepalive_connections=6`).
-3. Parallel Fact-Locking (`top1_prob >= 0.68`): launches slot 0 (`temp=0.15`) and slot 1
-   (`temp=0.40`) concurrently on `prompt + top1_tok` (eliminates serial +155ms chain).
-4. Confidence Floor (`p >= 0.05` and `p >= 0.15 * top1_prob`) returning 1-3 branches.
-5. Streaming SSE with `n_predict=11`, early partial relay (< 150ms first 2-3 words), and
-   instant `aclose()` on clause boundary or `request_id` cancellation.
+3. Parallel intent/RAG cue-card generation (`_run_intent_generation`) with zero serial
+   `n_probs` probing.
+4. Streaming SSE with early partial relay, CJK guard, deduplication, and instant `aclose()`
+   on `request_id` cancellation.
 """
 
 from __future__ import annotations
@@ -16,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -27,19 +25,12 @@ import httpx
 
 from app.clean_cut import (
     CLAUSE_BREAK_WORDS,
-    NEGATION_STARTERS,
-    WEAK_STARTERS,
     _is_near_duplicate,
     _norm_no_articles,
     clean_complete_sentence,
-    clean_cut_branch,
     contains_cjk,
     content_word_set,
-    dedup_article_stripped,
-    has_word_repeat_bug,
-    is_grammar_clash,
     is_speakable,
-    needs_explicit_negation,
     pairwise_max_overlap,
     strip_unmatched_parens,
 )
@@ -48,56 +39,8 @@ from app.diagnostics import DiagnosticsBuffer
 from app.gloss_trie import GlossTrie
 from app.runtime_log import log_event
 
-FACT_LOCK_THRESHOLD = 0.88
-CONFIDENCE_FLOOR_ABS = 0.05
-CONFIDENCE_FLOOR_REL = 0.15
-LOW_PROB_TRIGGER = 0.15
-LOW_PROB_FLOOR_ABS = 0.008
-LOW_PROB_FLOOR_REL = 0.25
-STARTER_N_PROBS = 32
 DEFAULT_N_PREDICT = 28
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
-EOS_STOP_THRESHOLD = 0.45
-CHAINED_EOS_STOP_THRESHOLD = 0.25
-# Allow English words, numbers, percentages, currencies, and alphanumeric ticket IDs (UI-104, OAuth2, Q3, $500, 20%)
-_VALID_STARTER_RE = re.compile(r"^[A-Za-z0-9$€£¥%][A-Za-z0-9\-_/.%$]*$")
-_EOS_TOKEN_SET = frozenset({".", "!", "?", "...", "<|im_end|>", "<|endoftext|>", "</s>"})
-_TERMINAL_PUNCT_RE = re.compile(r"([.!?])(?:\s|$)")
-
-
-def _is_eos_token(raw_tok: str) -> bool:
-    if "\n" in raw_tok:
-        return True
-    stripped = raw_tok.strip()
-    if not stripped:
-        return False
-    return stripped in _EOS_TOKEN_SET or stripped.startswith((".", "!", "?"))
-
-
-def _detect_terminal_ending(
-    raw_text: str,
-    *,
-    stopped_eos: bool,
-    ended_sentence: bool,
-    allow_ending: bool,
-) -> tuple[bool, str]:
-    """Return (True, punct) ONLY when the turn is already substantive (`allow_ending=True`)
-    and the completion genuinely ended a sentence/turn (never on clause-break early stops!).
-    """
-    if not allow_ending or not (stopped_eos or ended_sentence):
-        return False, ""
-    stripped = raw_text.rstrip()
-    if not stripped:
-        return False, ""
-    last_ch = stripped[-1]
-    return True, (last_ch if last_ch in ".!?" else ".")
-
-
-def _format_display_branch(phrase: str, is_ending: bool, punct: str) -> str:
-    """Attach terminal punctuation when a branch ends the sentence without duplicating it."""
-    if is_ending and punct and not phrase.endswith((".", "!", "?")):
-        return f"{phrase}{punct}"
-    return phrase
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,28 +277,19 @@ class BranchEngine:
         # Cancel any prior in-flight generation or background prefill immediately
         await self.cancel_active()
 
-        if slot_prompts:
-            task = asyncio.create_task(
-                self._run_intent_generation(
-                    request_id=request_id,
-                    slot_prompts=slot_prompts,
-                    spoken_prefix=spoken_prefix,
-                    chained=chained,
-                    on_partial=on_partial,
-                ),
-                name=f"branch-gen-{request_id}",
-            )
-        else:
-            task = asyncio.create_task(
-                self._run_generation(
-                    request_id=request_id,
-                    prompt=prompt,
-                    spoken_prefix=spoken_prefix,
-                    chained=chained,
-                    on_partial=on_partial,
-                ),
-                name=f"branch-gen-{request_id}",
-            )
+        effective_slots = slot_prompts or [
+            SlotPrompt(prompt=prompt, intent_label="Ý chính", from_rag=False)
+        ]
+        task = asyncio.create_task(
+            self._run_intent_generation(
+                request_id=request_id,
+                slot_prompts=effective_slots,
+                spoken_prefix=spoken_prefix,
+                chained=chained,
+                on_partial=on_partial,
+            ),
+            name=f"branch-gen-{request_id}",
+        )
         self._active_gen_task = task
         self._active_request_id = request_id
         try:
@@ -489,433 +423,6 @@ class BranchEngine:
             total_ms=total_ms,
             max_overlap=max_ov,
         )
-
-    async def _run_generation(
-        self,
-        *,
-        request_id: str,
-        prompt: str,
-        spoken_prefix: str,
-        chained: bool = False,
-        on_partial: PartialBranchCallback | None,
-    ) -> BranchGenerationResult:
-        t0 = time.perf_counter()
-        starters_with_probs, topk_ms, eos_prob = await self._get_top_starters(
-            prompt=prompt,
-            spoken=spoken_prefix,
-            slot_id=0,
-            max_candidates=5,
-        )
-        top1_tok, top1_prob = starters_with_probs[0]
-
-        # Natural Sentence-End Stop Gate: when the model strongly wants to end the sentence
-        # (especially during chained hops), stop forcing low-prob run-on filler!
-        spoken_words = len(re.findall(r"[A-Za-z0-9']+", spoken_prefix))
-        should_stop = spoken_words >= 8 and (
-            eos_prob >= EOS_STOP_THRESHOLD
-            or (chained and eos_prob >= CHAINED_EOS_STOP_THRESHOLD)
-            or (chained and top1_prob < 0.12 and eos_prob >= 0.15)
-        )
-        if should_stop:
-            mode_tag = f"TURN-COMPLETE(eos={int(eos_prob * 100)}%)"
-            total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            log_event(
-                "INFER/BRANCH",
-                "turn complete (natural stop)",
-                req=request_id,
-                mode=mode_tag,
-                eos_prob=round(eos_prob, 2),
-                total_ms=total_ms,
-            )
-            return BranchGenerationResult(
-                request_id=request_id,
-                mode=mode_tag,
-                branches=[],
-                topk_ms=topk_ms,
-                decode_ms=0.0,
-                total_ms=total_ms,
-                max_overlap=0.0,
-                turn_complete=True,
-            )
-
-        t_decode0 = time.perf_counter()
-        cleaned_branches: list[str] = []
-        ending_map: dict[str, tuple[bool, str]] = {}
-        allow_ending = chained or spoken_words >= 15
-        mode_tag = "DIVERGENT"
-
-        if top1_prob >= FACT_LOCK_THRESHOLD:
-            # PARALLEL FACT-LOCKING: launch slot 0 (temp=0.15) and slot 1 (temp=0.40) concurrently
-            mode_tag = f"FACT-LOCKED(p1={int(top1_prob * 100)}%)"
-            coros = [
-                self._stream_completion(
-                    prompt=prompt + top1_tok,
-                    slot_id=0,
-                    temperature=0.15,
-                    prefix_text=top1_tok,
-                    request_id=request_id,
-                    branch_idx=0,
-                    on_partial=on_partial,
-                )
-            ]
-            if self._num_slots >= 2:
-                coros.append(
-                    self._stream_completion(
-                        prompt=prompt + top1_tok,
-                        slot_id=1,
-                        temperature=0.40,
-                        prefix_text=top1_tok,
-                        request_id=request_id,
-                        branch_idx=1,
-                        on_partial=on_partial,
-                    )
-                )
-            raw_results = await asyncio.gather(*coros)
-            for idx, res in enumerate(raw_results):
-                raw_full = top1_tok + res["raw_text"]
-                phrase = clean_cut_branch(raw_full, res["hit_limit"])
-                if not phrase:
-                    continue
-                ending_map[phrase.lower()] = _detect_terminal_ending(
-                    raw_full,
-                    stopped_eos=bool(res.get("stopped_eos")),
-                    ended_sentence=bool(res.get("ended_sentence")),
-                    allow_ending=allow_ending,
-                )
-                if not cleaned_branches:
-                    cleaned_branches.append(phrase)
-                elif (
-                    phrase.lower() != cleaned_branches[0].lower()
-                    and not has_word_repeat_bug(phrase)
-                ):
-                    cleaned_branches.append(phrase)
-        else:
-            # DIVERGENT MODE with adaptive Confidence Floor (1..3 parallel slots)
-            # When top1_prob < 0.15 (open-ended high-entropy turn), switch to relative floor
-            # + conservative temperatures (0.15/0.22/0.28) to stay grounded without returning 0 branches.
-            low_prob_mode = top1_prob < LOW_PROB_TRIGGER
-            if low_prob_mode:
-                mode_tag = f"DIVERGENT-LOWP(p1={int(top1_prob * 100)}%)"
-                abs_floor = LOW_PROB_FLOOR_ABS
-                rel_floor = LOW_PROB_FLOOR_REL
-                temps = (0.15, 0.22, 0.28)
-            else:
-                abs_floor = CONFIDENCE_FLOOR_ABS
-                rel_floor = CONFIDENCE_FLOOR_REL
-                temps = (0.20, 0.30, 0.35)
-
-            qualified: list[tuple[str, float]] = [starters_with_probs[0]]
-            for tok, prob in starters_with_probs[1:]:
-                if prob >= abs_floor and prob >= (top1_prob * rel_floor):
-                    qualified.append((tok, prob))
-
-            active = qualified[: min(3, self._num_slots)]
-            raw_results = await asyncio.gather(
-                *(
-                    self._stream_completion(
-                        prompt=prompt + active[idx][0],
-                        slot_id=idx,
-                        temperature=temps[idx],
-                        prefix_text=active[idx][0],
-                        request_id=request_id,
-                        branch_idx=idx,
-                        on_partial=on_partial,
-                    )
-                    for idx in range(len(active))
-                )
-            )
-            for idx, res in enumerate(raw_results):
-                raw_full = active[idx][0] + res["raw_text"]
-                phrase = clean_cut_branch(raw_full, res["hit_limit"])
-                if phrase:
-                    ending_map[phrase.lower()] = _detect_terminal_ending(
-                    raw_full,
-                    stopped_eos=bool(res.get("stopped_eos")),
-                    ended_sentence=bool(res.get("ended_sentence")),
-                    allow_ending=allow_ending,
-                )
-                    cleaned_branches.append(phrase)
-
-            # Pairwise overlap (>65%) or repeat-bug replacement using qualified #4/#5;
-            # if no distinct replacement exists, DROP the duplicate branch instead of keeping overlap=1.00 twins!
-            extra_idx = len(active)
-            for i in range(1, len(cleaned_branches)):
-                cand = cleaned_branches[i]
-                if not cand:
-                    continue
-                need_replace = has_word_repeat_bug(cand)
-                if not need_replace:
-                    si = content_word_set(cand)
-                    for j in range(i):
-                        if not cleaned_branches[j]:
-                            continue
-                        sj = content_word_set(cleaned_branches[j])
-                        if si and sj and (len(si & sj) / min(len(si), len(sj))) > 0.65:
-                            need_replace = True
-                            break
-                if not need_replace:
-                    continue
-
-                replaced = False
-                while extra_idx < len(qualified):
-                    alt_tok = qualified[extra_idx][0]
-                    extra_idx += 1
-                    alt_res = await self._stream_completion(
-                        prompt=prompt + alt_tok,
-                        slot_id=min(i, self._num_slots - 1),
-                        temperature=0.35,
-                        prefix_text=alt_tok,
-                        request_id=request_id,
-                        branch_idx=i,
-                        on_partial=on_partial,
-                    )
-                    alt_raw = alt_tok + alt_res["raw_text"]
-                    alt_phrase = clean_cut_branch(alt_raw, alt_res["hit_limit"])
-                    if not alt_phrase or has_word_repeat_bug(alt_phrase):
-                        continue
-                    ending_map[alt_phrase.lower()] = _detect_terminal_ending(
-                        alt_raw,
-                        stopped_eos=bool(alt_res.get("stopped_eos")),
-                        ended_sentence=bool(alt_res.get("ended_sentence")),
-                        allow_ending=allow_ending,
-                    )
-                    sa = content_word_set(alt_phrase)
-                    dup_alt = any(
-                        cleaned_branches[j]
-                        and sa
-                        and (sj := content_word_set(cleaned_branches[j]))
-                        and (len(sa & sj) / min(len(sa), len(sj))) > 0.65
-                        for j in range(i)
-                    )
-                    if not dup_alt:
-                        cleaned_branches[i] = alt_phrase
-                        replaced = True
-                        break
-                if not replaced:
-                    cleaned_branches[i] = ""
-
-            cleaned_branches = [b for b in cleaned_branches if b]
-
-        cleaned_branches = dedup_article_stripped(cleaned_branches)
-        decode_ms = round((time.perf_counter() - t_decode0) * 1000.0, 2)
-        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
-        allow_single = mode_tag.startswith("FACT-LOCKED")
-        options: list[BranchOption] = []
-        for phrase in cleaned_branches:
-            ok_sp, sp_reason = is_speakable(phrase, allow_single_fact=allow_single)
-            if not ok_sp:
-                continue
-            is_end, punct = ending_map.get(phrase.lower(), (False, ""))
-            display_en = _format_display_branch(phrase, is_end, punct)
-            options.append(
-                BranchOption(
-                    id=len(options) + 1,
-                    en=display_en,
-                    gloss=self._gloss.lookup(phrase),
-                    speakable=ok_sp,
-                    speak_reason=sp_reason,
-                    is_ending=is_end,
-                )
-            )
-
-        # Grounded Free-Decode Fallback: if every starter branch was filtered out, run 1 conservative
-        # low-temp (0.15) unconstrained continuation anchored strictly to current prompt & context.
-        if not options:
-            fb_res = await self._stream_completion(
-                prompt=prompt,
-                slot_id=0,
-                temperature=0.15,
-                prefix_text="",
-                request_id=request_id,
-                branch_idx=0,
-                on_partial=on_partial,
-            )
-            fb_phrase = clean_cut_branch(fb_res["raw_text"], fb_res["hit_limit"])
-            ok_fb, _ = is_speakable(fb_phrase, allow_single_fact=False) if fb_phrase else (False, "empty")
-            if fb_phrase and ok_fb and not contains_cjk(fb_phrase):
-                fb_end, fb_punct = _detect_terminal_ending(
-                    fb_res["raw_text"],
-                    stopped_eos=bool(fb_res.get("stopped_eos")),
-                    ended_sentence=bool(fb_res.get("ended_sentence")),
-                    allow_ending=allow_ending,
-                )
-                fb_display = _format_display_branch(fb_phrase, fb_end, fb_punct)
-                mode_tag = f"{mode_tag}+FALLBACK"
-                options.append(
-                    BranchOption(
-                        id=1,
-                        en=fb_display,
-                        gloss=self._gloss.lookup(fb_phrase),
-                        speakable=True,
-                        speak_reason="grounded_fallback",
-                        is_ending=fb_end,
-                    )
-                )
-
-        self._diagnostics.record(
-            "BRANCH_GEN_OK",
-            ttft_ms=topk_ms,
-            decode_ms=decode_ms,
-        )
-        max_ov = pairwise_max_overlap([o.en for o in options])
-        log_event(
-            "INFER/BRANCH",
-            "completed",
-            req=request_id,
-            mode=mode_tag,
-            branches=len(options),
-            topk_ms=topk_ms,
-            decode_ms=decode_ms,
-            total_ms=total_ms,
-            overlap=max_ov,
-        )
-        for opt in options:
-            log_event(
-                "INFER/BRANCH",
-                f"  [{opt.id}] {opt.en}{' [END]' if opt.is_ending else ''}",
-                gloss=opt.gloss or "-",
-            )
-        return BranchGenerationResult(
-            request_id=request_id,
-            mode=mode_tag,
-            branches=options,
-            topk_ms=topk_ms,
-            decode_ms=decode_ms,
-            total_ms=total_ms,
-            max_overlap=max_ov,
-        )
-
-    async def _get_top_starters(
-        self,
-        *,
-        prompt: str,
-        spoken: str,
-        slot_id: int,
-        max_candidates: int,
-        _allow_comma_step: bool = True,
-    ) -> tuple[list[tuple[str, float]], float, float]:
-        client = self._get_client()
-        t0 = time.perf_counter()
-        resp = await client.post(
-            "/completion",
-            json={
-                "prompt": prompt,
-                "n_predict": 1,
-                "n_probs": STARTER_N_PROBS,
-                "temperature": 0.2,
-                "stream": False,
-                "cache_prompt": True,
-                "id_slot": slot_id,
-            },
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        topk_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
-        probs: list[dict[str, Any]] = []
-        comp_probs = data.get("completion_probabilities") or data.get("probs") or []
-        if comp_probs and isinstance(comp_probs, list) and isinstance(comp_probs[0], dict):
-            probs = (
-                comp_probs[0].get("top_logprobs")
-                or comp_probs[0].get("top_probs")
-                or comp_probs[0].get("probs")
-                or []
-            )
-
-        # Discourse-marker comma step: after words like "First", "Second", "However", "Finally",
-        # Qwen2.5-3B often puts 80-97% probability on "," (which is rejected as non-word).
-        # Stepping past "," once (~15ms, KV-cached) unlocks all 3 real word starters cleanly!
-        if _allow_comma_step and probs and spoken.strip() and spoken.strip()[-1].isalnum():
-            first_item = probs[0]
-            first_tok = str(
-                first_item.get("token")
-                or first_item.get("tok_str")
-                or first_item.get("content")
-                or ""
-            )
-            if "prob" in first_item and first_item["prob"] is not None:
-                first_p = float(first_item["prob"])
-            elif "logprob" in first_item and first_item["logprob"] is not None:
-                first_p = math.exp(float(first_item["logprob"]))
-            else:
-                first_p = 0.0
-            if first_tok.strip() == "," and first_p >= 0.35:
-                sub_starters, sub_ms, sub_eos = await self._get_top_starters(
-                    prompt=prompt + ",",
-                    spoken=spoken + ",",
-                    slot_id=slot_id,
-                    max_candidates=max_candidates,
-                    _allow_comma_step=False,
-                )
-                comma_starters = [(f",{st}", prob) for st, prob in sub_starters]
-                return comma_starters, round(topk_ms + sub_ms, 2), sub_eos
-
-        need_neg = needs_explicit_negation(spoken)
-        starters: list[tuple[str, float]] = []
-        seen: set[str] = set()
-        weak_count = 0
-        eos_prob = 0.0
-
-        for item in probs:
-            tok = str(item.get("token") or item.get("tok_str") or item.get("content") or "")
-            if "prob" in item and item["prob"] is not None:
-                p = float(item["prob"])
-            elif "logprob" in item and item["logprob"] is not None:
-                p = math.exp(float(item["logprob"]))
-            else:
-                p = 0.10
-
-            if _is_eos_token(tok):
-                eos_prob += p
-                continue
-
-            if len(starters) >= max_candidates:
-                continue
-
-            # Reject mid-word BPE suffix tokens (no leading space) when `spoken` ends on a word
-            # (e.g. `"I just refactor"` + `"ied"` -> broken `"I just refactor ied"`).
-            if spoken.strip() and spoken.strip()[-1].isalnum() and not tok[:1].isspace():
-                continue
-
-            cleaned = tok.strip()
-            has_digit = any(ch.isdigit() for ch in cleaned)
-            min_len = 1 if has_digit else 2
-            if (
-                len(cleaned) < min_len
-                or contains_cjk(cleaned)
-                or not _VALID_STARTER_RE.fullmatch(cleaned)
-            ):
-                continue
-            norm = cleaned.lower()
-            if norm in seen:
-                continue
-
-            if is_grammar_clash(spoken, norm, p):
-                continue
-            if need_neg and norm not in NEGATION_STARTERS and len(starters) >= 1:
-                continue
-            if norm in WEAK_STARTERS:
-                if weak_count >= 1:
-                    continue
-                weak_count += 1
-
-            seen.add(norm)
-            needs_space = bool(prompt) and not prompt[-1].isspace()
-            formatted_tok = f" {cleaned}" if needs_space else cleaned
-            starters.append((formatted_tok, round(p, 4)))
-
-        if not starters:
-            c0 = str(data.get("content") or "").strip()
-            needs_space = bool(prompt) and not prompt[-1].isspace()
-            prefix_sp = " " if needs_space else ""
-            if len(c0) >= 2 and not contains_cjk(c0):
-                starters.append((f"{prefix_sp}{c0}", 0.50))
-            else:
-                starters.append((f"{prefix_sp}confirm", 0.10))
-
-        return starters, topk_ms, min(1.0, round(eos_prob, 4))
 
     async def _stream_completion(
         self,
