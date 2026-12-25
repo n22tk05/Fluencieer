@@ -40,7 +40,7 @@ async def test_intent_branching_uses_distinct_rag_slots_and_zero_topk_probe() ->
         "### #4 [open] perf(phase-6): run 60-minute soak test | updated 2026-12-19 (yesterday)\n"
         "- Verify 60-minute continuous run with GPU VRAM under 2.4 GB and Google Meet 720p."
     )
-    ctx.set_meeting_notes(notes)
+    ctx.ingest_document(notes)
     slot_prompts = ctx.build_intent_branch_prompts(
         "Now let me tell you about Fluencieer", num_slots=3
     )

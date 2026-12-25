@@ -106,5 +106,25 @@ def test_clean_complete_sentence_keeps_first_sentence_and_strips_noise() -> None
     )
 
 
+def test_clean_complete_sentence_two_sentence_thought_and_cutoff_fallback() -> None:
+    two_sent = "We run Qwen2.5 locally on RTX 3050. It keeps P50 latency under 180ms with zero cloud leaks."
+    # Default max_sentences=1 splits cleanly after RTX 3050.
+    assert (
+        clean_complete_sentence(two_sent, hit_length_limit=False)
+        == "We run Qwen2.5 locally on RTX 3050."
+    )
+    # Step 4 mode (max_words=26, max_sentences=2) preserves both short natural sentences
+    assert (
+        clean_complete_sentence(two_sent, hit_length_limit=False, max_words=26, max_sentences=2)
+        == two_sent
+    )
+    # Cutoff mid-sentence #2 when hitting n_predict limit falls back cleanly to complete sentence #1
+    cutoff = "We tuned PgBouncer pool size to 60. This prevents connection spikes during"
+    assert (
+        clean_complete_sentence(cutoff, hit_length_limit=True, max_words=26, max_sentences=2)
+        == "We tuned PgBouncer pool size to 60."
+    )
+
+
 if __name__ == "__main__":
     run_file(globals())
