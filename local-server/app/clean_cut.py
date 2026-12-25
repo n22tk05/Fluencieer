@@ -128,7 +128,7 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool, *, max_words: int = 
         return ""
 
     # Split on hard sentence punctuation, but NEVER split inside decimals/IPs/versions (e.g. 1.1 GB, 1.5B, 127.0.0.1)
-    m_hard = re.search(r"(?<!\d)\.(?!\d)|[;?!]", text)
+    m_hard = re.search(r"\.(?!\d)|[;?!]", text)
     if m_hard:
         before = text[: m_hard.start()].strip()
         if len(before.split()) >= 2:
@@ -180,8 +180,14 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool, *, max_words: int = 
     return strip_unmatched_parens(result)
 
 
-def clean_complete_sentence(raw_text: str, hit_length_limit: bool, *, max_words: int = 18) -> str:
-    """Clean a standalone complete spoken cue sentence (8-18 words, clean punctuation, no leaks)."""
+def clean_complete_sentence(
+    raw_text: str,
+    hit_length_limit: bool,
+    *,
+    max_words: int = 18,
+    max_sentences: int = 1,
+) -> str:
+    """Clean standalone complete spoken cue sentence(s) (clean punctuation, no leaks)."""
     text = raw_text.strip()
     if not text:
         return ""
@@ -205,12 +211,41 @@ def clean_complete_sentence(raw_text: str, hit_length_limit: bool, *, max_words:
     if not text:
         return ""
 
-    # Keep strictly the first complete sentence (protecting decimals like 1.5B, 127.0.0.1)
-    m_end = re.search(r"(?<!\d)\.(?!\d)|[?!]", text)
-    if m_end:
-        first_sent = text[: m_end.end()].strip()
-        if len(first_sent.split()) >= 3:
-            text = first_sent
+    # Keep up to `max_sentences` complete sentences (protecting decimals like 1.5B, 127.0.0.1,
+    # while allowing sentences ending in numbers like "RTX 3050." or "Phase 6.")
+    sent_limit = max(1, int(max_sentences))
+    valid_ends: list[int] = []
+    prev_end = 0
+    for m_end in re.finditer(r"\.(?!\d)|[?!]", text):
+        candidate = text[: m_end.end()].strip()
+        seg = text[prev_end : m_end.end()].strip()
+        if len(candidate.split()) >= 3 and len(seg.split()) >= 2:
+            valid_ends.append(m_end.end())
+            prev_end = m_end.end()
+            if len(valid_ends) >= sent_limit:
+                break
+    if len(valid_ends) >= sent_limit:
+        chosen_end = valid_ends[sent_limit - 1]
+        if sent_limit > 1 and len(text[:chosen_end].strip().split()) > max_words:
+            fitting = [end for end in valid_ends if len(text[:end].strip().split()) <= max_words]
+            if fitting:
+                chosen_end = fitting[-1]
+        text = text[:chosen_end].strip()
+    elif valid_ends:
+        trailing = text[valid_ends[-1] :].strip()
+        trailing_words = trailing.split()
+        trailing_dangling = bool(trailing_words) and (
+            trailing_words[-1].strip(".,!?").lower() in DANGLING_ENDINGS
+            or trailing_words[-1].strip(".,!?").lower().endswith(("'s", "\u2019s"))
+            or _is_truncated_acronym_tail(trailing_words[-1])
+        )
+        if (
+            hit_length_limit
+            or len(text.split()) > max_words
+            or (trailing and not text.endswith((".", "!", "?")) and (len(trailing_words) < 3 or trailing_dangling))
+        ):
+            if not text.endswith((".", "!", "?")) or len(text.split()) > max_words:
+                text = text[: valid_ends[-1]].strip()
 
     has_punct = text.endswith((".", "!", "?"))
     punct = text[-1] if has_punct else ""
@@ -238,6 +273,8 @@ def clean_complete_sentence(raw_text: str, hit_length_limit: bool, *, max_words:
     cleaned = strip_unmatched_parens(" ".join(words).rstrip(",;:-").strip())
     if len(cleaned.split()) < 3:
         return ""
+    if cleaned.endswith((".", "!", "?")):
+        return cleaned
     return f"{cleaned}{punct or '.'}"
 
 

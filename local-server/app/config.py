@@ -159,9 +159,9 @@ class ServerConfig:
     llama_cache_reuse: int = 256
     llama_cache_ram_mib: int | None = None  # Optional `--cache-ram 0` for RAM benchmark
 
-    # Resource guardrails (Validation Session 1: Windows Host RAM <= 2.4 GB, VRAM <= 1.8 GB)
+    # Resource guardrails (RTX 3050 4GB + qwen2.5-3b-instruct-q4_k_m.gguf: Host RAM <= 2.4 GB, VRAM <= 2.8 GB)
     max_host_ram_mb: float = 2400.0
-    max_vram_mb: float = 1800.0
+    max_vram_mb: float = 2800.0
 
     # Auth & watchdog timing
     pairing_ttl_seconds: float = 300.0
@@ -222,5 +222,5 @@ class ServerConfig:
             manifest_path=get_manifest_path(),
             llama_cache_ram_mib=_parse_optional_int(os.environ.get("FLUENCIEER_LLAMA_CACHE_RAM")),
             max_host_ram_mb=float(os.environ.get("FLUENCIEER_MAX_HOST_RAM_MB", "2400")),
-            max_vram_mb=float(os.environ.get("FLUENCIEER_MAX_VRAM_MB", "1800")),
+            max_vram_mb=float(os.environ.get("FLUENCIEER_MAX_VRAM_MB", "2800")),
         )

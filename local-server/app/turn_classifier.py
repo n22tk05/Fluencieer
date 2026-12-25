@@ -9,7 +9,7 @@ Pure-stdlib, CPU-only, 0 MB VRAM classifier that separates:
   3500ms lingering pause cap, or substantive partner takeover).
 
 Robustness choices:
-- First-order high-pass filter (~80Hz at 16kHz) + dynamic noise-floor RMS tracking
+- Two-stage (2nd-order) ~100Hz high-pass filter (at 16kHz) + dynamic noise-floor RMS tracking
   so laptop fans / desk rumble do not masquerade as speech.
 - Deepgram `filler_words=true` signals are detected here via `has_filler_tail()`
   and stripped via `strip_fillers()` before reaching RAG / LLM prompts.
@@ -396,6 +396,12 @@ class TurnClassifier:
         partner_speaking_ms: float = 0.0,
     ) -> TurnDecision:
         """Advance classifier state with optional mic audio, user transcript, and partner text."""
+        prev_text = self._current_text
+        transcript_has_new_text = (
+            transcript is not None
+            and bool(transcript.strip())
+            and transcript != prev_text
+        )
         if transcript is not None:
             self._current_text = transcript
 
@@ -419,6 +425,25 @@ class TurnClassifier:
                 should_trigger_suggestions=False,
                 should_commit_turn=False,
                 reason="mic_speech_active",
+                signals=signals,
+            )
+
+        # Avoid idle trap and allow same-turn resume when new transcript text arrives
+        # without an active PCM speech tick (e.g. client VAD paused PCM or quiet mic).
+        if transcript_has_new_text or (
+            self._committed_for_turn and transcript is not None and bool(transcript.strip())
+        ):
+            self._last_speech_ms = now_ms
+            self._state = TurnState.SPEAKING
+            self._committed_for_turn = False
+            return TurnDecision(
+                state=TurnState.SPEAKING,
+                silence_ms=0.0,
+                rms=rms,
+                noise_floor_rms=self._meter.noise_floor_rms,
+                should_trigger_suggestions=False,
+                should_commit_turn=False,
+                reason="transcript_speech_active",
                 signals=signals,
             )
 

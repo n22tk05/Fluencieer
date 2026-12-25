@@ -19,6 +19,7 @@ from app.runtime_log import log_event
 
 DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 _SHARED_MODELS: dict[str, Any] = {}
+_SHARED_FAILED: set[str] = set()
 _SHARED_LOCK = threading.Lock()
 
 
@@ -63,7 +64,8 @@ class LocalSemanticEmbedder:
 
     @property
     def available(self) -> bool:
-        if self._failed:
+        if self._failed or self._model_name in _SHARED_FAILED:
+            self._failed = True
             return False
         if self._model is not None:
             return True
@@ -72,14 +74,16 @@ class LocalSemanticEmbedder:
     def _ensure_loaded(self) -> bool:
         if self._model is not None:
             return True
-        if self._failed:
+        if self._failed or self._model_name in _SHARED_FAILED:
+            self._failed = True
             return False
         with _SHARED_LOCK:
             cached = _SHARED_MODELS.get(self._model_name)
             if cached is not None:
                 self._model = cached
                 return True
-            if self._failed:
+            if self._failed or self._model_name in _SHARED_FAILED:
+                self._failed = True
                 return False
             try:
                 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -101,6 +105,7 @@ class LocalSemanticEmbedder:
                 return True
             except Exception as exc:
                 self._failed = True
+                _SHARED_FAILED.add(self._model_name)
                 log_event(
                     "RAG/EMBED",
                     "fastembed unavailable -> falling back to BM25-only",

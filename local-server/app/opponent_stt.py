@@ -84,6 +84,7 @@ class OpponentTranscriptEvent:
     text: str
     is_final: bool
     latency_ms: float
+    speech_ms: float = 0.0
 
 
 OpponentTranscriptCallback = Callable[[OpponentTranscriptEvent], Awaitable[None]]
@@ -295,7 +296,7 @@ class LocalOpponentStt:
             voiced_ms = self._speech_ms
             self._reset_utterance_buf()
             if voiced_ms >= MIN_SPEECH_MS:
-                self._dispatch_decode(audio_copy, is_final=True)
+                self._dispatch_decode(audio_copy, is_final=True, voiced_ms=float(voiced_ms))
             return
 
         # Stream live interim updates every ~0.9s while opponent is speaking (skip if previous interim is still decoding)
@@ -306,21 +307,23 @@ class LocalOpponentStt:
         ):
             self._since_interim_ms = 0
             audio_copy = bytes(self._utterance_buf)
-            self._dispatch_decode(audio_copy, is_final=False)
+            self._dispatch_decode(audio_copy, is_final=False, voiced_ms=float(self._speech_ms))
 
-    def _dispatch_decode(self, pcm_bytes: bytes, *, is_final: bool) -> None:
+    def _dispatch_decode(self, pcm_bytes: bytes, *, is_final: bool, voiced_ms: float = 0.0) -> None:
         if self._model is None:
             return
         if not is_final:
             self._interim_in_flight = True
         task = asyncio.create_task(
-            self._decode_and_emit(pcm_bytes, is_final=is_final),
+            self._decode_and_emit(pcm_bytes, is_final=is_final, voiced_ms=voiced_ms),
             name=f"opp-whisper-{'final' if is_final else 'interim'}",
         )
         self._decode_tasks.add(task)
         task.add_done_callback(self._decode_tasks.discard)
 
-    async def _decode_and_emit(self, pcm_bytes: bytes, *, is_final: bool) -> None:
+    async def _decode_and_emit(
+        self, pcm_bytes: bytes, *, is_final: bool, voiced_ms: float = 0.0
+    ) -> None:
         model = self._model
         if model is None:
             if not is_final:
@@ -359,7 +362,12 @@ class LocalOpponentStt:
         )
         if self._on_transcript is not None:
             await self._on_transcript(
-                OpponentTranscriptEvent(text=text, is_final=is_final, latency_ms=latency_ms)
+                OpponentTranscriptEvent(
+                    text=text,
+                    is_final=is_final,
+                    latency_ms=latency_ms,
+                    speech_ms=float(voiced_ms),
+                )
             )
 
     @staticmethod
@@ -512,7 +520,12 @@ class GeminiOpponentStt:
         # mid-sentence Gemini phrase boundaries never chop 1 sentence into multiple rows!
         if self._on_transcript is not None:
             await self._on_transcript(
-                OpponentTranscriptEvent(text=text, is_final=False, latency_ms=0.0)
+                OpponentTranscriptEvent(
+                    text=text,
+                    is_final=False,
+                    latency_ms=0.0,
+                    speech_ms=float(self._speech_ms),
+                )
             )
 
     async def push_pcm(self, pcm_bytes: bytes) -> None:
@@ -580,7 +593,12 @@ class GeminiOpponentStt:
                         text=final_text,
                     )
                     await self._on_transcript(
-                        OpponentTranscriptEvent(text=final_text, is_final=True, latency_ms=0.0)
+                        OpponentTranscriptEvent(
+                            text=final_text,
+                            is_final=True,
+                            latency_ms=0.0,
+                            speech_ms=float(voiced_ms),
+                        )
                     )
 
     def suppress_current_utterance(self) -> None:
@@ -596,7 +614,12 @@ class GeminiOpponentStt:
         if pending and voiced_ms >= MIN_SPEECH_MS and self._on_transcript is not None:
             asyncio.create_task(
                 self._on_transcript(
-                    OpponentTranscriptEvent(text=pending, is_final=True, latency_ms=0.0)
+                    OpponentTranscriptEvent(
+                        text=pending,
+                        is_final=True,
+                        latency_ms=0.0,
+                        speech_ms=float(voiced_ms),
+                    )
                 ),
                 name="opp-gemini-commit-on-user-speech",
             )

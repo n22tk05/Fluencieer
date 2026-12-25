@@ -43,6 +43,9 @@ KEYRING_SERVICE = "fluencieer"
 DEEPGRAM_KEYRING_ACCOUNT = "deepgram_api_key"
 KEEPALIVE_INTERVAL_S = 5.0
 MAX_DEEPGRAM_KEYTERMS = 25
+_NOISY_SHORT_KEYTERMS: frozenset[str] = frozenset(
+    {"mb", "gb", "kb", "ms", "hz", "ui", "id", "ok", "pr"}
+)
 
 DeepgramWsConnector = Callable[[str, str], Awaitable[Any]]
 
@@ -60,6 +63,25 @@ def resolve_deepgram_api_key() -> str | None:
 
     env_key = os.environ.get("DEEPGRAM_API_KEY", "").strip()
     return env_key if env_key else None
+
+
+def _filter_deepgram_keyterms(vocabulary: list[str] | None) -> list[str]:
+    if not vocabulary:
+        return []
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for raw in vocabulary:
+        term = re.sub(r"\s+", " ", raw).strip()
+        if not term or len(term) < 2 or len(term) > 48:
+            continue
+        key = term.lower()
+        if key in _NOISY_SHORT_KEYTERMS or key in seen:
+            continue
+        seen.add(key)
+        filtered.append(term)
+        if len(filtered) >= MAX_DEEPGRAM_KEYTERMS:
+            break
+    return filtered
 
 
 def build_deepgram_ws_url(
@@ -80,21 +102,8 @@ def build_deepgram_ws_url(
         ("filler_words", "true"),
         ("endpointing", "300"),
     ]
-    if vocabulary:
-        seen: set[str] = set()
-        added = 0
-        for raw in vocabulary:
-            term = re.sub(r"\s+", " ", raw).strip()
-            if not term or len(term) < 2 or len(term) > 48:
-                continue
-            key = term.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            params.append(("keyterm", term))
-            added += 1
-            if added >= MAX_DEEPGRAM_KEYTERMS:
-                break
+    for term in _filter_deepgram_keyterms(vocabulary):
+        params.append(("keyterm", term))
     return f"{DEEPGRAM_WS_BASE}?{urlencode(params)}"
 
 
@@ -165,7 +174,7 @@ class DeepgramLiveSttProxy:
 
     async def start(self, vocabulary: list[str] | None = None) -> bool:
         if vocabulary is not None:
-            self._vocabulary = list(vocabulary[:MAX_DEEPGRAM_KEYTERMS])
+            self._vocabulary = _filter_deepgram_keyterms(vocabulary)
         self._running = True
         self._pcm_buffer.clear()
         self.reset_turn_snapshot(suppress_until_audio=False)
@@ -252,7 +261,7 @@ class DeepgramLiveSttProxy:
         self._suppress_until_audio = suppress_until_audio
 
     def update_vocabulary(self, vocabulary: list[str]) -> None:
-        cleaned = [t.strip() for t in vocabulary if t and t.strip()][:MAX_DEEPGRAM_KEYTERMS]
+        cleaned = _filter_deepgram_keyterms(vocabulary)
         if cleaned == self._vocabulary:
             return
         self._vocabulary = cleaned
