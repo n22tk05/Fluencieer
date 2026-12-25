@@ -1,13 +1,14 @@
 """Low-latency async 3-slot Intent-Guided Branch Engine (FR-6, FR-7).
 
 Architecture:
-1. Coalesced 3-slot parallel background prefill (`n_predict=0, cache_prompt=True`) with
-   debounce so all 3 KV slots stay warm before pause-trigger fires.
+1. Coalesced 3-slot parallel background prefill (`n_predict=0, cache_prompt=True`) over
+   the unified `shared_head` so all 3 KV slots stay warm before pause-trigger fires.
 2. Persistent `httpx.AsyncClient` keep-alive pool (`max_keepalive_connections=6`).
-3. Parallel intent/RAG cue-card generation (`_run_intent_generation`) with zero serial
-   `n_probs` probing.
-4. Streaming SSE with early partial relay, CJK guard, deduplication, and instant `aclose()`
-   on `request_id` cancellation.
+3. Parallel 3-branch continuity generation (`_run_intent_generation`) targeting 1 complete
+   human spoken thought (1-2 short natural sentences, ~12-22 words, `n_predict=40`) with
+   distinct slot temperatures `(0.20, 0.38, 0.50)` and zero serial `n_probs` probing.
+4. Streaming SSE with early partial relay, CJK guard, spoken-prefix anti-repetition guard
+   (novelty ratio > 0.65 rejection), inter-branch deduplication, and instant `aclose()` on cancel.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import httpx
 
 from app.clean_cut import (
     CLAUSE_BREAK_WORDS,
+    STOP_WORDS,
     _is_near_duplicate,
     _norm_no_articles,
     clean_complete_sentence,
@@ -39,8 +41,41 @@ from app.diagnostics import DiagnosticsBuffer
 from app.gloss_trie import GlossTrie
 from app.runtime_log import log_event
 
-DEFAULT_N_PREDICT = 28
+DEFAULT_N_PREDICT = 40
+MAX_SPOKEN_WORDS = 26
+MAX_SPOKEN_SENTENCES = 2
+SLOT_TEMPERATURES: tuple[float, ...] = (0.20, 0.38, 0.50)
+SPOKEN_OVERLAP_REJECT_THRESHOLD = 0.65
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
+
+_NORM_CONTENT_RE = re.compile(r"[a-z0-9]+")
+_COMPLETED_SENTENCE_BREAK_RE = re.compile(r"(?:\.(?!\d)|[?!])(?:\s+|$)")
+
+
+def _normalized_content_words(text: str) -> set[str]:
+    """Extract hyphen-split lowercase content words (len >= 3, excluding stop words)."""
+    return {
+        w
+        for w in _NORM_CONTENT_RE.findall((text or "").lower())
+        if len(w) >= 3 and w not in STOP_WORDS
+    }
+
+
+def _exceeds_spoken_repetition(candidate: str, reference: str) -> bool:
+    """Return True if >65% of candidate's content words merely echo `reference`.
+
+    Uses `len(branch_cw & ref_cw) / len(branch_cw)` (branch novelty ratio) rather than
+    `min(len(ref), len(branch))` so rich 18-word continuations echoing a 3-word prefix
+    are preserved while parrot-echo branches are rejected.
+    """
+    if not candidate or not reference:
+        return False
+    branch_cw = _normalized_content_words(candidate)
+    ref_cw = _normalized_content_words(reference)
+    if len(branch_cw) < 2 or not ref_cw:
+        return False
+    overlap_ratio = len(branch_cw & ref_cw) / len(branch_cw)
+    return overlap_ratio > SPOKEN_OVERLAP_REJECT_THRESHOLD
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +132,7 @@ PartialBranchCallback = Callable[[str, int, str], Awaitable[None]]
 
 
 class BranchEngine:
-    """Async 3-slot parallel branching engine with 5-layer quality guard and instant cancel."""
+    """Async 3-slot parallel branching engine with quality/novelty guards and instant cancel."""
 
     def __init__(
         self,
@@ -212,7 +247,7 @@ class BranchEngine:
         *,
         max_tokens: int = 180,
     ) -> str | None:
-        """One-time PREP summarization via local Qwen2.5 1.5B (0 bytes leave 127.0.0.1).
+        """One-time PREP summarization via local Qwen2.5-3B (0 bytes leave 127.0.0.1).
 
         Produces a factual summary explaining mechanisms/decisions/numbers instead of bare
         section titles. Returns None on error/timeout so caller falls back to TF-IDF extractor.
@@ -269,23 +304,24 @@ class BranchEngine:
         request_id: str,
         prompt: str,
         spoken_prefix: str = "",
+        last_user_turn: str = "",
         chained: bool = False,
         slot_prompts: list[SlotPrompt] | None = None,
         on_partial: PartialBranchCallback | None = None,
     ) -> BranchGenerationResult:
-        """Run parallel branch generation (Content-Guided Intent Branching when `slot_prompts` is set)."""
-        # Cancel any prior in-flight generation or background prefill immediately
+        """Run parallel 3-branch continuity generation over shared KV-cache slots."""
+        _ = chained  # Retained for backward-compatible signature; standalone cue cards do not chain
         await self.cancel_active()
 
         effective_slots = slot_prompts or [
-            SlotPrompt(prompt=prompt, intent_label="Ý chính", from_rag=False)
+            SlotPrompt(prompt=prompt, intent_label="Tiếp ý", from_rag=False)
         ]
         task = asyncio.create_task(
             self._run_intent_generation(
                 request_id=request_id,
                 slot_prompts=effective_slots,
                 spoken_prefix=spoken_prefix,
-                chained=chained,
+                last_user_turn=last_user_turn,
                 on_partial=on_partial,
             ),
             name=f"branch-gen-{request_id}",
@@ -316,24 +352,23 @@ class BranchEngine:
         request_id: str,
         slot_prompts: list[SlotPrompt],
         spoken_prefix: str,
-        chained: bool = False,
+        last_user_turn: str = "",
         on_partial: PartialBranchCallback | None,
     ) -> BranchGenerationResult:
-        """Content-Guided Intent Branching: 1..3 parallel GPU slots, each steered by a distinct
-        relevant RAG chunk (if available) or speaking intent (Ý chính / Chi tiết / Bước tiếp).
-        Zero serial 1-token top-k probe; shares 100% Pinned Prefix + Dialogue KV-cache across slots.
+        """3-Branch Continuity over a single shared 1-hop Subgraph (`Tiếp ý` / `Mở rộng` / `Bước tiếp`).
+
+        Zero serial 1-token top-k probe; shares 95%+ KV-cache across slots with distinct slot
+        temperatures `(0.20, 0.38, 0.50)` and anti-repetition filtering against `spoken_prefix`
+        and `last_user_turn`.
         """
         t0 = time.perf_counter()
         active_slots = slot_prompts[: self._num_slots]
-        temps = (0.20, 0.35, 0.45)
-        spoken_words = len(re.findall(r"[A-Za-z0-9']+", spoken_prefix))
-        allow_ending = chained or spoken_words >= 8
 
         coros = [
             self._stream_completion(
                 prompt=sp.prompt,
                 slot_id=idx,
-                temperature=temps[min(idx, len(temps) - 1)],
+                temperature=SLOT_TEMPERATURES[min(idx, len(SLOT_TEMPERATURES) - 1)],
                 prefix_text="",
                 request_id=request_id,
                 branch_idx=idx,
@@ -353,11 +388,22 @@ class BranchEngine:
         for idx, res in enumerate(raw_results):
             sp = active_slots[idx]
             raw_text = str(res.get("raw_text") or "")
-            sentence = clean_complete_sentence(raw_text, bool(res.get("hit_limit")), max_words=18)
+            sentence = clean_complete_sentence(
+                raw_text,
+                bool(res.get("hit_limit")),
+                max_words=MAX_SPOKEN_WORDS,
+                max_sentences=MAX_SPOKEN_SENTENCES,
+            )
             if not sentence or contains_cjk(sentence):
                 continue
             ok_sp, sp_reason = is_speakable(sentence, allow_single_fact=False)
             if not ok_sp:
+                continue
+
+            # Anti-repetition guard: reject branches merely echoing spoken_prefix or latest Me turn
+            if _exceeds_spoken_repetition(sentence, spoken_prefix) or _exceeds_spoken_repetition(
+                sentence, last_user_turn
+            ):
                 continue
 
             norm_p = _norm_no_articles(sentence)
@@ -479,12 +525,19 @@ class BranchEngine:
                         last_partial_words = len(words)
                         await on_partial(request_id, branch_idx + 1, acc)
 
-                    # Never early-stop on decimal dots (e.g. "around 1." before "1 GB VRAM")
-                    if len(words) >= 3 and re.search(r"(?<!\d)\.\s*$|[;?!]\s*$", acc):
-                        early_stopped = True
-                        if re.search(r"(?<!\d)\.\s*$|[?!]\s*$", acc):
+                    # Allow 1-2 short natural sentences (~12-22 words) before early-stopping:
+                    # stop on sentence #2 completion, or once sentence #1 reaches >= 12 words,
+                    # while avoiding early stop on trailing decimal dots like "around 1.".
+                    if re.search(r"(?<!\d)\.\s*$|[?!]\s*$", acc):
+                        completed_sents = len(_COMPLETED_SENTENCE_BREAK_RE.findall(acc))
+                        if completed_sents >= MAX_SPOKEN_SENTENCES or len(words) >= 12:
+                            early_stopped = True
                             ended_sentence = True
+                            break
+                    elif len(words) >= 12 and re.search(r";\s*$", acc):
+                        early_stopped = True
                         break
+
                     if stop_on_clause_words and len(words) >= 5:
                         last_w = words[-1].strip(".,!?").lower()
                         if last_w in CLAUSE_BREAK_WORDS:

@@ -1,17 +1,22 @@
-"""Pinned Prefix + Sliding Window prompt manager with zero-fill teardown (FR-6, FR-9, FR-15).
+"""Pinned Prefix + Sliding Window prompt manager with GraphRAG & zero-fill teardown (FR-6, FR-9, FR-15).
 
-Layout optimized for llama.cpp KV-cache reuse:
-1. Pinned Prefix (<= 512 tokens total):
-   - System instructions (<= 100 tokens)
-   - Meeting summary / background notes (<= 200 tokens)
-   - Domain vocabulary (50-80 terms, <= 200 tokens) placed LAST in Pinned Prefix so live
-     `vocab.update` edits preserve the KV cache of system + summary.
-2. Sliding Window (1500-2048 tokens):
-   - Turn history (`Opponent:` / `Me:`)
-   - Block-evicts oldest ~512 tokens ONLY during turn-end cool-down (`evict_if_needed()`),
-     never mid-utterance, to prevent KV thrashing.
-3. Zero-retention teardown (`wipe()`):
-   - Overwrites mutable `bytearray` buffers with `0x00` and clears all lists/strings in < 1ms.
+Layout optimized for llama.cpp KV-cache reuse (`qwen2.5-3b-instruct-q4_k_m`, `-c 6144 -np 3` -> 2048 tok/slot):
+1. Pinned Prefix (<= 512 tokens total — immutable during session):
+   - System instructions (<= 128 tokens)
+   - Day-granularity Today anchor
+   - Meeting summary / background notes (<= 196 tokens)
+   - Core Key Terms (<= 15 from KnowledgeGraph or <= 80 manual terms, <= 160 tokens) placed LAST
+2. Two-Tier Dialogue Memory:
+   - Earlier Conversation Digest (<= 240 tokens, swapped atomically at TURN_END or idle Partner boundary)
+   - Recent Verbatim Turns (`window_soft=750`, `window_hard=900`, `evict_block=256`, 8 recent turns)
+3. Unified `shared_head` (95%+ KV-cache hit across all 3 GPU slots):
+   - Pinned Prefix + Running Digest + Recent Verbatim Turns + SINGLE Active 1-hop Subgraph (<= 220 tokens)
+     + filler-stripped `Me (speaking now)`
+   - Per-slot role suffix (~25-30 tokens) is the ONLY difference across Slot 0 (`Tiếp ý`),
+     Slot 1 (`Mở rộng`), and Slot 2 (`Bước tiếp`).
+4. Zero-retention teardown (`wipe()`):
+   - Overwrites mutable `bytearray` buffers with `0x00`, zero-fills embedding matrices, wipes
+     `KnowledgeGraph` / `GraphRetriever` / `LocalDocumentRetriever`, and bumps `_session_epoch`.
 """
 
 from __future__ import annotations
@@ -23,23 +28,33 @@ from dataclasses import dataclass
 from datetime import date
 
 from app.doc_retriever import LocalDocumentRetriever, RetrievedChunk
+from app.graph_retriever import GraphRetriever, RetrievedSubgraph
+from app.knowledge_graph import KnowledgeGraph
+from app.turn_classifier import strip_fillers
+
+# Step 2B two-tier memory constants: keep 8 recent verbatim turns in KV-cache,
+# compress batches of 4 older turns into Running Digest in the background.
+RECENT_VERBATIM_TURNS = 8
+DIGEST_BATCH_TURNS = 4
+MAX_DIGEST_TOKENS = 240
+MAX_SUBGRAPH_TOKENS = 220
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an English speaking coach in a live technical meeting. "
-    "Output ONE short, complete, natural spoken English sentence (8-15 words) that Me can say next. "
-    "Use simple everyday English grounded in Relevant Document Context — never copy raw commit tags, "
-    "em-dashes, underscores, markdown, or speaker labels, and never repeat what Me just said. "
-    "Write a declarative statement unless clearly asking a question, and end cleanly with a period."
+    "Output ONE complete, natural human spoken thought (1-2 short sentences, ~12-22 words) "
+    "with a concrete detail, reason, or impact grounded in Active Knowledge Context. "
+    "Use everyday spoken English — never write AI slide slogans, raw commit tags, "
+    "em-dashes, underscores, markdown, speaker labels, or repeat what Me just said."
 )
 
 CASUAL_SYSTEM_PROMPT = (
     "You are an English speaking coach in a live conversation. "
-    "Output ONE short, complete, natural spoken English sentence (8-15 words) that Me can say next. "
-    "Keep phrasing concise and natural, never repeat what Me just said, "
-    "and never output speaker labels, markdown, or meta-phrases."
+    "Output ONE complete, natural human spoken thought (1-2 short sentences, ~12-22 words) "
+    "that Me can say next with a concrete reason or detail. "
+    "Never repeat what Me just said, and never output speaker labels, markdown, or meta-phrases."
 )
 
-# Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 4 chars)
+# Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 3.8 chars)
 _TOKEN_RATIO_CHARS = 3.8
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])")
 _NORM_SENT_RE = re.compile(r"[a-z0-9]+")
@@ -88,7 +103,7 @@ def split_completed_sentences(text: str) -> tuple[list[str], str]:
     """Split a multi-sentence user monologue into `(completed_sentences, latest_active_clause)`.
 
     Completed earlier sentences are promoted into the Sliding Window (`Me: ...`) so only the
-    latest unfinished clause remains as `spoken_prefix` for completion & Voice-Lock.
+    latest unfinished clause remains as `spoken_prefix`.
     """
     cleaned = re.sub(r"\s+", " ", text).strip()
     if not cleaned:
@@ -127,6 +142,33 @@ def truncate_to_tokens(text: str, max_tokens: int) -> str:
     return trimmed
 
 
+def _truncate_multiline_to_tokens(text: str, max_tokens: int) -> str:
+    """Trim bullet-list text line-by-line within `max_tokens`, preserving `\\n` boundaries."""
+    if not text or max_tokens <= 0:
+        return ""
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    kept: list[str] = []
+    for line in lines:
+        candidate = "\n".join([*kept, line]) if kept else line
+        if estimate_tokens(candidate) <= max_tokens:
+            kept.append(line)
+            continue
+        if not kept:
+            trimmed_first = truncate_to_tokens(line, max_tokens)
+            if trimmed_first:
+                kept.append(trimmed_first)
+        else:
+            remaining = max_tokens - estimate_tokens("\n".join(kept)) - 2
+            if remaining >= 8:
+                partial = truncate_to_tokens(line, remaining)
+                if partial:
+                    kept.append(partial)
+        break
+    return "\n".join(kept)
+
+
 @dataclass(slots=True)
 class DialogueTurn:
     role: str  # "opponent" | "user"
@@ -146,7 +188,7 @@ class DialogueTurn:
 
 @dataclass(frozen=True, slots=True)
 class SlotPrompt:
-    """Per-slot completion prompt sharing the KV-cache prefix with distinct content/intent steering."""
+    """Per-slot prompt sharing the unified `shared_head` KV-cache with distinct role steering."""
 
     prompt: str
     intent_label: str
@@ -155,18 +197,18 @@ class SlotPrompt:
 
 
 class ContextManager:
-    """Manages Pinned Prefix (<=512 tokens) + Sliding Window (1500-2048 tokens) for Qwen2.5."""
+    """Manages Pinned Prefix (<=512 tok), 2-tier Dialogue Memory, and GraphRAG `shared_head` for Qwen2.5-3B."""
 
     def __init__(
         self,
         *,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-        max_system_tokens: int = 96,
+        max_system_tokens: int = 128,
         max_summary_tokens: int = 196,
-        max_vocab_tokens: int = 196,
-        window_soft_limit: int = 1150,
-        window_hard_limit: int = 1400,
-        evict_block_tokens: int = 384,
+        max_vocab_tokens: int = 160,
+        window_soft_limit: int = 750,
+        window_hard_limit: int = 900,
+        evict_block_tokens: int = 256,
         today_provider: Callable[[], date] | None = None,
     ) -> None:
         self._max_system = max_system_tokens
@@ -183,18 +225,30 @@ class ContextManager:
         self._vocab_terms: list[str] = []
         self._vocab_buf = bytearray()
         self._turns: list[DialogueTurn] = []
+        self._full_transcript: list[DialogueTurn] = []
+        self._active_digest_buf = bytearray()
+        self._pending_digest_buf = bytearray()
+        self._pending_digest_until_idx: int = 0
+        self._compressed_turn_count: int = 0
         self._active_user_buf = bytearray()
         self._promoted_sentence_keys: set[str] = set()
         self._retriever = LocalDocumentRetriever(today_provider=self._today_provider)
+        self._graph_retriever = GraphRetriever(embedder=self._retriever._embedder)
+        self._last_seed_node_id: str = ""
         self._cached_excerpt_turn: str = ""
         self._cached_excerpt: str = ""
         self._cached_chunks_key: str = ""
         self._cached_chunks: list[RetrievedChunk] = []
         self._version: int = 0
+        self._session_epoch: int = 0
 
     @property
     def version(self) -> int:
         return self._version
+
+    @property
+    def session_epoch(self) -> int:
+        return self._session_epoch
 
     @property
     def vocab_terms(self) -> list[str]:
@@ -204,6 +258,109 @@ class ContextManager:
     def window_tokens(self) -> int:
         return sum(t.token_count for t in self._turns)
 
+    @property
+    def full_transcript_count(self) -> int:
+        return len(self._full_transcript)
+
+    @property
+    def active_user_utterance(self) -> str:
+        return self._active_user_buf.decode("utf-8", errors="replace").strip()
+
+    @property
+    def active_digest(self) -> str:
+        return self._active_digest_buf.decode("utf-8", errors="replace").strip()
+
+    @property
+    def has_pending_digest(self) -> bool:
+        return bool(self._pending_digest_buf) and self._pending_digest_until_idx > self._compressed_turn_count
+
+    @property
+    def has_knowledge_graph(self) -> bool:
+        return self._graph_retriever.has_graph
+
+    @property
+    def graph_node_count(self) -> int:
+        return self._graph_retriever.node_count
+
+    def set_knowledge_graph(self, graph: KnowledgeGraph) -> int:
+        """Ingest a pre-meeting `KnowledgeGraph` into `GraphRetriever` and update core Key Terms."""
+        count = self._graph_retriever.ingest(graph)
+        self._last_seed_node_id = ""
+        if count > 0:
+            core_terms = graph.select_core_terms(15)
+            if core_terms:
+                self.set_vocab(core_terms)
+        self._version += 1
+        return count
+
+    def mark_spoken_covered(self, text: str, *, is_turn_end: bool = False) -> list[str]:
+        """Mark spoken facts as covered in `GraphRetriever` (`< 2ms`); bumps `mention_count` at `TURN_END`."""
+        if not self._graph_retriever.has_graph:
+            return []
+        return self._graph_retriever.mark_covered(text, is_turn_end=is_turn_end)
+
+    def get_digest_batch(self) -> tuple[str, list[tuple[str, str]], int] | None:
+        """Return `(active_digest, oldest_batch_turns, end_full_idx)` when a background compression is due."""
+        if self.has_pending_digest:
+            return None
+        excess = len(self._turns) - RECENT_VERBATIM_TURNS
+        if excess < DIGEST_BATCH_TURNS:
+            return None
+        batch_count = DIGEST_BATCH_TURNS
+        batch = [(t.role, t.text) for t in self._turns[:batch_count]]
+        end_full_idx = self._compressed_turn_count + batch_count
+        return self.active_digest, batch, end_full_idx
+
+    def stage_pending_digest(
+        self,
+        text: str,
+        compressed_until_idx: int,
+        *,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Stage a background-compressed digest safely without disturbing active KV-cache.
+
+        Rejects stale post-wipe/post-reset tasks when `expected_epoch != self._session_epoch` (`FR-15`)
+        and preserves `\\n` bullet formatting within `MAX_DIGEST_TOKENS`.
+        """
+        if expected_epoch is not None and expected_epoch != self._session_epoch:
+            return False
+        if compressed_until_idx <= self._compressed_turn_count:
+            return False
+        trimmed = _truncate_multiline_to_tokens(text, MAX_DIGEST_TOKENS)
+        if not trimmed:
+            return False
+        self._zero_buf(self._pending_digest_buf)
+        self._pending_digest_buf.extend(trimmed.encode("utf-8"))
+        self._pending_digest_until_idx = compressed_until_idx
+        return True
+
+    def apply_pending_digest_if_ready(self) -> bool:
+        """Atomically swap `pending_digest` into `active_digest` and trim compressed turns.
+
+        Call ONLY at a `TURN_END` or idle `Partner` turn boundary to protect llama.cpp KV-cache.
+        """
+        if not self.has_pending_digest:
+            return False
+        drop_count = self._pending_digest_until_idx - self._compressed_turn_count
+        drop_count = min(drop_count, max(0, len(self._turns) - RECENT_VERBATIM_TURNS))
+        if drop_count <= 0:
+            self._zero_buf(self._pending_digest_buf)
+            self._pending_digest_until_idx = 0
+            return False
+
+        self._zero_buf(self._active_digest_buf)
+        self._active_digest_buf.extend(self._pending_digest_buf)
+        self._zero_buf(self._pending_digest_buf)
+
+        for _ in range(drop_count):
+            oldest = self._turns.pop(0)
+            oldest.zero_fill()
+        self._compressed_turn_count += drop_count
+        self._pending_digest_until_idx = 0
+        self._version += 1
+        return True
+
     def latest_opponent_turn(self) -> str:
         """Return the most recent opponent caption stored in the Sliding Window (or '')."""
         for turn in reversed(self._turns):
@@ -211,29 +368,47 @@ class ContextManager:
                 return turn.text
         return ""
 
+    def latest_user_turn(self) -> str:
+        """Return the most recent committed user (`Me:`) turn in the Sliding Window (or '')."""
+        for turn in reversed(self._turns):
+            if turn.role == "user":
+                return turn.text
+        return ""
+
     def clear_dialogue(self) -> None:
-        """Reset conversation turns & active utterance while keeping document summary, chunks & vocab."""
+        """Reset conversation turns, transcript, digest & coverage while keeping notes, graph & vocab."""
+        self._session_epoch += 1
         for turn in self._turns:
             self._zero_buf(turn.text_buf)
         self._turns.clear()
+        for turn in self._full_transcript:
+            self._zero_buf(turn.text_buf)
+        self._full_transcript.clear()
+        self._zero_buf(self._active_digest_buf)
+        self._zero_buf(self._pending_digest_buf)
+        self._pending_digest_until_idx = 0
+        self._compressed_turn_count = 0
         self._zero_buf(self._active_user_buf)
         self._promoted_sentence_keys.clear()
+        self._last_seed_node_id = ""
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
+        self._cached_chunks_key = ""
+        self._cached_chunks.clear()
+        if self._graph_retriever.graph is not None:
+            for node in self._graph_retriever.graph.nodes:
+                node.mention_count = 0
+                for fact in node.facts:
+                    fact.covered = False
         self._version += 1
 
     def ingest_document(self, raw_notes: str) -> int:
-        """Index full meeting notes into Hybrid Semantic+BM25 RAM chunks (< 50ms, FR-15 zero-filled on wipe).
-
-        Unified Architecture (domain-agnostic, all doc sizes):
-        - Pinned Prefix stays compact (<= 512 tokens: system + Today + summary + vocab) for 100% KV-cache hit.
-        - Top 1-2 semantic+temporal chunks (`<= 200 tokens`) are injected at the tail of the user block
-          (after conversation history) so Pinned Prefix & dialogue KV-cache are never invalidated and
-          Qwen2.5 1.5B always has laser focus without Lost-in-the-Middle dilution.
-        """
+        """Index full meeting notes into Hybrid Semantic+BM25 RAM chunks (< 50ms, FR-15 zero-filled on wipe)."""
         count = self._retriever.ingest(raw_notes)
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
+        self._cached_chunks_key = ""
+        self._cached_chunks.clear()
         self._version += 1
         return count
 
@@ -247,7 +422,7 @@ class ContextManager:
         return [{"label": h.label, "snippet": h.snippet} for h in hints]
 
     def set_summary(self, summary: str) -> int:
-        """Set meeting summary (<= 200 tokens); returns estimated token count."""
+        """Set meeting summary (<= 196 tokens); returns estimated token count."""
         self._zero_buf(self._summary_buf)
         trimmed = truncate_to_tokens(summary, self._max_summary)
         self._summary_buf.extend(trimmed.encode("utf-8"))
@@ -255,7 +430,7 @@ class ContextManager:
         return estimate_tokens(trimmed)
 
     def set_vocab(self, terms: list[str]) -> list[str]:
-        """Update domain vocabulary (50-80 terms, <= 200 tokens) at end of Pinned Prefix."""
+        """Update domain vocabulary (<= 80 terms, <= 160 tokens) at end of Pinned Prefix."""
         deduped: list[str] = []
         seen: set[str] = set()
         for raw in terms:
@@ -290,8 +465,7 @@ class ContextManager:
         cleaned = re.sub(r"\s+", " ", text).strip()
         if not cleaned:
             return
-        # If Google Meet CC sends progressive updates of the same ongoing opponent sentence
-        # (e.g. "Okay." -> "Okay not to see you." -> "Okay, so not to see you."), update in-place!
+        # Progressive updates of the same ongoing opponent sentence update in-place
         if self._turns and self._turns[-1].role == "opponent":
             last_turn = self._turns[-1]
             if _is_progressive_revision(last_turn.text, cleaned):
@@ -299,20 +473,63 @@ class ContextManager:
                 last_turn.text_buf.extend(cleaned.encode("utf-8"))
                 last_turn.token_count = estimate_tokens(cleaned) + 4
                 last_turn.ts_monotonic = time.monotonic()
+                if self._full_transcript and self._full_transcript[-1].role == "opponent":
+                    ft = self._full_transcript[-1]
+                    ft.zero_fill()
+                    ft.text_buf.extend(cleaned.encode("utf-8"))
+                    ft.token_count = estimate_tokens(cleaned) + 4
+                    ft.ts_monotonic = time.monotonic()
                 self._version += 1
                 return
+        now = time.monotonic()
+        tok = estimate_tokens(cleaned) + 4
         self._turns.append(
             DialogueTurn(
                 role="opponent",
                 text_buf=bytearray(cleaned.encode("utf-8")),
-                token_count=estimate_tokens(cleaned) + 4,
-                ts_monotonic=time.monotonic(),
+                token_count=tok,
+                ts_monotonic=now,
+            )
+        )
+        self._full_transcript.append(
+            DialogueTurn(
+                role="opponent",
+                text_buf=bytearray(cleaned.encode("utf-8")),
+                token_count=tok,
+                ts_monotonic=now,
             )
         )
         self._version += 1
+        # Safe KV-cache swap boundary when user is idle (listening to Partner)
+        if not self._active_user_buf:
+            self.apply_pending_digest_if_ready()
         # Emergency hard-limit guard against long opponent monologues without turn.end
         if self.window_tokens > self._window_hard_limit:
             self.evict_if_needed()
+
+    def _append_user_turn(self, text: str) -> None:
+        cleaned = strip_fillers(text) or re.sub(r"\s+", " ", text).strip()
+        if not cleaned:
+            return
+        now = time.monotonic()
+        tok = estimate_tokens(cleaned) + 4
+        self._turns.append(
+            DialogueTurn(
+                role="user",
+                text_buf=bytearray(cleaned.encode("utf-8")),
+                token_count=tok,
+                ts_monotonic=now,
+            )
+        )
+        self._full_transcript.append(
+            DialogueTurn(
+                role="user",
+                text_buf=bytearray(cleaned.encode("utf-8")),
+                token_count=tok,
+                ts_monotonic=now,
+            )
+        )
+        self._version += 1
 
     def _promote_completed_sentences(self, sentences: list[str]) -> None:
         """Promote finished earlier sentences from a continuous monologue into Sliding Window."""
@@ -321,20 +538,12 @@ class ContextManager:
             if not key or key in self._promoted_sentence_keys:
                 continue
             self._promoted_sentence_keys.add(key)
-            self._turns.append(
-                DialogueTurn(
-                    role="user",
-                    text_buf=bytearray(sent.encode("utf-8")),
-                    token_count=estimate_tokens(sent) + 4,
-                    ts_monotonic=time.monotonic(),
-                )
-            )
-            self._version += 1
+            self._append_user_turn(sent)
         if self.window_tokens > self._window_hard_limit:
             self.evict_if_needed()
 
     def set_active_user_utterance(self, spoken_prefix: str) -> None:
-        cleaned = re.sub(r"\s+", " ", spoken_prefix).strip()
+        cleaned = re.sub(r"\s+", " ", strip_fillers(spoken_prefix)).strip()
         completed, active_clause = split_completed_sentences(cleaned)
         if completed:
             self._promote_completed_sentences(completed)
@@ -343,9 +552,9 @@ class ContextManager:
         self._version += 1
 
     def commit_user_turn(self, final_text: str | None = None) -> int:
-        """Finalize active user turn into Sliding Window and run cool-down block eviction."""
+        """Finalize active user turn, apply any pending Running Digest swap at TURN_END, and evict."""
         text = final_text if final_text is not None else self._active_user_buf.decode("utf-8", errors="replace")
-        cleaned = re.sub(r"\s+", " ", text).strip()
+        cleaned = re.sub(r"\s+", " ", strip_fillers(text)).strip()
         self._zero_buf(self._active_user_buf)
         if cleaned:
             completed, active_clause = split_completed_sentences(cleaned)
@@ -353,23 +562,16 @@ class ContextManager:
                 self._promote_completed_sentences(completed)
             tail_key = _sentence_key(active_clause)
             if active_clause and tail_key and tail_key not in self._promoted_sentence_keys:
-                self._turns.append(
-                    DialogueTurn(
-                        role="user",
-                        text_buf=bytearray(active_clause.encode("utf-8")),
-                        token_count=estimate_tokens(active_clause) + 4,
-                        ts_monotonic=time.monotonic(),
-                    )
-                )
-                self._version += 1
+                self._append_user_turn(active_clause)
         self._promoted_sentence_keys.clear()
+        self.apply_pending_digest_if_ready()
         return self.evict_if_needed()
 
     def evict_if_needed(self) -> int:
-        """Block-evict oldest ~512 tokens during turn-end cool-down once window exceeds hard limit (2048).
+        """Block-evict oldest ~256 tokens once window exceeds `window_hard_limit` (900 tok default).
 
-        Keeps window growing smoothly up to 2048 before evicting ~512 tokens down to ~1536 (FR-9).
-        Returns number of evicted turns.
+        Advances `_compressed_turn_count` by the evicted count so `get_digest_batch()` and
+        `apply_pending_digest_if_ready()` never drift out of sync with `_turns`.
         """
         if self.window_tokens <= self._window_hard_limit:
             return 0
@@ -387,6 +589,10 @@ class ContextManager:
             evicted_turns += 1
 
         if evicted_turns:
+            self._compressed_turn_count += evicted_turns
+            if self._pending_digest_until_idx <= self._compressed_turn_count:
+                self._zero_buf(self._pending_digest_buf)
+                self._pending_digest_until_idx = 0
             self._version += 1
         return evicted_turns
 
@@ -399,6 +605,7 @@ class ContextManager:
             and not summary
             and not vocab
             and self._retriever.chunk_count == 0
+            and not self._graph_retriever.has_graph
         ):
             system_text = truncate_to_tokens(CASUAL_SYSTEM_PROMPT, self._max_system)
         else:
@@ -412,9 +619,10 @@ class ContextManager:
             parts.append(f"Key Terms: {vocab}")
         return "\n".join(parts)
 
-    def build_completion_prompt(self, spoken_prefix: str | None = None) -> str:
-        """Build Qwen2.5 ChatML completion prompt ready for `llama-server /completion`."""
-        pinned = self.build_pinned_prefix()
+    def _prepare_dialogue_and_spoken(
+        self, spoken_prefix: str | None
+    ) -> tuple[str, list[str], str]:
+        """Build recent dialogue block and clean filler-stripped `spoken_prefix`."""
         dialogue_lines: list[str] = []
         seen_turn_keys: set[str] = set()
         for turn in self._turns:
@@ -423,14 +631,13 @@ class ContextManager:
             if turn.role == "user":
                 seen_turn_keys.add(_sentence_key(turn.text))
 
-        active_spoken = (
+        raw_spoken = (
             spoken_prefix
             if spoken_prefix is not None
             else self._active_user_buf.decode("utf-8", errors="replace")
         )
-        completed, latest_clause = split_completed_sentences(active_spoken)
-        # Keep only the 2 most recent completed sentences from an active monologue so long
-        # un-ended speech doesn't balloon prompt latency or snowball stale STT typos.
+        clean_active = strip_fillers(raw_spoken)
+        completed, latest_clause = split_completed_sentences(clean_active)
         for sent in completed[-2:]:
             skey = _sentence_key(sent)
             if skey and skey not in seen_turn_keys:
@@ -438,12 +645,227 @@ class ContextManager:
                 seen_turn_keys.add(skey)
 
         transcript_block = "\n".join(dialogue_lines) if dialogue_lines else "Partner: Hello."
-        # Strip trailing spaces so Qwen2.5 BPE `Ġword` tokens align cleanly without double spaces
         spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
+        return transcript_block, completed, spoken_clean
 
-        # Unified Semantic Tail: retrieve top 1-3 semantic+temporal chunks (<= 280 tokens)
-        # placed AFTER conversation history so Pinned Prefix & dialogue KV-cache stay 100% warm
-        # while Qwen2.5 1.5B gets sharp, domain-agnostic focus right before generation.
+    def _retrieve_fallback_chunks(
+        self,
+        spoken_clean: str,
+        completed: list[str],
+        *,
+        max_chunks: int = 2,
+    ) -> list[RetrievedChunk]:
+        """Fallback chunk retrieval when no KnowledgeGraph is loaded or graph has 0 nodes."""
+        if self._retriever.chunk_count == 0:
+            return []
+        opp_turn = self.latest_opponent_turn()
+        seed_spoken = " ".join(spoken_clean.split()[:16])
+        raw_terms = re.findall(
+            r"[a-z0-9]{3,}|(?:phase|issue|bug|pr)[\s\-_#]+\d+", seed_spoken.lower()
+        )
+        spoken_terms = sorted({t for t in raw_terms if t not in _CACHE_KEY_STOP})
+        if len(spoken_terms) < 2 and self._cached_chunks:
+            return list(self._cached_chunks[:max_chunks])
+
+        prev_user = ""
+        if len(spoken_terms) < 2:
+            if completed:
+                prev_user = completed[-1]
+            else:
+                prev_user = self.latest_user_turn()
+
+        cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
+        if cache_key != self._cached_chunks_key or not self._cached_chunks:
+            self._cached_chunks_key = cache_key
+            query = (
+                seed_spoken
+                if len(spoken_terms) >= 2
+                else f"{opp_turn} {prev_user} {seed_spoken}".strip()
+            )
+            found = self._retriever.retrieve_chunks(
+                query, max_chunks=max_chunks, max_tokens_per_chunk=105, min_rel_score=0.55
+            )
+            if not found and len(spoken_terms) >= 2:
+                fallback_q = f"{opp_turn} {prev_user} {seed_spoken}".strip()
+                found = self._retriever.retrieve_chunks(
+                    fallback_q, max_chunks=max_chunks, max_tokens_per_chunk=105, min_rel_score=0.55
+                )
+            self._cached_chunks = found
+        return list(self._cached_chunks[:max_chunks])
+
+    def _build_shared_head_internal(
+        self, spoken_prefix: str | None = None
+    ) -> tuple[str, RetrievedSubgraph | None, list[RetrievedChunk]]:
+        """Assemble unified `shared_head` (identical across all 3 slots for >95% KV-cache reuse)."""
+        pinned = self.build_pinned_prefix()
+        transcript_block, completed, spoken_clean = self._prepare_dialogue_and_spoken(spoken_prefix)
+        digest_text = self.active_digest
+        digest_block = f"Earlier Conversation Digest:\n{digest_text}\n\n" if digest_text else ""
+
+        subgraph: RetrievedSubgraph | None = None
+        fallback_chunks: list[RetrievedChunk] = []
+        context_block = ""
+
+        if self._graph_retriever.has_graph:
+            opp_turn = self.latest_opponent_turn()
+            prev_user = completed[-1] if completed else self.latest_user_turn()
+            if spoken_clean:
+                raw_terms = re.findall(r"[a-z0-9]{3,}", spoken_clean.lower())
+                spoken_terms = [t for t in raw_terms if t not in _CACHE_KEY_STOP]
+                if len(spoken_terms) >= 2 or self._last_seed_node_id:
+                    graph_query = spoken_clean
+                else:
+                    graph_query = f"{opp_turn} {prev_user} {spoken_clean}".strip()
+            else:
+                graph_query = f"{opp_turn} {prev_user}".strip()
+
+            subgraph = self._graph_retriever.retrieve_subgraph(
+                graph_query,
+                prev_seed_id=self._last_seed_node_id,
+                max_neighbors=2,
+                max_tokens=MAX_SUBGRAPH_TOKENS,
+            )
+            if subgraph is not None:
+                self._last_seed_node_id = subgraph.seed_node_id
+                if subgraph.formatted:
+                    context_block = f"\n\nActive Knowledge Context:\n{subgraph.formatted}"
+        elif self._retriever.chunk_count > 0:
+            fallback_chunks = self._retrieve_fallback_chunks(spoken_clean, completed, max_chunks=2)
+            if fallback_chunks:
+                combined = _truncate_multiline_to_tokens(
+                    "\n".join(ch.formatted for ch in fallback_chunks if ch.formatted),
+                    MAX_SUBGRAPH_TOKENS,
+                )
+                if combined:
+                    context_block = f"\n\nRelevant Document Context:\n{combined}"
+
+        speaking_line = f"\n\nMe (speaking now): {spoken_clean}" if spoken_clean else ""
+        shared_head = (
+            f"<|im_start|>system\n{pinned}<|im_end|>\n"
+            f"<|im_start|>user\n{digest_block}Conversation so far:\n{transcript_block}"
+            f"{context_block}{speaking_line}"
+        )
+        return shared_head, subgraph, fallback_chunks
+
+    def build_shared_head(
+        self, spoken_prefix: str | None = None
+    ) -> tuple[str, RetrievedSubgraph | None]:
+        """Build the unified `shared_head` prompt prefix + active 1-hop `RetrievedSubgraph`.
+
+        Contains Pinned Prefix + Running Digest + Recent Verbatim Turns + SINGLE Active 1-hop
+        Subgraph (`<= 220 tok`, identical across all 3 GPU slots) + `Me (speaking now)`.
+        Used directly by background prefill and `build_intent_branch_prompts()`.
+        """
+        shared_head, subgraph, _ = self._build_shared_head_internal(spoken_prefix)
+        return shared_head, subgraph
+
+    def build_intent_branch_prompts(
+        self,
+        spoken_prefix: str | None = None,
+        *,
+        num_slots: int = 3,
+    ) -> list[SlotPrompt]:
+        """Build 1..3 parallel slot prompts sharing the exact `shared_head` KV-cache prefix.
+
+        All 3 slots share 95%+ of the prompt (including the SINGLE Active 1-hop Subgraph),
+        differing ONLY in a compact ~25-30 token per-slot role suffix:
+        - Slot 0 (`Tiếp ý`): continue/complete Me's point directly using an uncovered seed fact.
+        - Slot 1 (`Mở rộng`): add one concrete technical detail, feature, or reason from a neighbor.
+        - Slot 2 (`Bước tiếp`): share practical impact, next step, or brief follow-up question.
+        """
+        slots = max(1, min(3, num_slots))
+        shared_head, subgraph, fallback_chunks = self._build_shared_head_internal(spoken_prefix)
+
+        def _make_prompt(direction: str) -> str:
+            return (
+                f"{shared_head}\n"
+                f"Direction: {direction}<|im_end|>\n"
+                f"<|im_start|>assistant\n"
+            )
+
+        has_context = subgraph is not None or bool(fallback_chunks)
+
+        if subgraph is not None:
+            seed_snip = subgraph.seed_unsaid_fact or subgraph.seed_title
+            nbr_snip_1 = subgraph.neighbor_hints[0] if subgraph.neighbor_hints else seed_snip
+            nbr_snip_2 = (
+                subgraph.neighbor_hints[1]
+                if len(subgraph.neighbor_hints) > 1
+                else nbr_snip_1
+            )
+            role_specs = (
+                (
+                    "Tiếp ý",
+                    "Continue Me's current point directly using an unsaid main-topic detail with a clear reason (1-2 short natural sentences, 12-22 words, no repetition).",
+                    seed_snip,
+                ),
+                (
+                    "Mở rộng",
+                    "Expand with one concrete detail, feature, or mechanism from a related topic above (1-2 short natural sentences, 12-22 words).",
+                    nbr_snip_1,
+                ),
+                (
+                    "Bước tiếp",
+                    "Share practical impact, a clear next step, or a brief follow-up question for Partner (1-2 short natural sentences, 12-22 words).",
+                    nbr_snip_2,
+                ),
+            )
+        elif fallback_chunks:
+            snip_0 = fallback_chunks[0].snippet
+            snip_1 = fallback_chunks[1].snippet if len(fallback_chunks) > 1 else snip_0
+            role_specs = (
+                (
+                    "Tiếp ý",
+                    "Continue Me's current point directly using a concrete fact from the context above (1-2 short natural sentences, 12-22 words, no repetition).",
+                    snip_0,
+                ),
+                (
+                    "Mở rộng",
+                    "Expand with one concrete detail, reason, or mechanism from the context above (1-2 short natural sentences, 12-22 words).",
+                    snip_1,
+                ),
+                (
+                    "Bước tiếp",
+                    "Share practical impact, a clear next step, or a brief follow-up question for Partner (1-2 short natural sentences, 12-22 words).",
+                    snip_0,
+                ),
+            )
+        else:
+            role_specs = (
+                (
+                    "Tiếp ý",
+                    "Continue Me's current point directly with a concrete reason or detail (1-2 short natural sentences, 12-22 words, no repetition).",
+                    "",
+                ),
+                (
+                    "Mở rộng",
+                    "Expand with one concrete example, mechanism, or supporting detail (1-2 short natural sentences, 12-22 words).",
+                    "",
+                ),
+                (
+                    "Bước tiếp",
+                    "Share practical impact, a clear next step, or a brief follow-up question for Partner (1-2 short natural sentences, 12-22 words).",
+                    "",
+                ),
+            )
+
+        return [
+            SlotPrompt(
+                prompt=_make_prompt(direction),
+                intent_label=label,
+                source_snippet=snippet,
+                from_rag=has_context,
+            )
+            for label, direction, snippet in role_specs[:slots]
+        ]
+
+    def build_completion_prompt(self, spoken_prefix: str | None = None) -> str:
+        """Deprecated legacy ChatML completion prompt retained for backward compatibility with tests."""
+        pinned = self.build_pinned_prefix()
+        transcript_block, completed, spoken_clean = self._prepare_dialogue_and_spoken(spoken_prefix)
+        digest_text = self.active_digest
+        digest_block = f"Earlier Conversation Digest:\n{digest_text}\n\n" if digest_text else ""
+
         excerpt_block = ""
         if self._retriever.chunk_count > 0:
             opp_turn = self.latest_opponent_turn()
@@ -453,21 +875,12 @@ class ContextManager:
             )
             spoken_terms = sorted({t for t in raw_terms if t not in _CACHE_KEY_STOP})
 
-            # Multi-sentence topic continuity: if the new clause is a short transition (`< 2` content words
-            # like "to say", "specifically", "first of all"), keep the previous topic excerpt or pull the
-            # last user sentence so RAG never resets on generic filler!
             if len(spoken_terms) < 2 and self._cached_excerpt:
                 excerpt_block = f"\n\nRelevant Document Context:\n{self._cached_excerpt}"
             else:
                 prev_user = ""
                 if len(spoken_terms) < 2:
-                    if completed:
-                        prev_user = completed[-1]
-                    else:
-                        for t in reversed(self._turns):
-                            if t.role == "user":
-                                prev_user = t.text
-                                break
+                    prev_user = completed[-1] if completed else self.latest_user_turn()
                 cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
                 if cache_key != self._cached_excerpt_turn or not self._cached_excerpt:
                     self._cached_excerpt_turn = cache_key
@@ -488,166 +901,27 @@ class ContextManager:
 
         return (
             f"<|im_start|>system\n{pinned}<|im_end|>\n"
-            f"<|im_start|>user\nConversation so far:\n{transcript_block}{excerpt_block}\n"
+            f"<|im_start|>user\n{digest_block}Conversation so far:\n{transcript_block}{excerpt_block}\n"
             f"Continue Me's current sentence naturally.<|im_end|>\n"
             f"<|im_start|>assistant\n{spoken_clean}"
         )
 
-    def build_intent_branch_prompts(
-        self,
-        spoken_prefix: str | None = None,
-        *,
-        num_slots: int = 3,
-    ) -> list[SlotPrompt]:
-        """Build 1..3 parallel slot prompts sharing identical Pinned Prefix + Dialogue KV-cache.
-
-        - When Hybrid RAG finds 2-3 distinct relevant chunks (score >= 45% of top-1), each slot
-          is steered by a DIFFERENT relevant chunk (true semantic diversity).
-        - When only 0-1 relevant chunks exist, slots diversify across 3 speaking intents:
-          Ý chính (Direct), Chi tiết (Detail/Reason), Bước tiếp (Next/Wrap-up).
-        """
-        slots = max(1, min(3, num_slots))
-        pinned = self.build_pinned_prefix()
-        dialogue_lines: list[str] = []
-        seen_turn_keys: set[str] = set()
-        for turn in self._turns:
-            speaker = "Partner" if turn.role == "opponent" else "Me"
-            dialogue_lines.append(f"{speaker}: {turn.text}")
-            if turn.role == "user":
-                seen_turn_keys.add(_sentence_key(turn.text))
-
-        active_spoken = (
-            spoken_prefix
-            if spoken_prefix is not None
-            else self._active_user_buf.decode("utf-8", errors="replace")
-        )
-        completed, latest_clause = split_completed_sentences(active_spoken)
-        for sent in completed[-2:]:
-            skey = _sentence_key(sent)
-            if skey and skey not in seen_turn_keys:
-                dialogue_lines.append(f"Me: {sent}")
-                seen_turn_keys.add(skey)
-
-        transcript_block = "\n".join(dialogue_lines) if dialogue_lines else "Partner: Hello."
-        spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
-        if spoken_clean:
-            transcript_block = f"{transcript_block}\nMe (speaking now): {spoken_clean}"
-
-        chunks: list[RetrievedChunk] = []
-        if self._retriever.chunk_count > 0:
-            opp_turn = self.latest_opponent_turn()
-            seed_spoken = " ".join(spoken_clean.split()[:16])
-            raw_terms = re.findall(
-                r"[a-z0-9]{3,}|(?:phase|issue|bug|pr)[\s\-_#]+\d+", seed_spoken.lower()
-            )
-            spoken_terms = sorted({t for t in raw_terms if t not in _CACHE_KEY_STOP})
-            if len(spoken_terms) < 2 and self._cached_chunks:
-                chunks = list(self._cached_chunks[:slots])
-            else:
-                prev_user = ""
-                if len(spoken_terms) < 2:
-                    if completed:
-                        prev_user = completed[-1]
-                    else:
-                        for t in reversed(self._turns):
-                            if t.role == "user":
-                                prev_user = t.text
-                                break
-                cache_key = f"{opp_turn}||{' '.join(spoken_terms[:8])}"
-                if cache_key != self._cached_chunks_key or not self._cached_chunks:
-                    self._cached_chunks_key = cache_key
-                    query = (
-                        seed_spoken
-                        if len(spoken_terms) >= 2
-                        else f"{opp_turn} {prev_user} {seed_spoken}".strip()
-                    )
-                    found = self._retriever.retrieve_chunks(
-                        query, max_chunks=slots, max_tokens_per_chunk=120, min_rel_score=0.65
-                    )
-                    if not found and len(spoken_terms) >= 2:
-                        fallback_q = f"{opp_turn} {prev_user} {seed_spoken}".strip()
-                        found = self._retriever.retrieve_chunks(
-                            fallback_q, max_chunks=slots, max_tokens_per_chunk=120, min_rel_score=0.65
-                        )
-                    self._cached_chunks = found
-                chunks = list(self._cached_chunks[:slots])
-
-        # Shared KV-cache head across all 3 slots; `<|im_start|>assistant\n` starts CLEAN so every
-        # cue is a complete, grammatically sound short sentence independent of noisy STT fragments!
-        shared_head = (
-            f"<|im_start|>system\n{pinned}<|im_end|>\n"
-            f"<|im_start|>user\nConversation so far:\n{transcript_block}"
-        )
-
-        def _make_prompt(ctx_text: str, direction: str) -> str:
-            ctx_block = f"\n\nRelevant Document Context:\n{ctx_text}" if ctx_text else ""
-            return (
-                f"{shared_head}{ctx_block}\n"
-                f"Direction: {direction} Give ONE complete short sentence (8-15 words) Me can say next.<|im_end|>\n"
-                f"<|im_start|>assistant\n"
-            )
-
-        slot_prompts: list[SlotPrompt] = []
-        if len(chunks) >= 2:
-            directions = (
-                "State the key point directly from the context above.",
-                "Highlight this second point or detail from the context above.",
-                "Offer this alternative point or status from the context above.",
-            )
-            for idx, ch in enumerate(chunks[:slots]):
-                slot_prompts.append(
-                    SlotPrompt(
-                        prompt=_make_prompt(ch.formatted, directions[idx]),
-                        intent_label=ch.label,
-                        source_snippet=ch.snippet,
-                        from_rag=True,
-                    )
-                )
-            if len(slot_prompts) < slots:
-                lead = chunks[0]
-                slot_prompts.append(
-                    SlotPrompt(
-                        prompt=_make_prompt(
-                            lead.formatted,
-                            "Give a concise next step, practical impact, or clean wrap-up.",
-                        ),
-                        intent_label="Bước tiếp",
-                        source_snippet=lead.snippet,
-                        from_rag=True,
-                    )
-                )
-            return slot_prompts
-
-        # 0 or 1 relevant chunk -> diversify across 3 distinct speaking intents
-        only_chunk = chunks[0] if chunks else None
-        ctx_str = only_chunk.formatted if only_chunk is not None else ""
-        snip_str = only_chunk.snippet if only_chunk is not None else ""
-        primary_label = only_chunk.label if only_chunk is not None else "Ý chính"
-        intent_specs = (
-            (primary_label, "State the main point or direct answer clearly."),
-            ("Chi tiết", "Give a short concrete reason, mechanism, or example."),
-            ("Bước tiếp", "State the next step, practical impact, or a concise wrap-up."),
-        )
-        for label, direction in intent_specs[:slots]:
-            slot_prompts.append(
-                SlotPrompt(
-                    prompt=_make_prompt(ctx_str, direction),
-                    intent_label=label,
-                    source_snippet=snip_str,
-                    from_rag=only_chunk is not None,
-                )
-            )
-        return slot_prompts
-
     def wipe(self) -> float:
-        """Zero-fill all mutable buffers and clear session state (`FR-15`). Returns elapsed ms."""
+        """Zero-fill all mutable buffers, wipe GraphRAG/RAG state & bump `_session_epoch` (`FR-15`)."""
         t0 = time.perf_counter()
+        self._session_epoch += 1
         self._zero_buf(self._summary_buf)
         self._zero_buf(self._vocab_buf)
         self._zero_buf(self._active_user_buf)
+        self._zero_buf(self._active_digest_buf)
+        self._zero_buf(self._pending_digest_buf)
+        self._pending_digest_until_idx = 0
+        self._compressed_turn_count = 0
         self._vocab_terms.clear()
         self._promoted_sentence_keys.clear()
+        self._graph_retriever.wipe()
         self._retriever.wipe()
+        self._last_seed_node_id = ""
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
         self._cached_chunks_key = ""
@@ -655,6 +929,9 @@ class ContextManager:
         for turn in self._turns:
             turn.zero_fill()
         self._turns.clear()
+        for turn in self._full_transcript:
+            turn.zero_fill()
+        self._full_transcript.clear()
         self._version += 1
         return round((time.perf_counter() - t0) * 1000.0, 3)
 
