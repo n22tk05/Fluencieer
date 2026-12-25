@@ -38,14 +38,50 @@ DEFAULT_GRAPH_TIMEOUT_S = 18.0
 MAX_DOC_CHARS_FOR_GEMINI = 14000
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_ISSUE_HEADING_RE = re.compile(
+    r"^#{1,6}\s+(?:#\d+\b|Commits\b|Project Overview\b|Feature\s*:|Metric\s*:|Pull Requests?\b)",
+    re.IGNORECASE,
+)
+_ISSUE_LIST_TRIGGER_RE = re.compile(
+    r"^(?:#{1,6}\s+#\d+\b|GitHub (?:Repo Overview|Issues|Pull Requests|Recent Commits)\b)",
+    re.IGNORECASE,
+)
+_BANNER_LINE_RE = re.compile(
+    r"^GitHub (?:Repo Overview|Issues|Pull Requests|Recent Commits)\b",
+    re.IGNORECASE,
+)
+_NESTED_BOILERPLATE_HEADINGS = frozenset(
+    {
+        "overview",
+        "sub-issues",
+        "sub issues",
+        "summary",
+        "details",
+        "background",
+        "notes",
+        "checklist",
+        "references",
+        "tasks",
+        "context",
+        "description",
+        "acceptance criteria",
+        "implementation",
+        "implementation notes",
+    }
+)
 _GITHUB_REPO_RE = re.compile(r"\(([A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+))\)")
 _PHASE_RE = re.compile(r"\b(phase[\s\-_]?\d+|m\d+|milestone[\s\-_]?\d+)\b", re.IGNORECASE)
 _ISSUE_REF_RE = re.compile(r"#(\d{1,6})\b")
-_TICKET_RE = re.compile(r"\b([A-Z]{2,6}-\d{1,5})\b")
-_ACRONYM_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,7})\b")
+_TICKET_RE = re.compile(r"(?<![A-Za-z0-9\-])([A-Z]{2,6}-\d{1,5})(?![A-Za-z0-9\-])")
+_VERSIONED_PRODUCT_RE = re.compile(
+    r"(?<![A-Za-z0-9\-])([A-Z][A-Za-z0-9.]*(?:\s+[A-Z][A-Za-z0-9.]*){0,2}-[0-9][A-Za-z0-9.]*)(?![A-Za-z0-9\-])"
+)
+_ACRONYM_RE = re.compile(r"(?<![A-Za-z0-9\-])([A-Z][A-Z0-9]{1,7})(?![A-Za-z0-9\-])")
 _CAMEL_RE = re.compile(r"\b([A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Za-z]+[0-9]+\.[0-9]+[A-Za-z0-9\-]*)\b")
-_PROPER_PHRASE_RE = re.compile(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z0-9]{2,}){1,2})\b")
-_CAP_WORD_RE = re.compile(r"\b([A-Z][a-z]{2,24})\b")
+_PROPER_PHRASE_RE = re.compile(
+    r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z0-9]{2,}(?:-[A-Za-z0-9.]+)?){1,2})\b"
+)
+_CAP_WORD_RE = re.compile(r"(?<![A-Za-z0-9\-])([A-Z][a-z]{2,24})(?![A-Za-z0-9\-])")
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _COMMIT_PREFIX_RE = re.compile(
     r"^(?:[-*]\s*)?(?:feat|fix|perf|docs|chore|refactor|test|ci|build)\(([^)]*)\):\s*",
@@ -77,7 +113,24 @@ _HOTWORD_STOPWORDS = frozenset(
     }
 )
 
-_ACRONYM_STOPWORDS = frozenset({"HTTP", "HTTPS", "URL", "URLS", "TODO", "NOTE", "OPEN", "PR", "MD", "TXT"})
+_ACRONYM_STOPWORDS = frozenset(
+    {
+        "HTTP", "HTTPS", "URL", "URLS", "TODO", "NOTE", "OPEN", "PR", "PRS", "MD", "TXT",
+        "MB", "GB", "KB", "TB", "PB", "MS", "NS", "US", "HZ", "KHZ", "MHZ", "GHZ",
+        "PX", "FPS", "ID", "IDS", "OK", "UI", "UX", "IO", "AM", "PM", "VS", "EG", "IE",
+        "IF", "OR", "IN", "ON", "AT", "TO", "BY", "OF", "AS", "IS", "IT", "NO", "SO",
+        "UP", "DO", "GO", "BE", "WE", "HE", "ME", "MY", "AI",
+    }
+)
+
+_LEADING_PHRASE_STOPWORDS = frozenset(
+    {
+        "the", "this", "that", "for", "with", "when", "new", "in", "on", "at", "by",
+        "from", "to", "of", "and", "or", "it", "uses", "use", "using", "via", "ticket",
+        "issue", "feature", "project", "verify", "confirm", "fixes", "fix", "add", "adds",
+        "run", "runs", "keep", "keeps",
+    }
+)
 
 
 def _norm_key(text: str) -> str:
@@ -129,16 +182,29 @@ def _is_valid_hotword_candidate(term: str) -> bool:
     return bool(re.search(r"[A-Za-z]", cleaned))
 
 
+def _trim_leading_stopwords(phrase: str) -> str:
+    words = phrase.split()
+    while len(words) > 1 and words[0].lower() in _LEADING_PHRASE_STOPWORDS:
+        words.pop(0)
+    return " ".join(words)
+
+
 def _is_grounded_in_source(term: str, source_lower: str, source_norm: str) -> bool:
-    """Return True only if `term` actually appears in the source document (anti-hallucination)."""
+    """Return True only if `term` actually appears in the source document (anti-hallucination).
+
+    Single alphanumeric words must match standalone boundaries (not hyphenated fragments like
+    `UI` from `UI-104` or `INC` from `INC-4092`). Multi-word or compound terms may also match
+    normalized token boundaries (e.g. `phase 6` <-> `phase-6`).
+    """
     t_low = term.lower().strip()
     if not t_low:
         return False
-    if re.search(rf"(?<![a-z0-9]){re.escape(t_low)}(?![a-z0-9])", source_lower):
+    if re.search(rf"(?<![a-z0-9\-]){re.escape(t_low)}(?![a-z0-9\-])", source_lower):
         return True
-    t_norm = _norm_key(term)
-    if t_norm and len(t_norm) >= 2:
-        return f" {t_norm} " in f" {source_norm} "
+    if re.search(r"[\s\-_/]", t_low):
+        t_norm = _norm_key(term)
+        if t_norm and len(t_norm) >= 2:
+            return f" {t_norm} " in f" {source_norm} "
     return False
 
 
@@ -146,19 +212,26 @@ def extract_verified_hotwords(
     raw_text: str,
     *,
     gemini_terms: list[str] | None = None,
-    max_terms: int = DEFAULT_MAX_HOTWORDS,
+    max_terms: int | None = None,
 ) -> list[str]:
-    """Extract and verify high-value STT hotwords (`Deepgram Nova-3 keyterm` / `Key Terms`).
+    """Extract and verify high-value STT/domain terms grounded in `raw_text`.
+
+    When `max_terms` is `None` (default), returns 100% of verified grounded terms so the
+    `KnowledgeGraph` layer never drops domain vocabulary. Consumers apply output-specific
+    caps via `KnowledgeGraph.select_stt_keyterms()` or `KnowledgeGraph.select_core_terms()`.
 
     Priority order:
     1. Repo/product names (from GitHub headers like `(owner/repo)` or title headings)
-    2. CamelCase / versioned tech names (`Qwen2.5`, `FastEmbed`, `GitHub`) & ticket/phase IDs
-    3. Proper noun phrases (`Google Meet`, `Windows Credential Manager`, `Deepgram Nova`)
-    4. Acronyms (`WASAPI`, `STT`, `RAG`, `ONNX`, `VRAM`, `WSS`, `BYOK`)
+    2. Versioned/hyphenated product names (`Deepgram Nova-3`, `Qwen2.5-3B`), CamelCase
+       (`FastEmbed`, `PgBouncer`, `GitHub`) & ticket/phase IDs (`UI-104`, `INC-4092`)
+    3. Proper noun phrases (`Google Meet`, `Windows Credential Manager`)
+    4. Technical acronyms (`WASAPI`, `STT`, `RAG`, `ONNX`, `VRAM`, `WSS`, `BYOK`)
     5. Gemini-suggested terms **only if grounded in `raw_text`**
     6. Repeated capitalized technical terms (freq >= 2)
     """
-    if not raw_text or not raw_text.strip() or max_terms <= 0:
+    if not raw_text or not raw_text.strip():
+        return []
+    if max_terms is not None and max_terms <= 0:
         return []
 
     source_lower = raw_text.lower()
@@ -185,7 +258,11 @@ def extract_verified_hotwords(
     for m in _GITHUB_REPO_RE.finditer(raw_text):
         _add(m.group(2), 10)
 
-    # 2. CamelCase / versioned tech terms & ticket/phase IDs
+    # 2. Versioned/hyphenated product names, CamelCase & ticket/phase IDs
+    for m in _VERSIONED_PRODUCT_RE.finditer(raw_text):
+        cand = _trim_leading_stopwords(m.group(1).strip())
+        if cand:
+            _add(cand, 7)
     for m in _CAMEL_RE.finditer(raw_text):
         _add(m.group(1), 6)
     for m in _TICKET_RE.finditer(raw_text):
@@ -193,13 +270,13 @@ def extract_verified_hotwords(
     for m in _PHASE_RE.finditer(raw_text):
         _add(m.group(1), 4)
 
-    # 3. Proper noun phrases (2-3 capitalized words)
+    # 3. Proper noun phrases (2-3 capitalized words, preserving trailing -version)
     for m in _PROPER_PHRASE_RE.finditer(raw_text):
-        phrase = m.group(1).strip()
-        if phrase.split()[0].lower() not in {"the", "this", "that", "for", "with", "when", "new"}:
+        phrase = _trim_leading_stopwords(m.group(1).strip())
+        if phrase:
             _add(phrase, 5)
 
-    # 4. Technical acronyms
+    # 4. Technical acronyms (standalone only — excludes hyphenated ticket prefixes)
     for m in _ACRONYM_RE.finditer(raw_text):
         acr = m.group(1)
         if acr not in _ACRONYM_STOPWORDS:
@@ -218,7 +295,9 @@ def extract_verified_hotwords(
             _add(word, 2 + min(cnt, 4))
 
     ranked = sorted(scores.items(), key=lambda kv: (-kv[1], len(display_form[kv[0]])))
-    return [display_form[k] for k, _ in ranked[:max_terms]]
+    if max_terms is not None:
+        ranked = ranked[:max_terms]
+    return [display_form[k] for k, _ in ranked]
 
 
 @dataclass(slots=True)
@@ -253,6 +332,7 @@ class GraphNode:
     _title_buf: bytearray
     _summary_buf: bytearray
     facts: list[FactItem] = field(default_factory=list)
+    terms: list[str] = field(default_factory=list)
     source_ref: str = ""
     date: str = ""
     mention_count: int = 0
@@ -266,6 +346,7 @@ class GraphNode:
         title: str,
         summary: str = "",
         facts: list[str] | None = None,
+        terms: list[str] | None = None,
         source_ref: str = "",
         date_iso: str = "",
         mention_count: int = 0,
@@ -282,12 +363,22 @@ class GraphNode:
                 continue
             seen_f.add(fk)
             clean_facts.append(FactItem.create(cf))
+        clean_terms: list[str] = []
+        seen_t: set[str] = set()
+        for raw_t in terms or []:
+            ct = re.sub(r"\s+", " ", str(raw_t)).strip(" ,.;:()[]{}\"'`#")
+            tk = _norm_key(ct)
+            if not ct or not tk or tk in seen_t:
+                continue
+            seen_t.add(tk)
+            clean_terms.append(ct)
         return cls(
             id=node_id.strip()[:64] or "node",
             node_type=ntype,
             _title_buf=bytearray(re.sub(r"\s+", " ", title).strip()[:160].encode("utf-8")),
             _summary_buf=bytearray(re.sub(r"\s+", " ", summary).strip()[:320].encode("utf-8")),
             facts=clean_facts[:8],
+            terms=clean_terms,
             source_ref=source_ref.strip()[:64],
             date=date_iso.strip()[:10],
             mention_count=max(0, int(mention_count)),
@@ -311,6 +402,7 @@ class GraphNode:
             "title": self.title,
             "summary": self.summary,
             "facts": [f.to_dict() for f in self.facts],
+            "terms": list(self.terms),
             "source_ref": self.source_ref,
             "date": self.date,
             "mention_count": self.mention_count,
@@ -322,6 +414,9 @@ class GraphNode:
         for fact in self.facts:
             fact.zero_fill()
         self.facts.clear()
+        self.terms.clear()
+        self.source_ref = ""
+        self.date = ""
         self.mention_count = 0
 
 
@@ -372,6 +467,114 @@ class KnowledgeGraph:
                 out.append((edge, target))
         return out
 
+    @property
+    def all_terms(self) -> list[str]:
+        """Unbounded view of all verified terms stored in this knowledge graph."""
+        return list(self.hotwords)
+
+    def _collect_term_pool(self) -> tuple[list[str], dict[str, int], set[str]]:
+        """Collect deduplicated verified terms, per-node frequency, and project-node term keys."""
+        pool: list[str] = []
+        seen: set[str] = set()
+        for raw in self.hotwords:
+            k = _norm_key(raw)
+            if k and k not in seen:
+                seen.add(k)
+                pool.append(raw)
+        for node in self.nodes:
+            for raw in node.terms:
+                k = _norm_key(raw)
+                if k and k not in seen:
+                    seen.add(k)
+                    pool.append(raw)
+
+        node_freq: Counter[str] = Counter()
+        project_keys: set[str] = set()
+        for node in self.nodes:
+            blob_low = f"{node.title} {node.summary} " + " ".join(f.text for f in node.facts)
+            blob_low = blob_low.lower()
+            blob_norm = _norm_key(blob_low)
+            node_term_keys = {_norm_key(t) for t in node.terms}
+            for term in pool:
+                tk = _norm_key(term)
+                if tk in node_term_keys or _is_grounded_in_source(term, blob_low, blob_norm):
+                    node_freq[tk] += 1
+                    if node.node_type == "project":
+                        project_keys.add(tk)
+        return pool, dict(node_freq), project_keys
+
+    def select_stt_keyterms(self, max_terms: int = 25) -> list[str]:
+        """Select top `max_terms` hardest-to-transcribe terms for Deepgram Nova-3 keyterm boosting.
+
+        Filters out noisy 2-char tokens to avoid STT over-bias while prioritizing product names,
+        CamelCase identifiers, hyphenated/versioned names, multi-word proper nouns, and 3+ char
+        technical acronyms.
+        """
+        if max_terms <= 0:
+            return []
+        pool, node_freq, project_keys = self._collect_term_pool()
+        scored: list[tuple[float, int, str]] = []
+        for idx, term in enumerate(pool):
+            cleaned = re.sub(r"\s+", " ", term).strip()
+            if len(cleaned) < 3 or not _is_valid_hotword_candidate(cleaned):
+                continue
+            tk = _norm_key(cleaned)
+            score = max(0.0, 3.0 - 0.05 * idx)
+            if tk in project_keys:
+                score += 6.0
+            if _VERSIONED_PRODUCT_RE.fullmatch(cleaned) or _TICKET_RE.fullmatch(cleaned):
+                score += 8.5
+            elif _CAMEL_RE.fullmatch(cleaned):
+                score += 8.0
+            elif " " in cleaned:
+                score += 7.0
+            elif cleaned.isupper() and len(cleaned) >= 3:
+                score += 6.5
+            elif cleaned[0].isupper() and cleaned[1:].islower():
+                score += 4.5
+            else:
+                score += 3.0
+            freq = node_freq.get(tk, 0)
+            if freq >= 2:
+                score += min(4.0, 1.5 * freq)
+            scored.append((score, idx, cleaned))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [t for _, _, t in scored[:max_terms]]
+
+    def select_core_terms(self, max_terms: int = 15) -> list[str]:
+        """Select compact project-wide core terms for the immutable Pinned Prefix.
+
+        Keeps the Pinned Prefix lean (~150 KV-cache tokens saved) while issue/topic-specific
+        identifiers ride along dynamically inside the active 1-hop Subgraph.
+        """
+        if max_terms <= 0:
+            return []
+        pool, node_freq, project_keys = self._collect_term_pool()
+        scored: list[tuple[float, int, str]] = []
+        for idx, term in enumerate(pool):
+            cleaned = re.sub(r"\s+", " ", term).strip()
+            if len(cleaned) < 3 or not _is_valid_hotword_candidate(cleaned):
+                continue
+            tk = _norm_key(cleaned)
+            freq = node_freq.get(tk, 0)
+            score = max(0.0, 3.0 - 0.05 * idx)
+            if tk in project_keys:
+                score += 12.0
+            if freq >= 2:
+                score += 4.0 * min(freq, 4)
+            if _VERSIONED_PRODUCT_RE.fullmatch(cleaned) and not _TICKET_RE.fullmatch(cleaned):
+                score += 5.0
+            elif _CAMEL_RE.fullmatch(cleaned) or " " in cleaned:
+                score += 4.5
+            elif cleaned.isupper() and len(cleaned) >= 3:
+                score += 3.5
+            # De-prioritize single-node ticket/phase IDs for the global Pinned Prefix
+            if (_TICKET_RE.fullmatch(cleaned) or _PHASE_RE.fullmatch(cleaned)) and freq <= 1:
+                score -= 6.0
+            scored.append((score, idx, cleaned))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [t for _, _, t in scored[:max_terms]]
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "builder": self.builder,
@@ -417,7 +620,7 @@ def _infer_node_type_and_ref(heading: str) -> tuple[str, str]:
 def build_knowledge_graph_fallback(
     raw_text: str,
     *,
-    max_hotwords: int = DEFAULT_MAX_HOTWORDS,
+    max_hotwords: int | None = None,
     today: date | None = None,
 ) -> KnowledgeGraph:
     """Deterministic zero-network Markdown/GitHub parser producing a valid `KnowledgeGraph`."""
@@ -425,26 +628,44 @@ def build_knowledge_graph_fallback(
     if not raw_text or not raw_text.strip():
         return KnowledgeGraph(builder="local_fallback")
 
+    non_empty = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    # In a GitHub Issues list (`### #6 [open] ...`), nested `## Overview` / `## Sub-issues`
+    # inside an issue body must stay attached to that issue rather than splitting into
+    # detached `concept` nodes.
+    is_issue_list = any(_ISSUE_LIST_TRIGGER_RE.match(ln) for ln in non_empty)
+
     sections: list[tuple[str, list[str]]] = []
-    cur_heading = "Overview"
+    cur_heading = "" if is_issue_list else "Overview"
     cur_lines: list[str] = []
 
-    for raw_ln in raw_text.splitlines():
-        ln = raw_ln.strip()
-        if not ln:
-            continue
+    for ln in non_empty:
         m_h = _HEADING_RE.match(ln)
-        if m_h:
+        if is_issue_list:
+            is_section_heading = bool(_ISSUE_HEADING_RE.match(ln))
+        else:
+            is_section_heading = m_h is not None
+
+        if is_section_heading and m_h is not None:
             if cur_lines:
-                sections.append((cur_heading, cur_lines))
+                sections.append((cur_heading or "Overview", cur_lines))
                 cur_lines = []
             cur_heading = m_h.group(2).strip()
             continue
+
+        if is_issue_list and (not cur_heading or _BANNER_LINE_RE.match(ln)):
+            # Skip top-level banner lines like "GitHub Repo Overview / Issues (...)"
+            continue
         if ln.lower().startswith("metadata:"):
+            continue
+        if m_h is not None:
+            # Nested heading inside an issue body: keep meaningful text attached, drop generic labels
+            sub_h = m_h.group(2).strip(" :")
+            if sub_h.lower() not in _NESTED_BOILERPLATE_HEADINGS and len(sub_h) >= 12:
+                cur_lines.append(sub_h)
             continue
         cur_lines.append(ln)
     if cur_lines:
-        sections.append((cur_heading, cur_lines))
+        sections.append((cur_heading or "Overview", cur_lines))
 
     nodes: list[GraphNode] = []
     node_tokens: dict[str, set[str]] = {}
@@ -467,12 +688,15 @@ def build_knowledge_graph_fallback(
                 break
         summary = facts[0] if facts else _clean_fact_text(heading)
         node_id = f"{ntype}_{idx}"
+        section_blob = f"{heading}\n" + "\n".join(lines)
+        node_terms = extract_verified_hotwords(section_blob, max_terms=None)
         node = GraphNode.create(
             node_id=node_id,
             node_type=ntype,
             title=re.sub(r"\s*\|.*$", "", heading).strip(),
             summary=summary,
             facts=facts,
+            terms=node_terms,
             source_ref=src_ref,
             date_iso=date_iso,
         )
@@ -536,7 +760,7 @@ def parse_gemini_graph_json(
     raw_json: str,
     source_text: str,
     *,
-    max_hotwords: int = DEFAULT_MAX_HOTWORDS,
+    max_hotwords: int | None = None,
 ) -> KnowledgeGraph | None:
     """Validate and construct a `KnowledgeGraph` from Gemini's JSON payload.
 
@@ -555,8 +779,14 @@ def parse_gemini_graph_json(
     if not isinstance(raw_nodes, list) or not raw_nodes:
         return None
 
+    gemini_hw = payload.get("hotwords")
+    hw_candidates = [str(x) for x in gemini_hw if isinstance(x, str)] if isinstance(gemini_hw, list) else []
+    source_lower = source_text.lower()
+    source_norm = _norm_key(source_text)
+
     nodes: list[GraphNode] = []
     valid_ids: set[str] = set()
+    extra_node_terms: list[str] = []
     for idx, item in enumerate(raw_nodes[:24], start=1):
         if not isinstance(item, dict):
             continue
@@ -568,12 +798,30 @@ def parse_gemini_graph_json(
             node_id = f"{node_id}_{idx}"
         raw_facts = item.get("facts")
         facts_list = [str(f) for f in raw_facts if isinstance(f, (str, int, float))] if isinstance(raw_facts, list) else []
+        summary_str = str(item.get("summary") or "")
+        raw_node_terms = item.get("terms")
+        node_term_hints = (
+            [str(t) for t in raw_node_terms if isinstance(t, str)]
+            if isinstance(raw_node_terms, list)
+            else []
+        )
+        extra_node_terms.extend(node_term_hints)
+        node_blob = f"{title}\n{summary_str}\n" + "\n".join(facts_list)
+        raw_extracted = extract_verified_hotwords(
+            node_blob,
+            gemini_terms=node_term_hints + hw_candidates,
+            max_terms=None,
+        )
+        grounded_node_terms = [
+            t for t in raw_extracted if _is_grounded_in_source(t, source_lower, source_norm)
+        ]
         node = GraphNode.create(
             node_id=node_id,
             node_type=str(item.get("type") or item.get("node_type") or "concept"),
             title=title,
-            summary=str(item.get("summary") or ""),
+            summary=summary_str,
             facts=facts_list,
+            terms=grounded_node_terms,
             source_ref=str(item.get("source_ref") or ""),
             date_iso=str(item.get("date") or ""),
         )
@@ -606,9 +854,12 @@ def parse_gemini_graph_json(
                 seen_e.add(key)
                 edges.append(GraphEdge(src=src, dst=dst, rel=rel, weight=weight))
 
-    gemini_hw = payload.get("hotwords")
-    hw_candidates = [str(x) for x in gemini_hw if isinstance(x, str)] if isinstance(gemini_hw, list) else None
-    hotwords = extract_verified_hotwords(source_text, gemini_terms=hw_candidates, max_terms=max_hotwords)
+    all_gemini_terms = (hw_candidates + extra_node_terms) or None
+    hotwords = extract_verified_hotwords(
+        source_text,
+        gemini_terms=all_gemini_terms,
+        max_terms=max_hotwords,
+    )
     return KnowledgeGraph(nodes=nodes, edges=edges, hotwords=hotwords, builder="gemini")
 
 
@@ -653,7 +904,7 @@ class KnowledgeGraphBuilder:
         http_client: httpx.AsyncClient | None = None,
         api_key_provider: Callable[[], str | None] = resolve_gemini_api_key,
         timeout_s: float = DEFAULT_GRAPH_TIMEOUT_S,
-        max_hotwords: int = DEFAULT_MAX_HOTWORDS,
+        max_hotwords: int | None = None,
     ) -> None:
         self._model = model or os.environ.get("FLUENCIEER_GRAPH_MODEL", DEFAULT_TRANSLATOR_MODEL)
         self._owns_client = http_client is None
@@ -711,7 +962,11 @@ class KnowledgeGraphBuilder:
                 "responseMimeType": "application/json",
             },
         }
-        resp = await self._client.post(url, params={"key": api_key}, json=body)
+        resp = await self._client.post(
+            url,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json=body,
+        )
         resp.raise_for_status()
         data = resp.json()
         candidates = data.get("candidates") or []
