@@ -25,14 +25,14 @@ _LOCAL_SERVER_DIR = Path(__file__).resolve().parent.parent
 if str(_LOCAL_SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(_LOCAL_SERVER_DIR))
 
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
-from app.opponent_stt import (
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
+from app.stt.opponent_stt import (
     GeminiOpponentStt,
     LocalOpponentStt,
     OpponentTranscriptEvent,
 )
-from app.wasapi_loopback import downsample_to_pcm16_16k
+from app.stt.wasapi_loopback import downsample_to_pcm16_16k
 
 DEFAULT_SAMPLES_DIR = _LOCAL_SERVER_DIR.parent / "sandbox-test" / "audio_samples" / "long"
 FRAME_MS = 20

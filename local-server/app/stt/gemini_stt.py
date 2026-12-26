@@ -32,8 +32,8 @@ from typing import Any
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from app.diagnostics import DiagnosticsBuffer
-from app.runtime_log import log_event
+from app.core.diagnostics import DiagnosticsBuffer
+from app.core.runtime_log import log_event
 
 GEMINI_LIVE_WS_URI = (
     "wss://generativelanguage.googleapis.com/ws/"

@@ -37,7 +37,7 @@ if str(_LOCAL_SERVER_DIR) not in sys.path:
 
 import websockets
 
-from app.config import ServerConfig, load_local_dotenv
+from app.core.config import ServerConfig, load_local_dotenv
 from app.main import FluencieerLocalServer
 
 DEFAULT_AUDIO_DIR = _REPO_ROOT / "sandbox-test" / "audio_samples" / "long"

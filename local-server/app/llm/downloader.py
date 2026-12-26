@@ -26,8 +26,8 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CHUNK_SIZE = 256 * 1024  # 256 KiB streaming chunks

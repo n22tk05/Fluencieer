@@ -22,8 +22,8 @@ from urllib.parse import urlencode
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from app.diagnostics import DiagnosticsBuffer
-from app.gemini_stt import (
+from app.core.diagnostics import DiagnosticsBuffer
+from app.stt.gemini_stt import (
     BATCH_BYTES,
     MAX_PENDING_PCM_BYTES,
     SAMPLE_RATE,
@@ -33,8 +33,8 @@ from app.gemini_stt import (
     SttTranscriptEvent,
     _strip_non_ascii_words,
 )
-from app.opponent_stt import LocalOpponentStt, OpponentTranscriptEvent
-from app.runtime_log import log_event
+from app.stt.opponent_stt import LocalOpponentStt, OpponentTranscriptEvent
+from app.core.runtime_log import log_event
 
 DEEPGRAM_WS_BASE = "wss://api.deepgram.com/v1/listen"
 DEFAULT_DEEPGRAM_MODEL = "nova-3"
@@ -131,12 +131,14 @@ class DeepgramLiveSttProxy:
         api_key_provider: Callable[[], str | None] | None = None,
         ws_connector: DeepgramWsConnector | None = None,
         model: str | None = None,
+        event_bus: Any | None = None,
     ) -> None:
         self._diagnostics = diagnostics
         self._on_transcript = on_transcript
         self._on_degraded_change = on_degraded_change
         self._get_api_key = api_key_provider or resolve_deepgram_api_key
         self._connect_ws = ws_connector or _default_deepgram_connector
+        self._event_bus = event_bus
         self._model = (
             model
             or os.environ.get("FLUENCIEER_DEEPGRAM_MODEL", "").strip()
@@ -145,6 +147,10 @@ class DeepgramLiveSttProxy:
 
         self._running = False
         self._degraded = False
+        self._degraded_reason: str | None = None
+        self._reconnect_count: int = 0
+        self._drop_started_mono: float | None = None
+        self._last_mttr_ms: float = 0.0
         self._vocabulary: list[str] = []
         self._ws: Any | None = None
         self._recv_task: asyncio.Task[None] | None = None
@@ -171,6 +177,34 @@ class DeepgramLiveSttProxy:
     @property
     def is_degraded(self) -> bool:
         return self._degraded
+
+    def get_engine_status(self) -> dict[str, Any]:
+        """Return sanitized Deepgram Nova-3 connection & parameter status (zero API keys)."""
+        return {
+            "role": "user",
+            "engine": "deepgram",
+            "deepgram_params": {
+                "model": self._model,
+                "language": "en",
+                "encoding": "linear16",
+                "sample_rate": SAMPLE_RATE,
+                "channels": 1,
+                "punctuate": True,
+                "smart_format": True,
+                "interim_results": True,
+                "filler_words": True,
+                "endpointing": 300,
+                "keyterms": list(self._vocabulary),
+            },
+            "connected": self.is_connected,
+            "reconnect_count": self._reconnect_count,
+            "mttr_ms": self._last_mttr_ms,
+            "degraded_reason": self._degraded_reason,
+        }
+
+    def _emit_engine_status(self) -> None:
+        if self._event_bus is not None:
+            self._event_bus.emit("stt.engine_status", self.get_engine_status())
 
     async def start(self, vocabulary: list[str] | None = None) -> bool:
         if vocabulary is not None:
@@ -223,6 +257,7 @@ class DeepgramLiveSttProxy:
             connect_ms=connect_ms,
         )
         await self._set_degraded(False, "STT_CONNECTED")
+        self._emit_engine_status()
 
         if len(self._pcm_buffer) >= BATCH_BYTES:
             early = bytes(self._pcm_buffer)
@@ -253,6 +288,7 @@ class DeepgramLiveSttProxy:
         await self._close_socket(ws, recv_task)
         self.reset_turn_snapshot(suppress_until_audio=False)
         self._pcm_buffer.clear()
+        self._emit_engine_status()
 
     def reset_turn_snapshot(self, *, suppress_until_audio: bool = False) -> None:
         self._committed_segments.clear()
@@ -297,6 +333,7 @@ class DeepgramLiveSttProxy:
                 "Deepgram WSS refreshed with updated keyterms",
                 keyterms=len(self._vocabulary),
             )
+            self._emit_engine_status()
         except asyncio.CancelledError:
             return
         except Exception:
@@ -467,6 +504,8 @@ class DeepgramLiveSttProxy:
                 return
             self._ws = None
             self._recv_task = None
+        if self._drop_started_mono is None:
+            self._drop_started_mono = time.monotonic()
         await self._set_degraded(True, reason_code)
         self._schedule_reconnect()
 
@@ -511,6 +550,12 @@ class DeepgramLiveSttProxy:
                     self._ws = ws
                     self._recv_task = recv_task
                     self._last_tx_ts = time.monotonic()
+                self._reconnect_count += 1
+                if self._drop_started_mono is not None:
+                    self._last_mttr_ms = round(
+                        (time.monotonic() - self._drop_started_mono) * 1000.0, 2
+                    )
+                    self._drop_started_mono = None
                 await self._set_degraded(False, "STT_RECOVERED")
                 self._arm_keepalive()
                 return
@@ -520,12 +565,14 @@ class DeepgramLiveSttProxy:
     async def _set_degraded(self, degraded: bool, reason_code: str) -> None:
         changed = degraded != self._degraded
         self._degraded = degraded
+        self._degraded_reason = reason_code if degraded else None
         if degraded:
             self._diagnostics.record("STT_DEGRADED_MODE", error_code=reason_code)
             log_event("STREAM/STT", "entered Degraded Mode", code=reason_code)
         elif changed:
             self._diagnostics.record("STT_RECOVERED")
             log_event("STREAM/STT", "recovered from Degraded Mode", code=reason_code)
+        self._emit_engine_status()
         if changed and self._on_degraded_change is not None:
             await self._on_degraded_change(degraded, reason_code)
 
@@ -540,10 +587,12 @@ class WhisperUserSttProxy:
         on_transcript: SttTranscriptCallback | None = None,
         on_degraded_change: SttDegradedCallback | None = None,
         model_size: str | None = None,
+        event_bus: Any | None = None,
     ) -> None:
         self._diagnostics = diagnostics
         self._on_transcript = on_transcript
         self._on_degraded_change = on_degraded_change
+        self._event_bus = event_bus
         self._running = False
         self._has_emitted_in_turn = False
         self._committed_segments: list[str] = []
@@ -554,6 +603,7 @@ class WhisperUserSttProxy:
             or os.environ.get("FLUENCIEER_USER_WHISPER_MODEL", "").strip()
             or DEFAULT_USER_WHISPER_MODEL
         )
+        self._model_size = resolved_model
         self._engine = LocalOpponentStt(
             diagnostics,
             on_transcript=self._on_whisper_event,
@@ -568,6 +618,18 @@ class WhisperUserSttProxy:
     def is_degraded(self) -> bool:
         return False
 
+    def get_engine_status(self) -> dict[str, Any]:
+        return {
+            "role": "user",
+            "engine": "whisper",
+            "model": self._model_size,
+            "deepgram_params": None,
+            "connected": self.is_connected,
+            "reconnect_count": 0,
+            "mttr_ms": 0.0,
+            "degraded_reason": None,
+        }
+
     async def start(self, vocabulary: list[str] | None = None) -> bool:
         self._running = True
         self.reset_turn_snapshot(suppress_until_audio=False)
@@ -575,6 +637,8 @@ class WhisperUserSttProxy:
             self._engine.update_vocabulary(vocabulary)
         self._engine.ensure_loaded_background()
         log_event("STREAM/STT", "Local Whisper user STT ready (CPU INT8)")
+        if self._event_bus is not None:
+            self._event_bus.emit("stt.engine_status", self.get_engine_status())
         if self._on_degraded_change is not None:
             await self._on_degraded_change(False, "STT_CONNECTED")
         return True
@@ -583,6 +647,8 @@ class WhisperUserSttProxy:
         self._running = False
         self._engine.wipe()
         self.reset_turn_snapshot(suppress_until_audio=False)
+        if self._event_bus is not None:
+            self._event_bus.emit("stt.engine_status", self.get_engine_status())
 
     def reset_turn_snapshot(self, *, suppress_until_audio: bool = False) -> None:
         self._committed_segments.clear()
@@ -636,6 +702,7 @@ def create_user_stt(
     *,
     on_transcript: SttTranscriptCallback | None = None,
     on_degraded_change: SttDegradedCallback | None = None,
+    event_bus: Any | None = None,
 ) -> UserSttProxy:
     """Instantiate user STT backend from `FLUENCIEER_USER_STT=deepgram|whisper|gemini`."""
     mode = os.environ.get("FLUENCIEER_USER_STT", "gemini").strip().lower()
@@ -645,6 +712,7 @@ def create_user_stt(
             diagnostics,
             on_transcript=on_transcript,
             on_degraded_change=on_degraded_change,
+            event_bus=event_bus,
         )
     if mode == "whisper":
         log_event("STREAM/STT", "user STT engine selected", engine="whisper")
@@ -652,6 +720,7 @@ def create_user_stt(
             diagnostics,
             on_transcript=on_transcript,
             on_degraded_change=on_degraded_change,
+            event_bus=event_bus,
         )
     log_event("STREAM/STT", "user STT engine selected", engine="gemini")
     return GeminiLiveSttProxy(

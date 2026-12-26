@@ -27,15 +27,16 @@ import sys
 import threading
 import traceback
 from typing import Any
+import webbrowser
 
 from PIL import Image, ImageDraw, ImageFont
 import psutil
 import pystray
 
-from app.config import ServerConfig
-from app.gemini_stt import KEYRING_ACCOUNT, KEYRING_SERVICE, resolve_gemini_api_key
+from app.core.config import ServerConfig
+from app.stt.gemini_stt import KEYRING_ACCOUNT, KEYRING_SERVICE, resolve_gemini_api_key
 from app.main import FluencieerLocalServer
-from app.session_recorder import DEFAULT_LOGS_DIR
+from app.core.session_recorder import DEFAULT_LOGS_DIR
 
 APP_NAME = "Fluencieer"
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -229,7 +230,7 @@ class FluencieerTrayApp:
                             )
                         except Exception:
                             pass
-                    from app.downloader import AssetDownloader
+                    from app.llm.downloader import AssetDownloader
 
                     downloader = AssetDownloader(self._config, server.diagnostics)
                     for spec in downloader.missing_assets():
@@ -310,6 +311,17 @@ class FluencieerTrayApp:
         except Exception:
             pass
 
+    def _open_inspector(self, _icon: pystray.Icon, _item: Any) -> None:
+        url = (
+            self._server.inspector_url
+            if self._server is not None
+            else self._config.inspector_base_url
+        )
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
     def _open_logs_folder(self, _icon: pystray.Icon, _item: Any) -> None:
         DEFAULT_LOGS_DIR.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
@@ -349,6 +361,7 @@ class FluencieerTrayApp:
         menu = pystray.Menu(
             pystray.MenuItem(lambda _item: self._status_text, None, enabled=False),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Mở White-Box Inspector (Web)", self._open_inspector),
             pystray.MenuItem("Cài đặt GEMINI_API_KEY...", self._open_api_key_dialog),
             pystray.MenuItem("Mở thư mục bản ghi .txt", self._open_logs_folder),
             pystray.MenuItem(

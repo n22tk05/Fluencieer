@@ -16,6 +16,7 @@ from pathlib import Path
 
 DEFAULT_WS_HOST = "127.0.0.1"
 DEFAULT_WS_PORT = 8765
+DEFAULT_INSPECTOR_PORT = 8766
 DEFAULT_LLAMA_HOST = "127.0.0.1"
 DEFAULT_LLAMA_PORT = 8081
 
@@ -46,8 +47,8 @@ def get_repo_sandbox_dir() -> Path | None:
             if candidate.is_dir():
                 return candidate
         return None
-    # app/config.py -> local-server/app/config.py -> repo_root/sandbox-test
-    candidate = Path(__file__).resolve().parents[2] / "sandbox-test"
+    # app/core/config.py -> local-server/app/core/config.py -> repo_root/sandbox-test
+    candidate = Path(__file__).resolve().parents[3] / "sandbox-test"
     return candidate if candidate.is_dir() else None
 
 
@@ -85,14 +86,14 @@ def get_manifest_path() -> Path:
     """Return path to pinned `assets/model_manifest.json`."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(getattr(sys, "_MEIPASS")) / "assets" / "model_manifest.json"
-    return Path(__file__).resolve().parents[1] / "assets" / "model_manifest.json"
+    return Path(__file__).resolve().parents[2] / "assets" / "model_manifest.json"
 
 
 def get_gloss_dict_path() -> Path:
     """Return path to `assets/en_vi_gloss_core.json`."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(getattr(sys, "_MEIPASS")) / "assets" / "en_vi_gloss_core.json"
-    return Path(__file__).resolve().parents[1] / "assets" / "en_vi_gloss_core.json"
+    return Path(__file__).resolve().parents[2] / "assets" / "en_vi_gloss_core.json"
 
 
 def load_local_dotenv() -> Path | None:
@@ -100,7 +101,7 @@ def load_local_dotenv() -> Path | None:
     if getattr(sys, "frozen", False):
         candidates = [Path(sys.executable).resolve().parent / ".env", get_app_data_dir() / ".env"]
     else:
-        server_dir = Path(__file__).resolve().parents[1]
+        server_dir = Path(__file__).resolve().parents[2]
         candidates = [server_dir / ".env", server_dir.parent / ".env"]
 
     for env_path in candidates:
@@ -128,7 +129,7 @@ def _parse_optional_int(raw: str | None) -> int | None:
 
 
 def _parse_bool(raw: str | None, default: bool = False) -> bool:
-    if raw is None:
+    if raw is None or not raw.strip():
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
@@ -139,6 +140,9 @@ class ServerConfig:
 
     ws_host: str = DEFAULT_WS_HOST
     ws_port: int = DEFAULT_WS_PORT
+    inspector_enabled: bool = True
+    inspector_host: str = DEFAULT_WS_HOST
+    inspector_port: int = DEFAULT_INSPECTOR_PORT
     llama_host: str = DEFAULT_LLAMA_HOST
     llama_port: int = DEFAULT_LLAMA_PORT
 
@@ -174,6 +178,8 @@ class ServerConfig:
     def __post_init__(self) -> None:
         if self.ws_host != "127.0.0.1":
             raise ValueError("ws_host must strictly be 127.0.0.1 (FR-13 loopback-only)")
+        if self.inspector_host != "127.0.0.1":
+            raise ValueError("inspector_host must strictly be 127.0.0.1 (loopback-only)")
         if self.llama_host != "127.0.0.1":
             raise ValueError("llama_host must strictly be 127.0.0.1 (FR-13 loopback-only)")
         if not self.allowed_origins:
@@ -195,6 +201,10 @@ class ServerConfig:
     def llama_base_url(self) -> str:
         return f"http://{self.llama_host}:{self.llama_port}"
 
+    @property
+    def inspector_base_url(self) -> str:
+        return f"http://{self.inspector_host}:{self.inspector_port}"
+
     @classmethod
     def from_env(cls) -> "ServerConfig":
         """Construct configuration from local-server/.env + environment variables."""
@@ -213,6 +223,13 @@ class ServerConfig:
         return cls(
             ws_host="127.0.0.1",
             ws_port=int(os.environ.get("FLUENCIEER_WS_PORT", str(DEFAULT_WS_PORT))),
+            inspector_enabled=_parse_bool(
+                os.environ.get("FLUENCIEER_INSPECTOR_ENABLED"), default=True
+            ),
+            inspector_host="127.0.0.1",
+            inspector_port=int(
+                os.environ.get("FLUENCIEER_INSPECTOR_PORT", str(DEFAULT_INSPECTOR_PORT))
+            ),
             llama_host="127.0.0.1",
             llama_port=int(os.environ.get("FLUENCIEER_LLAMA_PORT", str(DEFAULT_LLAMA_PORT))),
             extension_id=ext_id,

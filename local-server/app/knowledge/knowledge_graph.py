@@ -17,6 +17,7 @@ import json
 import os
 import re
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,9 +26,9 @@ from typing import Any
 
 import httpx
 
-from app.gemini_stt import resolve_gemini_api_key
-from app.runtime_log import log_event
-from app.translator_gemini import DEFAULT_TRANSLATOR_MODEL, GEMINI_REST_BASE
+from app.stt.gemini_stt import resolve_gemini_api_key
+from app.core.runtime_log import log_event
+from app.llm.translator_gemini import DEFAULT_TRANSLATOR_MODEL, GEMINI_REST_BASE
 
 VALID_NODE_TYPES = frozenset({"project", "feature", "issue", "commit", "metric", "concept"})
 VALID_EDGE_RELS = frozenset(
@@ -575,6 +576,66 @@ class KnowledgeGraph:
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [t for _, _, t in scored[:max_terms]]
 
+    def resolve_hotwords_audit(
+        self,
+        *,
+        stt_max: int = 25,
+        pinned_max: int = 15,
+        noisy_short_terms: frozenset[str] = frozenset(
+            {"mb", "gb", "kb", "ms", "hz", "ui", "id", "ok", "pr"}
+        ),
+    ) -> dict[str, Any]:
+        """Return 3-tier hotword resolution breakdown with scores and filtered-out reasons."""
+        pool, node_freq, project_keys = self._collect_term_pool()
+        scores: dict[str, float] = {}
+        filtered_out: list[dict[str, str]] = []
+        eligible: list[tuple[float, int, str]] = []
+        for idx, term in enumerate(pool):
+            cleaned = re.sub(r"\s+", " ", term).strip()
+            if len(cleaned) < 3:
+                filtered_out.append({"term": cleaned or term, "reason": "too_short_lt_3"})
+                continue
+            if cleaned.lower() in noisy_short_terms:
+                filtered_out.append({"term": cleaned, "reason": "noisy_short_keyterm"})
+                continue
+            if not _is_valid_hotword_candidate(cleaned):
+                filtered_out.append({"term": cleaned, "reason": "invalid_candidate"})
+                continue
+            tk = _norm_key(cleaned)
+            score = max(0.0, 3.0 - 0.05 * idx)
+            if tk in project_keys:
+                score += 6.0
+            if _VERSIONED_PRODUCT_RE.fullmatch(cleaned) or _TICKET_RE.fullmatch(cleaned):
+                score += 8.5
+            elif _CAMEL_RE.fullmatch(cleaned):
+                score += 8.0
+            elif " " in cleaned:
+                score += 7.0
+            elif cleaned.isupper() and len(cleaned) >= 3:
+                score += 6.5
+            elif cleaned[0].isupper() and cleaned[1:].islower():
+                score += 4.5
+            else:
+                score += 3.0
+            freq = node_freq.get(tk, 0)
+            if freq >= 2:
+                score += min(4.0, 1.5 * freq)
+            scores[cleaned] = round(score, 2)
+            eligible.append((score, idx, cleaned))
+
+        eligible.sort(key=lambda item: (-item[0], item[1]))
+        deepgram_keyterms = [t for _, _, t in eligible[: max(0, stt_max)]]
+        for _, _, overflow_term in eligible[max(0, stt_max) :]:
+            filtered_out.append({"term": overflow_term, "reason": f"over_deepgram_cap_{stt_max}"})
+
+        return {
+            "all_terms": list(self.hotwords),
+            "deepgram_keyterms": deepgram_keyterms,
+            "pinned_terms": self.select_core_terms(pinned_max),
+            "filtered_out": filtered_out,
+            "scores": scores,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "builder": self.builder,
@@ -756,29 +817,75 @@ def build_knowledge_graph_fallback(
     return KnowledgeGraph(nodes=nodes, edges=edges, hotwords=hotwords, builder="local_fallback")
 
 
-def parse_gemini_graph_json(
+def _classify_hotword_rejection(term: str, source_lower: str, source_norm: str) -> str | None:
+    """Return rejection reason if `term` cannot be accepted as a grounded hotword, else None."""
+    cleaned = re.sub(r"\s+", " ", term).strip(" ,.;:()[]{}\"'`#")
+    if not cleaned or len(cleaned) < 2 or len(cleaned) > 42:
+        return "noisy_short"
+    words = cleaned.split()
+    if len(words) > 3:
+        return "noisy_short"
+    low = cleaned.lower()
+    if low in _HOTWORD_STOPWORDS or all(w.lower() in _HOTWORD_STOPWORDS for w in words):
+        return "stopword"
+    if len(words) == 1 and cleaned.isupper() and cleaned in _ACRONYM_STOPWORDS:
+        return "stopword"
+    if len(words) == 1 and cleaned.islower() and len(cleaned) < 4:
+        return "noisy_short"
+    if not re.search(r"[A-Za-z]", cleaned):
+        return "noisy_short"
+    if not _is_grounded_in_source(cleaned, source_lower, source_norm):
+        return "ungrounded_hallucination"
+    return None
+
+
+def parse_gemini_graph_json_with_report(
     raw_json: str,
     source_text: str,
     *,
     max_hotwords: int | None = None,
-) -> KnowledgeGraph | None:
-    """Validate and construct a `KnowledgeGraph` from Gemini's JSON payload.
+) -> tuple[KnowledgeGraph | None, dict[str, Any]]:
+    """Validate Gemini's JSON payload and return `(KnowledgeGraph | None, sanitization_report)`."""
+    report: dict[str, Any] = {
+        "gemini_raw_parsed": None,
+        "nodes_raw_count": 0,
+        "nodes_kept_count": 0,
+        "nodes_dropped": [],
+        "node_ids_renamed": [],
+        "facts_truncated": [],
+        "facts_cleaned_diffs": [],
+        "edges_raw_count": 0,
+        "edges_kept_count": 0,
+        "edges_dropped": [],
+        "edge_rels_coerced": [],
+        "edge_weights_clamped": [],
+        "hotwords_audit": {
+            "gemini_suggested": [],
+            "gemini_accepted": [],
+            "gemini_rejected": [],
+            "regex_added": [],
+        },
+        "fallback_reason": None,
+    }
 
-    Returns `None` if JSON is malformed or contains zero usable nodes.
-    """
     cleaned = raw_json.strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
     try:
         payload = json.loads(cleaned)
     except Exception:
-        return None
+        report["fallback_reason"] = "invalid_json"
+        return None, report
     if not isinstance(payload, dict):
-        return None
+        report["fallback_reason"] = "non_object_json"
+        return None, report
 
+    report["gemini_raw_parsed"] = payload
     raw_nodes = payload.get("nodes")
     if not isinstance(raw_nodes, list) or not raw_nodes:
-        return None
+        report["fallback_reason"] = "empty_nodes"
+        return None, report
 
+    report["nodes_raw_count"] = len(raw_nodes)
     gemini_hw = payload.get("hotwords")
     hw_candidates = [str(x) for x in gemini_hw if isinstance(x, str)] if isinstance(gemini_hw, list) else []
     source_lower = source_text.lower()
@@ -787,17 +894,104 @@ def parse_gemini_graph_json(
     nodes: list[GraphNode] = []
     valid_ids: set[str] = set()
     extra_node_terms: list[str] = []
-    for idx, item in enumerate(raw_nodes[:24], start=1):
+
+    for idx, item in enumerate(raw_nodes, start=1):
+        if idx > 24:
+            title_preview = str(item.get("title") or "").strip() if isinstance(item, dict) else ""
+            id_preview = str(item.get("id") or f"n{idx}").strip() if isinstance(item, dict) else f"n{idx}"
+            report["nodes_dropped"].append(
+                {"index": idx - 1, "id": id_preview, "title": title_preview, "reason": "over_cap_24"}
+            )
+            continue
         if not isinstance(item, dict):
+            report["nodes_dropped"].append(
+                {"index": idx - 1, "id": "", "title": "", "reason": "not_dict"}
+            )
             continue
         title = str(item.get("title") or "").strip()
         if not title:
+            report["nodes_dropped"].append(
+                {
+                    "index": idx - 1,
+                    "id": str(item.get("id") or ""),
+                    "title": "",
+                    "reason": "empty_title",
+                }
+            )
             continue
-        node_id = str(item.get("id") or f"n{idx}").strip()[:64]
-        if node_id in valid_ids:
-            node_id = f"{node_id}_{idx}"
+        raw_id = str(item.get("id") or "").strip()
+        node_id = (raw_id or f"n{idx}")[:64]
+        if not raw_id:
+            report["node_ids_renamed"].append(
+                {"old_id": "", "new_id": node_id, "reason": "missing_id"}
+            )
+        elif node_id in valid_ids:
+            renamed_id = f"{node_id}_{idx}"
+            report["node_ids_renamed"].append(
+                {"old_id": node_id, "new_id": renamed_id, "reason": "duplicate_id"}
+            )
+            node_id = renamed_id
+
         raw_facts = item.get("facts")
-        facts_list = [str(f) for f in raw_facts if isinstance(f, (str, int, float))] if isinstance(raw_facts, list) else []
+        facts_list = (
+            [str(f) for f in raw_facts if isinstance(f, (str, int, float))]
+            if isinstance(raw_facts, list)
+            else []
+        )
+        # Audit fact cleaning & 8-fact truncation before GraphNode.create
+        unique_cleaned_facts: list[str] = []
+        seen_fact_keys: set[str] = set()
+        for rf in facts_list:
+            cf = _clean_fact_text(rf)
+            fk = _norm_key(cf)
+            if not cf or not fk:
+                report["facts_cleaned_diffs"].append(
+                    {
+                        "node_id": node_id,
+                        "before": rf,
+                        "after": "",
+                        "raw": rf,
+                        "cleaned": "",
+                        "reason": "empty_after_clean",
+                    }
+                )
+                continue
+            if fk in seen_fact_keys:
+                report["facts_cleaned_diffs"].append(
+                    {
+                        "node_id": node_id,
+                        "before": rf,
+                        "after": cf,
+                        "raw": rf,
+                        "cleaned": cf,
+                        "reason": "duplicate_fact",
+                    }
+                )
+                continue
+            seen_fact_keys.add(fk)
+            if cf != rf.strip():
+                report["facts_cleaned_diffs"].append(
+                    {
+                        "node_id": node_id,
+                        "before": rf,
+                        "after": cf,
+                        "raw": rf,
+                        "cleaned": cf,
+                        "reason": "normalized",
+                    }
+                )
+            unique_cleaned_facts.append(cf)
+        if len(unique_cleaned_facts) > 8:
+            report["facts_truncated"].append(
+                {
+                    "node_id": node_id,
+                    "before": len(unique_cleaned_facts),
+                    "after": 8,
+                    "raw_count": len(unique_cleaned_facts),
+                    "kept_count": 8,
+                }
+            )
+
         summary_str = str(item.get("summary") or "")
         raw_node_terms = item.get("terms")
         node_term_hints = (
@@ -828,31 +1022,103 @@ def parse_gemini_graph_json(
         valid_ids.add(node.id)
         nodes.append(node)
 
+    report["nodes_kept_count"] = len(nodes)
     if not nodes:
-        return None
+        report["fallback_reason"] = "zero_usable_nodes"
+        return None, report
 
     edges: list[GraphEdge] = []
     seen_e: set[tuple[str, str, str]] = set()
     raw_edges = payload.get("edges")
     if isinstance(raw_edges, list):
-        for item in raw_edges[:64]:
+        report["edges_raw_count"] = len(raw_edges)
+        for e_idx, item in enumerate(raw_edges):
+            if e_idx >= 64:
+                report["edges_dropped"].append(
+                    {
+                        "src": str(item.get("src") or "") if isinstance(item, dict) else "",
+                        "dst": str(item.get("dst") or "") if isinstance(item, dict) else "",
+                        "rel": str(item.get("rel") or "") if isinstance(item, dict) else "",
+                        "reason": "over_cap_64",
+                    }
+                )
+                continue
             if not isinstance(item, dict):
+                report["edges_dropped"].append(
+                    {"src": "", "dst": "", "rel": "", "reason": "not_dict"}
+                )
                 continue
             src = str(item.get("src") or "").strip()
             dst = str(item.get("dst") or "").strip()
-            if src not in valid_ids or dst not in valid_ids or src == dst:
+            raw_rel = str(item.get("rel") or "related_to").strip().lower()
+            if src == dst:
+                report["edges_dropped"].append(
+                    {"src": src, "dst": dst, "rel": raw_rel, "reason": "self_loop"}
+                )
                 continue
-            rel = str(item.get("rel") or "related_to").strip().lower()
+            if src not in valid_ids or dst not in valid_ids:
+                report["edges_dropped"].append(
+                    {"src": src, "dst": dst, "rel": raw_rel, "reason": "dangling_src_or_dst"}
+                )
+                continue
+            rel = raw_rel
             if rel not in VALID_EDGE_RELS:
                 rel = "related_to"
+                report["edge_rels_coerced"].append(
+                    {
+                        "src": src,
+                        "dst": dst,
+                        "raw_rel": raw_rel,
+                        "new_rel": rel,
+                        "coerced_rel": rel,
+                    }
+                )
+            raw_w = item.get("weight", 0.7)
             try:
-                weight = max(0.1, min(1.0, float(item.get("weight", 0.7))))
+                parsed_w = float(raw_w)
+                weight = max(0.1, min(1.0, parsed_w))
+                if abs(weight - parsed_w) > 1e-9:
+                    report["edge_weights_clamped"].append(
+                        {"src": src, "dst": dst, "raw_weight": raw_w, "clamped_weight": weight}
+                    )
             except (TypeError, ValueError):
                 weight = 0.7
+                report["edge_weights_clamped"].append(
+                    {"src": src, "dst": dst, "raw_weight": raw_w, "clamped_weight": weight}
+                )
             key = (src, dst, rel)
-            if key not in seen_e:
-                seen_e.add(key)
-                edges.append(GraphEdge(src=src, dst=dst, rel=rel, weight=weight))
+            if key in seen_e:
+                report["edges_dropped"].append(
+                    {"src": src, "dst": dst, "rel": rel, "reason": "duplicate"}
+                )
+                continue
+            seen_e.add(key)
+            edges.append(GraphEdge(src=src, dst=dst, rel=rel, weight=weight))
+
+    report["edges_kept_count"] = len(edges)
+
+    # Audit Gemini hotwords vs grounded regex extraction
+    gemini_suggested: list[str] = []
+    seen_sugg: set[str] = set()
+    for term in hw_candidates + extra_node_terms:
+        cleaned_t = re.sub(r"\s+", " ", term).strip()
+        low_t = cleaned_t.lower()
+        if cleaned_t and low_t not in seen_sugg:
+            seen_sugg.add(low_t)
+            gemini_suggested.append(cleaned_t)
+
+    gemini_accepted: list[str] = []
+    gemini_accepted_keys: set[str] = set()
+    gemini_rejected: list[dict[str, str]] = []
+    for term in gemini_suggested:
+        rej_reason = _classify_hotword_rejection(term, source_lower, source_norm)
+        if rej_reason is not None:
+            gemini_rejected.append({"term": term, "reason": rej_reason})
+        else:
+            gemini_accepted.append(term)
+            tk = _norm_key(term)
+            if tk:
+                gemini_accepted_keys.add(tk)
 
     all_gemini_terms = (hw_candidates + extra_node_terms) or None
     hotwords = extract_verified_hotwords(
@@ -860,7 +1126,30 @@ def parse_gemini_graph_json(
         gemini_terms=all_gemini_terms,
         max_terms=max_hotwords,
     )
-    return KnowledgeGraph(nodes=nodes, edges=edges, hotwords=hotwords, builder="gemini")
+    regex_added = [hw for hw in hotwords if _norm_key(hw) not in gemini_accepted_keys]
+    report["hotwords_audit"] = {
+        "gemini_suggested": gemini_suggested,
+        "gemini_accepted": gemini_accepted,
+        "gemini_rejected": gemini_rejected,
+        "regex_added": regex_added,
+    }
+    return KnowledgeGraph(nodes=nodes, edges=edges, hotwords=hotwords, builder="gemini"), report
+
+
+def parse_gemini_graph_json(
+    raw_json: str,
+    source_text: str,
+    *,
+    max_hotwords: int | None = None,
+) -> KnowledgeGraph | None:
+    """Validate and construct a `KnowledgeGraph` from Gemini's JSON payload.
+
+    Returns `None` if JSON is malformed or contains zero usable nodes.
+    """
+    graph, _report = parse_gemini_graph_json_with_report(
+        raw_json, source_text, max_hotwords=max_hotwords
+    )
+    return graph
 
 
 _GRAPH_PROMPT_TEMPLATE = """You are building a concise Knowledge Graph for a live English technical meeting teleprompter.
@@ -905,6 +1194,8 @@ class KnowledgeGraphBuilder:
         api_key_provider: Callable[[], str | None] = resolve_gemini_api_key,
         timeout_s: float = DEFAULT_GRAPH_TIMEOUT_S,
         max_hotwords: int | None = None,
+        event_bus: Any | None = None,
+        emit_graph_event: bool = True,
     ) -> None:
         self._model = model or os.environ.get("FLUENCIEER_GRAPH_MODEL", DEFAULT_TRANSLATOR_MODEL)
         self._owns_client = http_client is None
@@ -914,20 +1205,79 @@ class KnowledgeGraphBuilder:
         )
         self._api_key_provider = api_key_provider
         self._max_hotwords = max_hotwords
+        self._event_bus = event_bus
+        self._emit_graph_event = emit_graph_event
+        self.last_sanitization_report: dict[str, Any] | None = None
+        self.last_gemini_call: dict[str, Any] | None = None
+        self.last_build_ms: float = 0.0
+        self.last_fallback_reason: str | None = None
 
-    async def build(self, raw_text: str, *, use_gemini: bool = True) -> KnowledgeGraph:
+    async def build(
+        self,
+        raw_text: str,
+        *,
+        use_gemini: bool = True,
+        emit_graph_event: bool | None = None,
+    ) -> KnowledgeGraph:
         """Build a `KnowledgeGraph` from pre-meeting notes / GitHub context."""
+        should_emit = self._emit_graph_event if emit_graph_event is None else emit_graph_event
         t0 = time.perf_counter()
+        self.last_sanitization_report = None
+        self.last_gemini_call = None
+        self.last_fallback_reason = None
+
         if not raw_text or not raw_text.strip():
+            self.last_build_ms = 0.0
+            self.last_fallback_reason = "empty_document"
             return KnowledgeGraph(builder="local_fallback")
 
         api_key = self._api_key_provider() if use_gemini else None
+        fallback_reason: str | None = None
+        report: dict[str, Any] | None = None
+
         if api_key:
+            doc_slice = raw_text[:MAX_DOC_CHARS_FOR_GEMINI]
+            prompt_text = _GRAPH_PROMPT_TEMPLATE.format(document=doc_slice)
+            call_id = f"graph-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+            call_url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
+            t_call = time.perf_counter()
+            custom_call = (
+                "_call_gemini" in self.__dict__
+                or type(self)._call_gemini is not KnowledgeGraphBuilder._call_gemini
+            )
             try:
-                raw_json = await self._call_gemini(raw_text[:MAX_DOC_CHARS_FOR_GEMINI], api_key)
-                graph = parse_gemini_graph_json(raw_json, raw_text, max_hotwords=self._max_hotwords)
+                if custom_call:
+                    raw_json = await self._call_gemini(doc_slice, api_key)
+                    call_meta: dict[str, Any] = {
+                        "call_id": call_id,
+                        "purpose": "graph_build",
+                        "model": self._model,
+                        "url": call_url,
+                        "latency_ms": round((time.perf_counter() - t_call) * 1000.0, 2),
+                        "http_status": 200,
+                        "finish_reason": "STOP",
+                        "usage_metadata": {},
+                        "rate_limited_backoff_s": 0.0,
+                        "error": None,
+                        "request_prompt": prompt_text,
+                        "raw_response_text": raw_json,
+                    }
+                else:
+                    raw_json, call_meta = await self._call_gemini_detailed(
+                        doc_slice, api_key, call_id=call_id, prompt_text=prompt_text
+                    )
+                self.last_gemini_call = call_meta
+                if self._event_bus is not None:
+                    self._event_bus.emit("gemini.call", call_meta)
+
+                graph, report = parse_gemini_graph_json_with_report(
+                    raw_json, raw_text, max_hotwords=self._max_hotwords
+                )
                 if graph is not None:
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    self.last_build_ms = elapsed_ms
+                    self.last_sanitization_report = report
+                    self.last_fallback_reason = None
                     log_event(
                         "GRAPH/BUILD",
                         "built via gemini",
@@ -936,13 +1286,83 @@ class KnowledgeGraphBuilder:
                         hotwords=len(graph.hotwords),
                         elapsed_ms=elapsed_ms,
                     )
+                    if self._event_bus is not None and should_emit:
+                        self._event_bus.emit(
+                            "graph.built",
+                            {
+                                "builder": graph.builder,
+                                "fallback_reason": None,
+                                "build_ms": elapsed_ms,
+                                "embed_ms": 0.0,
+                                "embed_backend": "bm25_only",
+                                "graph": graph.to_dict(),
+                                "sanitization_report": report,
+                            },
+                        )
                     return graph
+                fallback_reason = str((report or {}).get("fallback_reason") or "invalid_json")
                 log_event("GRAPH/BUILD", "gemini returned invalid graph JSON -> fallback")
             except Exception as exc:
-                log_event("GRAPH/BUILD", "gemini graph build failed -> fallback", err=type(exc).__name__)
+                err_name = type(exc).__name__
+                http_status = (
+                    exc.response.status_code
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+                    else None
+                )
+                fallback_reason = (
+                    f"http_error:{http_status}" if http_status is not None else f"exception:{err_name}"
+                )
+                if self.last_gemini_call is None:
+                    call_meta = {
+                        "call_id": call_id,
+                        "purpose": "graph_build",
+                        "model": self._model,
+                        "url": call_url,
+                        "latency_ms": round((time.perf_counter() - t_call) * 1000.0, 2),
+                        "http_status": http_status,
+                        "finish_reason": None,
+                        "usage_metadata": {},
+                        "rate_limited_backoff_s": 0.0,
+                        "error": f"{err_name}: {str(exc)[:180]}",
+                        "request_prompt": prompt_text,
+                        "raw_response_text": "",
+                    }
+                    self.last_gemini_call = call_meta
+                    if self._event_bus is not None:
+                        self._event_bus.emit("gemini.call", call_meta)
+                log_event("GRAPH/BUILD", "gemini graph build failed -> fallback", err=err_name)
+        else:
+            fallback_reason = "use_gemini_disabled" if not use_gemini else "no_api_key"
 
         graph = build_knowledge_graph_fallback(raw_text, max_hotwords=self._max_hotwords)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        if report is None:
+            report = {
+                "gemini_raw_parsed": None,
+                "nodes_raw_count": len(graph.nodes),
+                "nodes_kept_count": len(graph.nodes),
+                "nodes_dropped": [],
+                "node_ids_renamed": [],
+                "facts_truncated": [],
+                "facts_cleaned_diffs": [],
+                "edges_raw_count": len(graph.edges),
+                "edges_kept_count": len(graph.edges),
+                "edges_dropped": [],
+                "edge_rels_coerced": [],
+                "edge_weights_clamped": [],
+                "hotwords_audit": {
+                    "gemini_suggested": [],
+                    "gemini_accepted": [],
+                    "gemini_rejected": [],
+                    "regex_added": list(graph.hotwords),
+                },
+                "fallback_reason": fallback_reason,
+            }
+        else:
+            report["fallback_reason"] = fallback_reason
+        self.last_sanitization_report = report
+        self.last_build_ms = elapsed_ms
+        self.last_fallback_reason = fallback_reason
         log_event(
             "GRAPH/BUILD",
             "built via local_fallback",
@@ -951,29 +1371,99 @@ class KnowledgeGraphBuilder:
             hotwords=len(graph.hotwords),
             elapsed_ms=elapsed_ms,
         )
+        if self._event_bus is not None and should_emit:
+            self._event_bus.emit(
+                "graph.built",
+                {
+                    "builder": graph.builder,
+                    "fallback_reason": fallback_reason,
+                    "build_ms": elapsed_ms,
+                    "embed_ms": 0.0,
+                    "embed_backend": "bm25_only",
+                    "graph": graph.to_dict(),
+                    "sanitization_report": report,
+                },
+            )
         return graph
 
-    async def _call_gemini(self, document: str, api_key: str) -> str:
+    async def _call_gemini_detailed(
+        self,
+        document: str,
+        api_key: str,
+        *,
+        call_id: str,
+        prompt_text: str,
+    ) -> tuple[str, dict[str, Any]]:
         url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
         body = {
-            "contents": [{"parts": [{"text": _GRAPH_PROMPT_TEMPLATE.format(document=document)}]}],
+            "contents": [{"parts": [{"text": prompt_text}]}],
             "generationConfig": {
                 "temperature": 0.1,
                 "responseMimeType": "application/json",
             },
         }
+        t0 = time.perf_counter()
         resp = await self._client.post(
             url,
             headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
             json=body,
         )
-        resp.raise_for_status()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if resp.status_code != 200:
+            call_meta = {
+                "call_id": call_id,
+                "purpose": "graph_build",
+                "model": self._model,
+                "url": url,
+                "latency_ms": latency_ms,
+                "http_status": resp.status_code,
+                "finish_reason": None,
+                "usage_metadata": {},
+                "rate_limited_backoff_s": 0.0,
+                "error": f"HTTP {resp.status_code}",
+                "request_prompt": prompt_text,
+                "raw_response_text": resp.text[:2000] if getattr(resp, "text", None) else "",
+            }
+            self.last_gemini_call = call_meta
+            if self._event_bus is not None:
+                self._event_bus.emit("gemini.call", call_meta)
+            resp.raise_for_status()
+
         data = resp.json()
         candidates = data.get("candidates") or []
-        if not candidates:
-            return ""
-        parts = (candidates[0].get("content") or {}).get("parts") or []
-        return "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+        usage_metadata = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        finish_reason = (
+            candidates[0].get("finishReason")
+            if candidates and isinstance(candidates[0], dict)
+            else None
+        )
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+        call_meta = {
+            "call_id": call_id,
+            "purpose": "graph_build",
+            "model": self._model,
+            "url": url,
+            "latency_ms": latency_ms,
+            "http_status": resp.status_code,
+            "finish_reason": finish_reason,
+            "usage_metadata": usage_metadata,
+            "rate_limited_backoff_s": 0.0,
+            "error": None,
+            "request_prompt": prompt_text,
+            "raw_response_text": raw_text,
+        }
+        return raw_text, call_meta
+
+    async def _call_gemini(self, document: str, api_key: str) -> str:
+        prompt_text = _GRAPH_PROMPT_TEMPLATE.format(document=document)
+        raw_text, _meta = await self._call_gemini_detailed(
+            document,
+            api_key,
+            call_id=f"graph-{int(time.time() * 1000)}",
+            prompt_text=prompt_text,
+        )
+        return raw_text
 
     async def aclose(self) -> None:
         if self._owns_client:

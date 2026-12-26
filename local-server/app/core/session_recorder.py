@@ -17,9 +17,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
-from app.runtime_log import log_event
+from app.core.runtime_log import log_event
 
-DEFAULT_LOGS_DIR = Path(__file__).resolve().parent.parent / "session_logs"
+DEFAULT_LOGS_DIR = Path(__file__).resolve().parents[2] / "session_logs"
 
 
 class SessionRecorder:

@@ -16,7 +16,7 @@ from datetime import date, timedelta
 
 import numpy as np
 
-from app.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
+from app.knowledge.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
 
 _HEADING_RE = re.compile(r"^(?:#{1,6}\s+.+|(?:\d+\.)+\s+[A-Z].+|[A-Z][A-Za-z0-9 /\-]{2,60}:)$")
 _ISSUE_HEADING_RE = re.compile(
@@ -469,21 +469,6 @@ class LocalDocumentRetriever:
     @property
     def total_tokens(self) -> int:
         return sum(c.token_count for c in self._chunks)
-
-    def format_all_clean(self, *, max_tokens: int = 1250) -> str | None:
-        """If the full cleaned document fits within `max_tokens`, return ALL of it for Pinned Prefix."""
-        if not self._chunks:
-            return None
-        # Order: concrete open tasks first, then epics, then closed items
-        ordered = sorted(
-            self._chunks,
-            key=lambda c: (1 if c.is_closed else 0, 1 if c.is_epic else 0),
-        )
-        lines = [c.formatted for c in ordered if c.formatted]
-        joined = "\n".join(lines)
-        if _est_tokens(joined) <= max_tokens:
-            return joined
-        return None
 
     def ingest(self, raw_text: str) -> int:
         """Split `raw_text` into section-aware factual chunks and build local BM25 index."""

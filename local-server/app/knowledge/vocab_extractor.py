@@ -12,7 +12,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from app.context_manager import truncate_to_tokens
+from app.memory.context_manager import truncate_to_tokens
 
 _COMMON_STOP = frozenset(
     {

@@ -22,14 +22,15 @@ from dataclasses import dataclass
 import os
 import re
 import time
+import uuid
 from typing import Any
 
 import httpx
 
-from app.clean_cut import contains_cjk
-from app.diagnostics import DiagnosticsBuffer
-from app.gemini_stt import resolve_gemini_api_key
-from app.runtime_log import log_event
+from app.llm.clean_cut import contains_cjk
+from app.core.diagnostics import DiagnosticsBuffer
+from app.stt.gemini_stt import resolve_gemini_api_key
+from app.core.runtime_log import log_event
 
 DEFAULT_TRANSLATOR_MODEL = "gemini-3.5-flash-lite"
 GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -76,9 +77,11 @@ class GeminiFlashTranslator:
         model: str | None = None,
         http_client: httpx.AsyncClient | None = None,
         api_key_provider: Callable[[], str | None] = resolve_gemini_api_key,
+        event_bus: Any | None = None,
     ) -> None:
         self._diagnostics = diagnostics
         self._on_translation = on_translation
+        self._event_bus = event_bus
         self._model = model or os.environ.get("FLUENCIEER_TRANSLATE_MODEL", DEFAULT_TRANSLATOR_MODEL)
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
@@ -138,7 +141,7 @@ class GeminiFlashTranslator:
         if self._owns_client:
             await self._client.aclose()
 
-    def schedule_translate(self, text_en: str) -> None:
+    def schedule_translate(self, text_en: str, *, turn_id: int | None = None) -> None:
         """Non-blocking dispatch: cancels any older pending translation and translates `text_en`."""
         if not self._enabled:
             return
@@ -152,11 +155,13 @@ class GeminiFlashTranslator:
         self.cancel_active()
         my_epoch = self._epoch
         self._active_task = asyncio.create_task(
-            self._run_translate(cleaned, my_epoch),
+            self._run_translate(cleaned, my_epoch, turn_id=turn_id),
             name=f"gemini-translate-{my_epoch}",
         )
 
-    async def translate_once(self, text_en: str) -> TranslationResult | None:
+    async def translate_once(
+        self, text_en: str, *, turn_id: int | None = None
+    ) -> TranslationResult | None:
         """Direct awaitable translation (used by tests & internal runner)."""
         cleaned = re.sub(r"\s+", " ", text_en).strip()
         if not cleaned or not self._enabled:
@@ -166,12 +171,26 @@ class GeminiFlashTranslator:
         cached_vi = self._cache.get(cache_key)
         if cached_vi is not None:
             self._cache.move_to_end(cache_key)
-            return TranslationResult(
+            res = TranslationResult(
                 source_en=cleaned,
                 text_vi=cached_vi,
                 latency_ms=0.0,
                 cached=True,
             )
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "stt.translation",
+                    {
+                        "turn_id": turn_id,
+                        "engine": "gemini",
+                        "text_en": cleaned,
+                        "text_vi": cached_vi,
+                        "latency_ms": 0.0,
+                        "cached": True,
+                    },
+                    turn_id=turn_id,
+                )
+            return res
 
         api_key = self._api_key_provider()
         if not api_key:
@@ -179,6 +198,7 @@ class GeminiFlashTranslator:
 
         t0 = time.perf_counter()
         url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
+        call_id = f"trans-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
         context_hint = (
             f" Meeting/product context (use for accurate domain meaning, do not summarize): {self._summary}."
             if self._summary
@@ -195,6 +215,7 @@ class GeminiFlashTranslator:
             "Keep IT acronyms, product names, and code/ticket IDs in English."
             f"{context_hint}{vocab_hint} Output ONLY the Vietnamese translation, no explanations."
         )
+        full_prompt_text = f"[SYSTEM]\n{system_prompt}\n\n[USER]\n{cleaned}"
         body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": cleaned}]}],
@@ -210,26 +231,103 @@ class GeminiFlashTranslator:
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                 json=body,
             )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if resp.status_code == 429:
                 self._backoff_until = time.monotonic() + RATE_LIMIT_BACKOFF_SEC
                 log_event("STREAM/TRANS", "Gemini Flash rate limited (429) — backing off 30s")
+                if self._event_bus is not None:
+                    self._event_bus.emit(
+                        "gemini.call",
+                        {
+                            "call_id": call_id,
+                            "purpose": "translate",
+                            "model": self._model,
+                            "url": url,
+                            "latency_ms": latency_ms,
+                            "http_status": 429,
+                            "finish_reason": None,
+                            "usage_metadata": {},
+                            "rate_limited_backoff_s": RATE_LIMIT_BACKOFF_SEC,
+                            "error": "HTTP 429 rate limited",
+                            "request_prompt": full_prompt_text,
+                            "raw_response_text": "",
+                        },
+                        turn_id=turn_id,
+                    )
                 return None
-            resp.raise_for_status()
+            if resp.status_code != 200:
+                if self._event_bus is not None:
+                    self._event_bus.emit(
+                        "gemini.call",
+                        {
+                            "call_id": call_id,
+                            "purpose": "translate",
+                            "model": self._model,
+                            "url": url,
+                            "latency_ms": latency_ms,
+                            "http_status": resp.status_code,
+                            "finish_reason": None,
+                            "usage_metadata": {},
+                            "rate_limited_backoff_s": 0.0,
+                            "error": f"HTTP {resp.status_code}",
+                            "request_prompt": full_prompt_text,
+                            "raw_response_text": "",
+                        },
+                        turn_id=turn_id,
+                    )
+                resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates") or []
-            if not candidates:
-                return None
-            parts = ((candidates[0].get("content") or {}).get("parts")) or []
+            usage_metadata = (
+                data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+            )
+            finish_reason = (
+                candidates[0].get("finishReason")
+                if candidates and isinstance(candidates[0], dict)
+                else None
+            )
+            parts = (((candidates[0].get("content") or {}).get("parts")) or []) if candidates else []
             raw_vi = "".join(str(p.get("text") or "") for p in parts)
             vi = _clean_translation(raw_vi)
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "gemini.call",
+                    {
+                        "call_id": call_id,
+                        "purpose": "translate",
+                        "model": self._model,
+                        "url": url,
+                        "latency_ms": latency_ms,
+                        "http_status": resp.status_code,
+                        "finish_reason": finish_reason,
+                        "usage_metadata": usage_metadata,
+                        "rate_limited_backoff_s": 0.0,
+                        "error": None if vi else "empty_or_rejected_translation",
+                        "request_prompt": full_prompt_text,
+                        "raw_response_text": raw_vi,
+                    },
+                    turn_id=turn_id,
+                )
             if not vi:
                 return None
 
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             self._cache[cache_key] = vi
             if len(self._cache) > CACHE_MAX_ITEMS:
                 self._cache.popitem(last=False)
             self._diagnostics.record("TRANSLATION_OK", ttft_ms=latency_ms)
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "stt.translation",
+                    {
+                        "turn_id": turn_id,
+                        "engine": "gemini",
+                        "text_en": cleaned,
+                        "text_vi": vi,
+                        "latency_ms": latency_ms,
+                        "cached": False,
+                    },
+                    turn_id=turn_id,
+                )
             return TranslationResult(
                 source_en=cleaned,
                 text_vi=vi,
@@ -247,12 +345,34 @@ class GeminiFlashTranslator:
             )
             return None
         except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             log_event("STREAM/TRANS", "translation skipped", err=type(exc).__name__)
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "gemini.call",
+                    {
+                        "call_id": call_id,
+                        "purpose": "translate",
+                        "model": self._model,
+                        "url": url,
+                        "latency_ms": latency_ms,
+                        "http_status": None,
+                        "finish_reason": None,
+                        "usage_metadata": {},
+                        "rate_limited_backoff_s": 0.0,
+                        "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+                        "request_prompt": full_prompt_text,
+                        "raw_response_text": "",
+                    },
+                    turn_id=turn_id,
+                )
             return None
 
-    async def _run_translate(self, text_en: str, expected_epoch: int) -> None:
+    async def _run_translate(
+        self, text_en: str, expected_epoch: int, *, turn_id: int | None = None
+    ) -> None:
         try:
-            res = await self.translate_once(text_en)
+            res = await self.translate_once(text_en, turn_id=turn_id)
             if res is None or expected_epoch != self._epoch:
                 return
             log_event(

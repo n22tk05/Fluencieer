@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from app.clean_cut import (
+from app.llm.clean_cut import (
     CLAUSE_BREAK_WORDS,
     STOP_WORDS,
     _is_near_duplicate,
@@ -36,10 +36,10 @@ from app.clean_cut import (
     pairwise_max_overlap,
     strip_unmatched_parens,
 )
-from app.context_manager import SlotPrompt
-from app.diagnostics import DiagnosticsBuffer
-from app.gloss_trie import GlossTrie
-from app.runtime_log import log_event
+from app.memory.context_manager import SlotPrompt
+from app.core.diagnostics import DiagnosticsBuffer
+from app.llm.gloss_trie import GlossTrie
+from app.core.runtime_log import log_event
 
 DEFAULT_N_PREDICT = 40
 MAX_SPOKEN_WORDS = 26
@@ -61,6 +61,17 @@ def _normalized_content_words(text: str) -> set[str]:
     }
 
 
+def _spoken_overlap_ratio(candidate: str, reference: str) -> float:
+    """Compute fraction of candidate content words overlapping `reference` (`0.0..1.0`)."""
+    if not candidate or not reference:
+        return 0.0
+    branch_cw = _normalized_content_words(candidate)
+    ref_cw = _normalized_content_words(reference)
+    if len(branch_cw) < 2 or not ref_cw:
+        return 0.0
+    return len(branch_cw & ref_cw) / len(branch_cw)
+
+
 def _exceeds_spoken_repetition(candidate: str, reference: str) -> bool:
     """Return True if >65% of candidate's content words merely echo `reference`.
 
@@ -68,14 +79,7 @@ def _exceeds_spoken_repetition(candidate: str, reference: str) -> bool:
     `min(len(ref), len(branch))` so rich 18-word continuations echoing a 3-word prefix
     are preserved while parrot-echo branches are rejected.
     """
-    if not candidate or not reference:
-        return False
-    branch_cw = _normalized_content_words(candidate)
-    ref_cw = _normalized_content_words(reference)
-    if len(branch_cw) < 2 or not ref_cw:
-        return False
-    overlap_ratio = len(branch_cw & ref_cw) / len(branch_cw)
-    return overlap_ratio > SPOKEN_OVERLAP_REJECT_THRESHOLD
+    return _spoken_overlap_ratio(candidate, reference) > SPOKEN_OVERLAP_REJECT_THRESHOLD
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,10 +147,12 @@ class BranchEngine:
         num_slots: int = 3,
         n_predict: int = DEFAULT_N_PREDICT,
         prefill_debounce_s: float = 0.70,
+        event_bus: Any | None = None,
     ) -> None:
         self._get_client = client_provider
         self._gloss = gloss_trie
         self._diagnostics = diagnostics
+        self._event_bus = event_bus
         self._num_slots = max(1, num_slots)
         self._n_predict = max(6, n_predict)
         self._prefill_debounce_s = prefill_debounce_s
@@ -156,12 +162,21 @@ class BranchEngine:
         self._prefill_task: asyncio.Task[None] | None = None
         # Store only SHA-256 digest (never plaintext transcript) for FR-15 zero-retention
         self._last_prefilled_hash: bytes | None = None
+        self._last_prefilled_head_hash_hex: str = ""
+        self._last_prefill_ms: float = 0.0
+        self._current_turn_id: int | None = None
+
+    def set_turn_id(self, turn_id: int | None) -> None:
+        self._current_turn_id = turn_id
 
     def reset_state(self) -> None:
         """Clear cached prefill digest on session teardown (`FR-15`)."""
         self._last_prefilled_hash = None
+        self._last_prefilled_head_hash_hex = ""
+        self._last_prefill_ms = 0.0
+        self._current_turn_id = None
 
-    def schedule_background_prefill(self, prompt: str) -> None:
+    def schedule_background_prefill(self, prompt: str, *, turn_id: int | None = None) -> None:
         """Debounced 3-slot parallel `n_predict=0` background prefill to keep KV warm."""
         if not prompt:
             return
@@ -173,26 +188,27 @@ class BranchEngine:
             return
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
+        effective_tid = turn_id if turn_id is not None else self._current_turn_id
         self._prefill_task = asyncio.create_task(
-            self._debounced_prefill(prompt), name="branch-bg-prefill"
+            self._debounced_prefill(prompt, turn_id=effective_tid), name="branch-bg-prefill"
         )
 
-    async def _debounced_prefill(self, prompt: str) -> None:
+    async def _debounced_prefill(self, prompt: str, *, turn_id: int | None = None) -> None:
         try:
             if self._prefill_debounce_s > 0:
                 await asyncio.sleep(self._prefill_debounce_s)
-            await self.prefill_all_slots(prompt)
+            await self.prefill_all_slots(prompt, turn_id=turn_id)
         except asyncio.CancelledError:
             return
         except Exception:
             self._diagnostics.record("BG_PREFILL_FAILED", error_code="PREFILL_ERROR")
 
-    async def prefill_all_slots(self, prompt: str) -> float:
+    async def prefill_all_slots(self, prompt: str, *, turn_id: int | None = None) -> float:
         """Warm KV cache across all slots `0..num_slots-1` in parallel (`n_predict=0`)."""
         t0 = time.perf_counter()
         client = self._get_client()
 
-        async def _warm_slot(slot_id: int) -> None:
+        async def _warm_slot(slot_id: int) -> tuple[int, int]:
             resp = await client.post(
                 "/completion",
                 json={
@@ -205,12 +221,42 @@ class BranchEngine:
                 timeout=10.0,
             )
             resp.raise_for_status()
+            try:
+                body = resp.json()
+                if isinstance(body, dict):
+                    timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+                    cache_n = int(timings.get("cache_n", body.get("tokens_cached", 0)) or 0)
+                    prompt_n = int(timings.get("prompt_n", body.get("tokens_evaluated", 0)) or 0)
+                    return cache_n, prompt_n
+            except Exception:
+                pass
+            return 0, 0
 
-        await asyncio.gather(*(_warm_slot(sid) for sid in range(self._num_slots)))
-        self._last_prefilled_hash = hashlib.sha256(prompt.encode("utf-8")).digest()
+        slot_stats = await asyncio.gather(*(_warm_slot(sid) for sid in range(self._num_slots)))
+        digest = hashlib.sha256(prompt.encode("utf-8"))
+        self._last_prefilled_hash = digest.digest()
+        head_hash_hex = digest.hexdigest()[:16]
+        self._last_prefilled_head_hash_hex = head_hash_hex
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self._last_prefill_ms = elapsed_ms
         self._diagnostics.record("BG_PREFILL_OK", ttft_ms=elapsed_ms)
         log_event("INFER/PREFILL", "warmed KV cache", slots=self._num_slots, prefill_ms=elapsed_ms)
+
+        if self._event_bus is not None:
+            registered_hash = self._event_bus.register_prompt_head(prompt, turn_id=turn_id)
+            cache_n = max((c for c, _ in slot_stats), default=0)
+            prompt_n = max((p for _, p in slot_stats), default=0)
+            self._event_bus.emit(
+                "prefill.done",
+                {
+                    "turn_id": turn_id,
+                    "shared_head_hash": registered_hash,
+                    "prefill_ms": elapsed_ms,
+                    "cache_n": cache_n,
+                    "prompt_n": prompt_n,
+                },
+                turn_id=turn_id,
+            )
         return elapsed_ms
 
     async def cancel_active(self) -> float:
@@ -308,13 +354,16 @@ class BranchEngine:
         chained: bool = False,
         slot_prompts: list[SlotPrompt] | None = None,
         on_partial: PartialBranchCallback | None = None,
+        turn_id: int | None = None,
+        kind: str = "pause",
+        waterfall_prefix: dict[str, float] | None = None,
     ) -> BranchGenerationResult:
         """Run parallel 3-branch continuity generation over shared KV-cache slots."""
         _ = chained  # Retained for backward-compatible signature; standalone cue cards do not chain
         await self.cancel_active()
 
         effective_slots = slot_prompts or [
-            SlotPrompt(prompt=prompt, intent_label="Tiếp ý", from_rag=False)
+            SlotPrompt(prompt=prompt, intent_label="Tiếp ý", from_rag=False, shared_head=prompt)
         ]
         task = asyncio.create_task(
             self._run_intent_generation(
@@ -323,6 +372,10 @@ class BranchEngine:
                 spoken_prefix=spoken_prefix,
                 last_user_turn=last_user_turn,
                 on_partial=on_partial,
+                shared_head_fallback=prompt,
+                turn_id=turn_id,
+                kind=kind,
+                waterfall_prefix=waterfall_prefix,
             ),
             name=f"branch-gen-{request_id}",
         )
@@ -354,6 +407,10 @@ class BranchEngine:
         spoken_prefix: str,
         last_user_turn: str = "",
         on_partial: PartialBranchCallback | None,
+        shared_head_fallback: str = "",
+        turn_id: int | None = None,
+        kind: str = "pause",
+        waterfall_prefix: dict[str, float] | None = None,
     ) -> BranchGenerationResult:
         """3-Branch Continuity over a single shared 1-hop Subgraph (`Tiếp ý` / `Mở rộng` / `Bước tiếp`).
 
@@ -363,6 +420,21 @@ class BranchEngine:
         """
         t0 = time.perf_counter()
         active_slots = slot_prompts[: self._num_slots]
+        shared_head_text = (
+            active_slots[0].shared_head
+            if active_slots and active_slots[0].shared_head
+            else shared_head_fallback
+        )
+        shared_head_hash = ""
+        if self._event_bus is not None and shared_head_text:
+            shared_head_hash = self._event_bus.register_prompt_head(
+                shared_head_text, turn_id=turn_id
+            )
+        elif shared_head_text:
+            shared_head_hash = hashlib.sha256(shared_head_text.encode("utf-8")).hexdigest()[:16]
+        kv_head_matched_prefill = bool(
+            shared_head_hash and shared_head_hash == self._last_prefilled_head_hash_hex
+        )
 
         coros = [
             self._stream_completion(
@@ -384,66 +456,132 @@ class BranchEngine:
         kept_norms: list[str] = []
         kept_word_sets: list[set[str]] = []
         rag_labels: list[str] = []
+        slot_telemetry: list[dict[str, Any]] = []
+        total_gloss_ms = 0.0
 
         for idx, res in enumerate(raw_results):
             sp = active_slots[idx]
+            temp = SLOT_TEMPERATURES[min(idx, len(SLOT_TEMPERATURES) - 1)]
             raw_text = str(res.get("raw_text") or "")
+            hit_limit = bool(res.get("hit_limit"))
             sentence = clean_complete_sentence(
                 raw_text,
-                bool(res.get("hit_limit")),
+                hit_limit,
                 max_words=MAX_SPOKEN_WORDS,
                 max_sentences=MAX_SPOKEN_SENTENCES,
             )
+            raw_first_line = raw_text.strip().split("\n", 1)[0].strip()
+            raw_sent_ends = list(_COMPLETED_SENTENCE_BREAK_RE.finditer(raw_first_line))
+            clean_sent_count = len(_COMPLETED_SENTENCE_BREAK_RE.findall(sentence)) if sentence else 0
+            has_trailing_after_s1 = (
+                bool(raw_sent_ends) and bool(raw_first_line[raw_sent_ends[0].end() :].strip())
+            )
+            clean_cut_fell_back_to_s1 = bool(
+                sentence and clean_sent_count == 1 and has_trailing_after_s1
+            )
+
+            slot_tail_text = sp.slot_tail
+            if not slot_tail_text and shared_head_text and sp.prompt.startswith(shared_head_text):
+                slot_tail_text = sp.prompt[len(shared_head_text) :]
+
+            ov_spoken = _spoken_overlap_ratio(sentence, spoken_prefix) if sentence else 0.0
+            ov_last_user = _spoken_overlap_ratio(sentence, last_user_turn) if sentence else 0.0
+            if ov_spoken >= ov_last_user and spoken_prefix:
+                ref_source = "spoken_prefix"
+                overlap_ratio = ov_spoken
+            elif last_user_turn:
+                ref_source = "last_user_turn"
+                overlap_ratio = ov_last_user
+            else:
+                ref_source = "none"
+                overlap_ratio = 0.0
+            anti_repeat_dropped = overlap_ratio > SPOKEN_OVERLAP_REJECT_THRESHOLD
+
+            drop_reason: str | None = None
+            assigned_branch_id: int | None = None
+            gloss_detail: dict[str, Any] = {"text_vi": "", "matched_terms": [], "gloss_ms": 0.0}
+
             if not sentence or contains_cjk(sentence):
-                continue
-            ok_sp, sp_reason = is_speakable(sentence, allow_single_fact=False)
-            if not ok_sp:
-                continue
+                drop_reason = "cjk_or_empty"
+            else:
+                ok_sp, sp_reason = is_speakable(sentence, allow_single_fact=False)
+                if not ok_sp:
+                    drop_reason = f"unspeakable:{sp_reason}"
+                elif anti_repeat_dropped:
+                    drop_reason = "anti_repeat"
+                else:
+                    norm_p = _norm_no_articles(sentence)
+                    if not norm_p:
+                        drop_reason = "empty_norm"
+                    else:
+                        is_dup = False
+                        for existing_norm in kept_norms:
+                            if (
+                                norm_p == existing_norm
+                                or norm_p.startswith(existing_norm + " ")
+                                or existing_norm.startswith(norm_p + " ")
+                                or _is_near_duplicate(norm_p, existing_norm)
+                            ):
+                                is_dup = True
+                                break
+                        cset = content_word_set(sentence)
+                        if not is_dup and cset:
+                            for prev_set in kept_word_sets:
+                                if prev_set and (len(cset & prev_set) / min(len(cset), len(prev_set))) > 0.72:
+                                    is_dup = True
+                                    break
+                        if is_dup:
+                            drop_reason = "duplicate"
+                        else:
+                            kept_norms.append(norm_p)
+                            kept_word_sets.append(cset)
+                            if sp.from_rag and sp.intent_label:
+                                rag_labels.append(sp.intent_label)
+                            if hasattr(self._gloss, "lookup_detailed"):
+                                gloss_detail = self._gloss.lookup_detailed(sentence)
+                            else:
+                                gloss_detail = {
+                                    "text_vi": self._gloss.lookup(sentence),
+                                    "matched_terms": [],
+                                    "gloss_ms": 0.0,
+                                }
+                            total_gloss_ms += float(gloss_detail.get("gloss_ms", 0.0))
+                            assigned_branch_id = len(kept_options) + 1
+                            kept_options.append(
+                                BranchOption(
+                                    id=assigned_branch_id,
+                                    en=sentence,
+                                    gloss=str(gloss_detail.get("text_vi", "")),
+                                    speakable=True,
+                                    speak_reason=sp_reason,
+                                    is_ending=False,
+                                    intent_label=sp.intent_label,
+                                    source_snippet=sp.source_snippet,
+                                )
+                            )
 
-            # Anti-repetition guard: reject branches merely echoing spoken_prefix or latest Me turn
-            if _exceeds_spoken_repetition(sentence, spoken_prefix) or _exceeds_spoken_repetition(
-                sentence, last_user_turn
-            ):
-                continue
-
-            norm_p = _norm_no_articles(sentence)
-            if not norm_p:
-                continue
-            # Deduplicate exact, prefix, near-duplicate, or high semantic overlap across slots
-            is_dup = False
-            for existing_norm in kept_norms:
-                if (
-                    norm_p == existing_norm
-                    or norm_p.startswith(existing_norm + " ")
-                    or existing_norm.startswith(norm_p + " ")
-                    or _is_near_duplicate(norm_p, existing_norm)
-                ):
-                    is_dup = True
-                    break
-            cset = content_word_set(sentence)
-            if not is_dup and cset:
-                for prev_set in kept_word_sets:
-                    if prev_set and (len(cset & prev_set) / min(len(cset), len(prev_set))) > 0.72:
-                        is_dup = True
-                        break
-            if is_dup:
-                continue
-
-            kept_norms.append(norm_p)
-            kept_word_sets.append(cset)
-            if sp.from_rag and sp.intent_label:
-                rag_labels.append(sp.intent_label)
-            kept_options.append(
-                BranchOption(
-                    id=len(kept_options) + 1,
-                    en=sentence,
-                    gloss=self._gloss.lookup(sentence),
-                    speakable=True,
-                    speak_reason=sp_reason,
-                    is_ending=False,
-                    intent_label=sp.intent_label,
-                    source_snippet=sp.source_snippet,
-                )
+            slot_telemetry.append(
+                {
+                    "slot_id": idx,
+                    "branch_id": assigned_branch_id,
+                    "intent_label": sp.intent_label,
+                    "temperature": temp,
+                    "slot_tail_text": slot_tail_text,
+                    "raw_llm_output": raw_text,
+                    "clean_text": sentence,
+                    "clean_cut_fell_back_to_s1": clean_cut_fell_back_to_s1,
+                    "stopped_limit": hit_limit,
+                    "dropped": drop_reason is not None,
+                    "drop_reason": drop_reason,
+                    "anti_repeat": {
+                        "overlap_ratio": round(overlap_ratio, 4),
+                        "threshold": SPOKEN_OVERLAP_REJECT_THRESHOLD,
+                        "dropped": anti_repeat_dropped,
+                        "reference_source": ref_source,
+                    },
+                    "llama_timings": res.get("llama_timings") or {},
+                    "gloss": gloss_detail,
+                }
             )
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -460,6 +598,38 @@ class BranchEngine:
             total_ms=total_ms,
             max_overlap=max_ov,
         )
+
+        if self._event_bus is not None:
+            wp = waterfall_prefix or {}
+            silence_wait_ms = round(float(wp.get("silence_wait_ms", 0.0)), 2)
+            retrieval_ms = round(float(wp.get("retrieval_ms", 0.0)), 2)
+            prefill_ms = round(float(wp.get("prefill_ms", self._last_prefill_ms)), 2)
+            self._event_bus.emit(
+                "branches.generated",
+                {
+                    "turn_id": turn_id,
+                    "request_id": request_id,
+                    "kind": kind,
+                    "mode": mode_tag,
+                    "spoken_prefix": spoken_prefix,
+                    "shared_head_hash": shared_head_hash,
+                    "kv_head_matched_prefill": kv_head_matched_prefill,
+                    "total_ms": total_ms,
+                    "max_overlap": max_ov,
+                    "slots": slot_telemetry,
+                    "branches": [o.to_dict() for o in kept_options],
+                    "waterfall": {
+                        "silence_wait_ms": silence_wait_ms,
+                        "retrieval_ms": retrieval_ms,
+                        "prefill_ms": prefill_ms,
+                        "decode_ms": decode_ms,
+                        "gloss_ms": round(total_gloss_ms, 2),
+                        "total_e2e_ms": round(silence_wait_ms + retrieval_ms + total_ms, 2),
+                    },
+                },
+                turn_id=turn_id,
+            )
+
         return BranchGenerationResult(
             request_id=request_id,
             mode=mode_tag,
@@ -502,6 +672,13 @@ class BranchEngine:
         stopped_eos = False
         ended_sentence = False
         last_partial_words = 0
+        t_req = time.perf_counter()
+        t_first_tok: float | None = None
+        t_abort_start: float | None = None
+        raw_timings: dict[str, Any] = {}
+        tokens_cached_fallback = 0
+        tokens_evaluated_fallback = 0
+        tokens_predicted_fallback = 0
 
         async with client.stream("POST", "/completion", json=payload, timeout=15.0) as resp:
             resp.raise_for_status()
@@ -512,11 +689,23 @@ class BranchEngine:
                 if not data_str or data_str == "[DONE]":
                     continue
                 chunk = json.loads(data_str)
+                if isinstance(chunk.get("timings"), dict):
+                    raw_timings = chunk["timings"]
+                if "tokens_cached" in chunk:
+                    tokens_cached_fallback = int(chunk.get("tokens_cached") or 0)
+                if "tokens_evaluated" in chunk:
+                    tokens_evaluated_fallback = int(chunk.get("tokens_evaluated") or 0)
+                if "tokens_predicted" in chunk:
+                    tokens_predicted_fallback = int(chunk.get("tokens_predicted") or 0)
+
                 piece = chunk.get("content", "")
                 if piece:
+                    if t_first_tok is None:
+                        t_first_tok = time.perf_counter()
                     if contains_cjk(piece):
                         tokens.clear()
                         early_stopped = True
+                        t_abort_start = time.perf_counter()
                         break
                     tokens.append(piece)
                     acc = strip_unmatched_parens((prefix_text + "".join(tokens)).strip())
@@ -533,15 +722,18 @@ class BranchEngine:
                         if completed_sents >= MAX_SPOKEN_SENTENCES or len(words) >= 12:
                             early_stopped = True
                             ended_sentence = True
+                            t_abort_start = time.perf_counter()
                             break
                     elif len(words) >= 12 and re.search(r";\s*$", acc):
                         early_stopped = True
+                        t_abort_start = time.perf_counter()
                         break
 
                     if stop_on_clause_words and len(words) >= 5:
                         last_w = words[-1].strip(".,!?").lower()
                         if last_w in CLAUSE_BREAK_WORDS:
                             early_stopped = True
+                            t_abort_start = time.perf_counter()
                             break
 
                 if chunk.get("stop"):
@@ -557,8 +749,23 @@ class BranchEngine:
                     )
                     break
 
+        t_end = time.perf_counter()
         if not early_stopped and not stopped_eos and len(tokens) >= max(1, self._n_predict - 1):
             hit_limit = True
+
+        cache_n = int(raw_timings.get("cache_n", tokens_cached_fallback) or 0)
+        prompt_n = int(raw_timings.get("prompt_n", tokens_evaluated_fallback) or 0)
+        total_prompt_tok = cache_n + prompt_n
+        kv_hit_pct = round((cache_n / total_prompt_tok) * 100.0, 1) if total_prompt_tok > 0 else 0.0
+        predicted_n = int(raw_timings.get("predicted_n", tokens_predicted_fallback or len(tokens)) or len(tokens))
+        measured_ttft_ms = ((t_first_tok - t_req) * 1000.0) if t_first_tok is not None else ((t_end - t_req) * 1000.0)
+        measured_decode_ms = ((t_end - t_first_tok) * 1000.0) if t_first_tok is not None else 0.0
+        ttft_ms = round(float(raw_timings.get("prompt_ms", measured_ttft_ms) or measured_ttft_ms), 2)
+        decode_ms = round(float(raw_timings.get("predicted_ms", measured_decode_ms) or measured_decode_ms), 2)
+        tok_per_s = raw_timings.get("predicted_per_second")
+        if tok_per_s is None:
+            tok_per_s = (predicted_n / (decode_ms / 1000.0)) if decode_ms > 0.0 else 0.0
+        abort_ms = round((t_end - t_abort_start) * 1000.0, 2) if t_abort_start is not None else 0.0
 
         return {
             "raw_text": "".join(tokens),
@@ -566,4 +773,14 @@ class BranchEngine:
             "stopped_eos": stopped_eos,
             "ended_sentence": ended_sentence,
             "n_tokens": len(tokens),
+            "llama_timings": {
+                "cache_n": cache_n,
+                "prompt_n": prompt_n,
+                "kv_hit_pct": kv_hit_pct,
+                "predicted_n": predicted_n,
+                "ttft_ms": ttft_ms,
+                "decode_ms": decode_ms,
+                "tok_per_s": round(float(tok_per_s), 1),
+                "abort_ms": abort_ms,
+            },
         }

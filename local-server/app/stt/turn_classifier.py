@@ -26,6 +26,7 @@ import re
 import struct
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_HPF_CUTOFF_HZ = 100.0
@@ -165,6 +166,13 @@ class TurnDecision:
     should_commit_turn: bool
     reason: str
     signals: LinguisticSignals
+
+
+def extract_fillers(text: str) -> list[str]:
+    """Return all hesitation filler tokens (`um`, `uh`, `er`, ...) found in `text`."""
+    if not text:
+        return []
+    return [w.lower() for w in _WORD_RE.findall(text) if w.lower() in _FILLER_TOKENS]
 
 
 def strip_fillers(text: str) -> str:
@@ -360,15 +368,20 @@ class TurnClassifier:
         max_thinking_pause_ms: float = MAX_THINKING_PAUSE_MS,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         cutoff_hz: float = DEFAULT_HPF_CUTOFF_HZ,
+        event_bus: Any | None = None,
     ) -> None:
         self.thinking_pause_ms = float(thinking_pause_ms)
         self.complete_turn_end_ms = float(complete_turn_end_ms)
         self.max_thinking_pause_ms = float(max_thinking_pause_ms)
+        self._cutoff_hz = float(cutoff_hz)
+        self._event_bus = event_bus
         self._meter = HighPassRmsMeter(sample_rate=sample_rate, cutoff_hz=cutoff_hz)
 
         self._state: TurnState = TurnState.TURN_END
         self._last_speech_ms: float | None = None
         self._last_rms: float = 0.0
+        self._last_is_speech: bool = False
+        self._last_silence_ms: float = 0.0
         self._current_text: str = ""
         self._triggered_for_text: str = ""
         self._committed_for_turn: bool = True
@@ -377,14 +390,85 @@ class TurnClassifier:
     def state(self) -> TurnState:
         return self._state
 
+    @property
+    def cutoff_hz(self) -> float:
+        return self._cutoff_hz
+
+    @property
+    def noise_floor_rms(self) -> float:
+        return self._meter.noise_floor_rms
+
+    @property
+    def last_rms(self) -> float:
+        return self._last_rms
+
+    @property
+    def last_is_speech(self) -> bool:
+        return self._last_is_speech
+
+    @property
+    def last_silence_ms(self) -> float:
+        return self._last_silence_ms
+
     def reset(self) -> None:
         self._meter.reset()
         self._state = TurnState.TURN_END
         self._last_speech_ms = None
         self._last_rms = 0.0
+        self._last_is_speech = False
+        self._last_silence_ms = 0.0
         self._current_text = ""
         self._triggered_for_text = ""
         self._committed_for_turn = True
+
+    @staticmethod
+    def _state_label(state: TurnState, *, is_idle: bool = False) -> str:
+        if state == TurnState.TURN_END and is_idle:
+            return "IDLE"
+        return state.name
+
+    def _emit_transition_if_needed(
+        self,
+        *,
+        prev_state: TurnState,
+        prev_was_idle: bool,
+        decision: TurnDecision,
+        turn_id: int | None,
+    ) -> TurnDecision:
+        self._last_silence_ms = decision.silence_ms
+        if self._event_bus is None:
+            return decision
+        state_changed = prev_state != decision.state
+        if not state_changed and not decision.should_trigger_suggestions and not decision.should_commit_turn:
+            return decision
+        now_idle = decision.state == TurnState.TURN_END and decision.reason == "idle"
+        from_label = self._state_label(prev_state, is_idle=prev_was_idle)
+        to_label = self._state_label(decision.state, is_idle=now_idle)
+        if from_label == to_label and not decision.should_trigger_suggestions and not decision.should_commit_turn:
+            return decision
+        nf = max(decision.noise_floor_rms, 1e-6)
+        self._event_bus.emit(
+            "turn.transition",
+            {
+                "turn_id": turn_id,
+                "from_state": from_label,
+                "to_state": to_label,
+                "trigger_reason": decision.reason,
+                "silence_ms": round(decision.silence_ms, 1),
+                "rms": round(decision.rms, 5),
+                "noise_floor": round(decision.noise_floor_rms, 5),
+                "snr_ratio": round(decision.rms / nf, 3),
+                "hpf_hz": self._cutoff_hz,
+                "has_filler_tail": decision.signals.has_filler_tail,
+                "has_connector_tail": decision.signals.has_connector_tail,
+                "has_repetition_tail": decision.signals.has_repetition_tail,
+                "clause_complete": decision.signals.clause_complete,
+                "raw_text": decision.signals.raw_text,
+                "clean_text": decision.signals.clean_text,
+            },
+            turn_id=turn_id,
+        )
+        return decision
 
     def update(
         self,
@@ -394,8 +478,11 @@ class TurnClassifier:
         transcript: str | None = None,
         partner_text: str = "",
         partner_speaking_ms: float = 0.0,
+        turn_id: int | None = None,
     ) -> TurnDecision:
         """Advance classifier state with optional mic audio, user transcript, and partner text."""
+        prev_state = self._state
+        prev_was_idle = self._committed_for_turn or self._last_speech_ms is None
         prev_text = self._current_text
         transcript_has_new_text = (
             transcript is not None
@@ -410,6 +497,7 @@ class TurnClassifier:
         if pcm_bytes:
             rms, is_speech = self._meter.process_pcm16(pcm_bytes)
             self._last_rms = rms
+            self._last_is_speech = is_speech
 
         signals = analyze_linguistic_tail(self._current_text)
 
@@ -417,15 +505,20 @@ class TurnClassifier:
             self._last_speech_ms = now_ms
             self._state = TurnState.SPEAKING
             self._committed_for_turn = False
-            return TurnDecision(
-                state=TurnState.SPEAKING,
-                silence_ms=0.0,
-                rms=rms,
-                noise_floor_rms=self._meter.noise_floor_rms,
-                should_trigger_suggestions=False,
-                should_commit_turn=False,
-                reason="mic_speech_active",
-                signals=signals,
+            return self._emit_transition_if_needed(
+                prev_state=prev_state,
+                prev_was_idle=prev_was_idle,
+                decision=TurnDecision(
+                    state=TurnState.SPEAKING,
+                    silence_ms=0.0,
+                    rms=rms,
+                    noise_floor_rms=self._meter.noise_floor_rms,
+                    should_trigger_suggestions=False,
+                    should_commit_turn=False,
+                    reason="mic_speech_active",
+                    signals=signals,
+                ),
+                turn_id=turn_id,
             )
 
         # Avoid idle trap and allow same-turn resume when new transcript text arrives
@@ -436,15 +529,20 @@ class TurnClassifier:
             self._last_speech_ms = now_ms
             self._state = TurnState.SPEAKING
             self._committed_for_turn = False
-            return TurnDecision(
-                state=TurnState.SPEAKING,
-                silence_ms=0.0,
-                rms=rms,
-                noise_floor_rms=self._meter.noise_floor_rms,
-                should_trigger_suggestions=False,
-                should_commit_turn=False,
-                reason="transcript_speech_active",
-                signals=signals,
+            return self._emit_transition_if_needed(
+                prev_state=prev_state,
+                prev_was_idle=prev_was_idle,
+                decision=TurnDecision(
+                    state=TurnState.SPEAKING,
+                    silence_ms=0.0,
+                    rms=rms,
+                    noise_floor_rms=self._meter.noise_floor_rms,
+                    should_trigger_suggestions=False,
+                    should_commit_turn=False,
+                    reason="transcript_speech_active",
+                    signals=signals,
+                ),
+                turn_id=turn_id,
             )
 
         # No active user speech in this tick — compute silence duration.
@@ -460,43 +558,63 @@ class TurnClassifier:
             and not is_partner_backchannel(partner_text, partner_speaking_ms)
             and (signals.word_count > 0 or self._last_speech_ms is not None)
         ):
-            return self._commit_turn(
-                silence_ms=silence_ms,
-                rms=rms,
-                reason="partner_takeover_gap",
-                signals=signals,
+            return self._emit_transition_if_needed(
+                prev_state=prev_state,
+                prev_was_idle=prev_was_idle,
+                decision=self._commit_turn(
+                    silence_ms=silence_ms,
+                    rms=rms,
+                    reason="partner_takeover_gap",
+                    signals=signals,
+                ),
+                turn_id=turn_id,
             )
 
         # Already committed & quiet: stay idle until new speech starts.
         if self._committed_for_turn or self._last_speech_ms is None:
             self._state = TurnState.TURN_END
-            return TurnDecision(
-                state=TurnState.TURN_END,
-                silence_ms=silence_ms,
-                rms=rms,
-                noise_floor_rms=self._meter.noise_floor_rms,
-                should_trigger_suggestions=False,
-                should_commit_turn=False,
-                reason="idle",
-                signals=signals,
+            return self._emit_transition_if_needed(
+                prev_state=prev_state,
+                prev_was_idle=prev_was_idle,
+                decision=TurnDecision(
+                    state=TurnState.TURN_END,
+                    silence_ms=silence_ms,
+                    rms=rms,
+                    noise_floor_rms=self._meter.noise_floor_rms,
+                    should_trigger_suggestions=False,
+                    should_commit_turn=False,
+                    reason="idle",
+                    signals=signals,
+                ),
+                turn_id=turn_id,
             )
 
         # Max lingering pause cap -> auto-promote to TURN_END.
         if silence_ms >= self.max_thinking_pause_ms:
-            return self._commit_turn(
-                silence_ms=silence_ms,
-                rms=rms,
-                reason="max_pause_timeout",
-                signals=signals,
+            return self._emit_transition_if_needed(
+                prev_state=prev_state,
+                prev_was_idle=prev_was_idle,
+                decision=self._commit_turn(
+                    silence_ms=silence_ms,
+                    rms=rms,
+                    reason="max_pause_timeout",
+                    signals=signals,
+                ),
+                turn_id=turn_id,
             )
 
         # Complete clause held past the longer TURN_END threshold -> commit turn.
         if signals.clause_complete and silence_ms >= self.complete_turn_end_ms:
-            return self._commit_turn(
-                silence_ms=silence_ms,
-                rms=rms,
-                reason="clause_complete_silence",
-                signals=signals,
+            return self._emit_transition_if_needed(
+                prev_state=prev_state,
+                prev_was_idle=prev_was_idle,
+                decision=self._commit_turn(
+                    silence_ms=silence_ms,
+                    rms=rms,
+                    reason="clause_complete_silence",
+                    signals=signals,
+                ),
+                turn_id=turn_id,
             )
 
         # Confirmed mid-thought pause (~900ms default) -> trigger cue cards ONCE and hold steady.
@@ -511,28 +629,38 @@ class TurnClassifier:
             )
             if should_trigger:
                 self._triggered_for_text = signals.clean_text
-            return TurnDecision(
-                state=TurnState.THINKING_PAUSE,
-                silence_ms=silence_ms,
-                rms=rms,
-                noise_floor_rms=self._meter.noise_floor_rms,
-                should_trigger_suggestions=should_trigger,
-                should_commit_turn=False,
-                reason="thinking_pause_trigger" if should_trigger else "thinking_pause_hold",
-                signals=signals,
+            return self._emit_transition_if_needed(
+                prev_state=prev_state,
+                prev_was_idle=prev_was_idle,
+                decision=TurnDecision(
+                    state=TurnState.THINKING_PAUSE,
+                    silence_ms=silence_ms,
+                    rms=rms,
+                    noise_floor_rms=self._meter.noise_floor_rms,
+                    should_trigger_suggestions=should_trigger,
+                    should_commit_turn=False,
+                    reason="thinking_pause_trigger" if should_trigger else "thinking_pause_hold",
+                    signals=signals,
+                ),
+                turn_id=turn_id,
             )
 
         # Brief breathing gap (< thinking_pause_ms): stay in SPEAKING to prevent flicker.
         self._state = TurnState.SPEAKING
-        return TurnDecision(
-            state=TurnState.SPEAKING,
-            silence_ms=silence_ms,
-            rms=rms,
-            noise_floor_rms=self._meter.noise_floor_rms,
-            should_trigger_suggestions=False,
-            should_commit_turn=False,
-            reason="brief_gap_hold",
-            signals=signals,
+        return self._emit_transition_if_needed(
+            prev_state=prev_state,
+            prev_was_idle=prev_was_idle,
+            decision=TurnDecision(
+                state=TurnState.SPEAKING,
+                silence_ms=silence_ms,
+                rms=rms,
+                noise_floor_rms=self._meter.noise_floor_rms,
+                should_trigger_suggestions=False,
+                should_commit_turn=False,
+                reason="brief_gap_hold",
+                signals=signals,
+            ),
+            turn_id=turn_id,
         )
 
     def _commit_turn(

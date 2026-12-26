@@ -19,6 +19,7 @@ import asyncio
 import os
 import re
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,8 +27,8 @@ from typing import Any
 
 import httpx
 
-from app.gemini_stt import resolve_gemini_api_key
-from app.runtime_log import log_event
+from app.stt.gemini_stt import resolve_gemini_api_key
+from app.core.runtime_log import log_event
 
 DEFAULT_DIGEST_MODEL = "gemini-3.5-flash-lite"
 GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -134,10 +135,12 @@ class RunningDigestBuilder:
         api_key_provider: Callable[[], str | None] | None = None,
         model: str | None = None,
         timeout_sec: float = REQUEST_TIMEOUT_SEC,
+        event_bus: Any | None = None,
     ) -> None:
         self._external_client = http_client is not None
         self._client = http_client or httpx.AsyncClient(timeout=timeout_sec)
         self._get_api_key = api_key_provider or resolve_gemini_api_key
+        self._event_bus = event_bus
         self._model = (
             model
             or os.environ.get("FLUENCIEER_DIGEST_MODEL", "").strip()
@@ -148,6 +151,11 @@ class RunningDigestBuilder:
         self._timeout_sec = timeout_sec
         self._rate_limited_until: float = 0.0
         self._in_flight_lock = asyncio.Lock()
+        self.last_rate_limited_backoff_s: float = 0.0
+        self._current_turn_id: int | None = None
+
+    def set_turn_id(self, turn_id: int | None) -> None:
+        self._current_turn_id = turn_id
 
     @property
     def is_running(self) -> bool:
@@ -159,21 +167,27 @@ class RunningDigestBuilder:
         turns: list[tuple[str, str]],
         *,
         compressed_until_idx: int,
+        turn_id: int | None = None,
     ) -> DigestResult | None:
         """Compress `turns` into an updated digest. Returns `None` if another run is in flight."""
         if not turns:
             return None
         if self._in_flight_lock.locked():
             return None
+        effective_tid = turn_id if turn_id is not None else self._current_turn_id
 
         async with self._in_flight_lock:
             t0 = time.perf_counter()
             now = time.monotonic()
             api_key = self._get_api_key()
+            backoff_rem = max(0.0, self._rate_limited_until - now)
+            self.last_rate_limited_backoff_s = round(backoff_rem, 2)
             can_call_gemini = bool(api_key) and now >= self._rate_limited_until
 
             if can_call_gemini and api_key:
-                text = await self._call_gemini(previous_digest, turns, api_key)
+                text = await self._call_gemini(
+                    previous_digest, turns, api_key, turn_id=effective_tid
+                )
                 if text:
                     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                     log_event(
@@ -201,6 +215,8 @@ class RunningDigestBuilder:
         previous_digest: str,
         turns: list[tuple[str, str]],
         api_key: str,
+        *,
+        turn_id: int | None = None,
     ) -> str:
         formatted_turns = _format_turns(turns)
         if not formatted_turns:
@@ -212,7 +228,9 @@ class RunningDigestBuilder:
             f"New Turns to Fold In:\n{formatted_turns}\n\n"
             "Return the updated Running Digest bullets only."
         )
+        full_prompt_text = f"[SYSTEM]\n{_DIGEST_SYSTEM_PROMPT}\n\n[USER]\n{user_payload}"
         url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
+        call_id = f"digest-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
         body: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": _DIGEST_SYSTEM_PROMPT}]},
             "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
@@ -221,6 +239,7 @@ class RunningDigestBuilder:
                 "maxOutputTokens": MAX_OUTPUT_TOKENS,
             },
         }
+        t0 = time.perf_counter()
         try:
             resp = await self._client.post(
                 url,
@@ -228,24 +247,110 @@ class RunningDigestBuilder:
                 json=body,
                 timeout=self._timeout_sec,
             )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if resp.status_code == 429:
                 self._rate_limited_until = time.monotonic() + RATE_LIMIT_BACKOFF_SEC
+                self.last_rate_limited_backoff_s = RATE_LIMIT_BACKOFF_SEC
                 log_event("DIGEST", f"Gemini 429 -> backoff {RATE_LIMIT_BACKOFF_SEC:.0f}s (using fallback)")
+                if self._event_bus is not None:
+                    self._event_bus.emit(
+                        "gemini.call",
+                        {
+                            "call_id": call_id,
+                            "purpose": "running_digest",
+                            "model": self._model,
+                            "url": url,
+                            "latency_ms": latency_ms,
+                            "http_status": 429,
+                            "finish_reason": None,
+                            "usage_metadata": {},
+                            "rate_limited_backoff_s": RATE_LIMIT_BACKOFF_SEC,
+                            "error": "HTTP 429 rate limited",
+                            "request_prompt": full_prompt_text,
+                            "raw_response_text": "",
+                        },
+                        turn_id=turn_id,
+                    )
                 return ""
-            resp.raise_for_status()
+            if resp.status_code != 200:
+                if self._event_bus is not None:
+                    self._event_bus.emit(
+                        "gemini.call",
+                        {
+                            "call_id": call_id,
+                            "purpose": "running_digest",
+                            "model": self._model,
+                            "url": url,
+                            "latency_ms": latency_ms,
+                            "http_status": resp.status_code,
+                            "finish_reason": None,
+                            "usage_metadata": {},
+                            "rate_limited_backoff_s": 0.0,
+                            "error": f"HTTP {resp.status_code}",
+                            "request_prompt": full_prompt_text,
+                            "raw_response_text": "",
+                        },
+                        turn_id=turn_id,
+                    )
+                resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates") or []
-            if not candidates:
-                return ""
-            parts = candidates[0].get("content", {}).get("parts") or []
+            usage_metadata = (
+                data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+            )
+            finish_reason = (
+                candidates[0].get("finishReason")
+                if candidates and isinstance(candidates[0], dict)
+                else None
+            )
+            parts = candidates[0].get("content", {}).get("parts") or [] if candidates else []
             raw_text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "gemini.call",
+                    {
+                        "call_id": call_id,
+                        "purpose": "running_digest",
+                        "model": self._model,
+                        "url": url,
+                        "latency_ms": latency_ms,
+                        "http_status": resp.status_code,
+                        "finish_reason": finish_reason,
+                        "usage_metadata": usage_metadata,
+                        "rate_limited_backoff_s": 0.0,
+                        "error": None if raw_text else "empty_response",
+                        "request_prompt": full_prompt_text,
+                        "raw_response_text": raw_text,
+                    },
+                    turn_id=turn_id,
+                )
             if not raw_text:
                 return ""
             if len(raw_text) > MAX_DIGEST_CHARS:
                 raw_text = raw_text[:MAX_DIGEST_CHARS].rstrip()
             return raw_text
         except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             log_event("DIGEST", f"Gemini failed -> local_fallback | {type(exc).__name__}")
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "gemini.call",
+                    {
+                        "call_id": call_id,
+                        "purpose": "running_digest",
+                        "model": self._model,
+                        "url": url,
+                        "latency_ms": latency_ms,
+                        "http_status": None,
+                        "finish_reason": None,
+                        "usage_metadata": {},
+                        "rate_limited_backoff_s": 0.0,
+                        "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+                        "request_prompt": full_prompt_text,
+                        "raw_response_text": "",
+                    },
+                    turn_id=turn_id,
+                )
             return ""
 
     async def aclose(self) -> None:

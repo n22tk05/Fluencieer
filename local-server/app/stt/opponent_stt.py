@@ -25,10 +25,10 @@ from typing import Any
 
 import numpy as np
 
-from app.clean_cut import contains_cjk
-from app.diagnostics import DiagnosticsBuffer
-from app.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent
-from app.runtime_log import log_event
+from app.llm.clean_cut import contains_cjk
+from app.core.diagnostics import DiagnosticsBuffer
+from app.stt.gemini_stt import GeminiLiveSttProxy, SttTranscriptEvent
+from app.core.runtime_log import log_event
 
 OPPONENT_PCM_CHANNEL_BYTE = 0x02
 SAMPLE_RATE = 16000
@@ -139,9 +139,11 @@ class LocalOpponentStt:
         on_transcript: OpponentTranscriptCallback | None = None,
         model_size: str | None = None,
         model_loader: Callable[[], Any] | None = None,
+        event_bus: Any | None = None,
     ) -> None:
         self._diagnostics = diagnostics
         self._on_transcript = on_transcript
+        self._event_bus = event_bus
         self._model_size = model_size or os.environ.get(
             "FLUENCIEER_WHISPER_MODEL", DEFAULT_WHISPER_MODEL
         )
@@ -152,6 +154,7 @@ class LocalOpponentStt:
         self._model: Any | None = None
         self._loading = False
         self._load_failed = False
+        self._load_error: str | None = None
         self._load_task: asyncio.Task[bool] | None = None
         self._decode_tasks: set[asyncio.Task[None]] = set()
         self._interim_in_flight = False
@@ -165,10 +168,32 @@ class LocalOpponentStt:
         self._silence_ms = 0
         self._since_interim_ms = 0
         self._noise_floor = 0.002
+        self._last_rms = 0.0
 
     @property
     def is_ready(self) -> bool:
         return self._model is not None
+
+    @property
+    def last_rms(self) -> float:
+        return self._last_rms
+
+    @property
+    def engine_name(self) -> str:
+        return "faster_whisper"
+
+    def get_engine_status(self) -> dict[str, Any]:
+        return {
+            "role": "partner",
+            "engine": "faster_whisper",
+            "model": self._model_size,
+            "connected": self.is_ready,
+            "degraded_reason": self._load_error if self._load_failed else None,
+        }
+
+    def _emit_engine_status(self) -> None:
+        if self._event_bus is not None:
+            self._event_bus.emit("stt.engine_status", self.get_engine_status())
 
     def update_vocabulary(self, terms: list[str]) -> None:
         cleaned = [t.strip() for t in terms if t and t.strip()]
@@ -215,14 +240,17 @@ class LocalOpponentStt:
                 threads=self._cpu_threads,
                 load_ms=elapsed_ms,
             )
+            self._emit_engine_status()
             return True
         except Exception as exc:
             self._load_failed = True
+            self._load_error = f"{type(exc).__name__}: {str(exc)[:120]}"
             log_event(
                 "STREAM/OPP-STT",
                 "Local Whisper load failed (falling back to Meet CC)",
                 err=f"{type(exc).__name__}: {exc}",
             )
+            self._emit_engine_status()
             return False
         finally:
             self._loading = False
@@ -258,6 +286,7 @@ class LocalOpponentStt:
             pcm_bytes = pcm_bytes[:-1]
 
         rms = _pcm16_rms(pcm_bytes)
+        self._last_rms = rms
         chunk_ms = max(1, int(round((len(pcm_bytes) / 2.0) * 1000.0 / SAMPLE_RATE)))
         speech_thresh = max(SPEECH_RMS_MIN, min(0.025, self._noise_floor * 2.6))
         silence_thresh = max(SILENCE_RMS_MIN, min(0.016, self._noise_floor * 1.8))
@@ -458,12 +487,16 @@ class GeminiOpponentStt:
         diagnostics: DiagnosticsBuffer,
         *,
         on_transcript: OpponentTranscriptCallback | None = None,
+        event_bus: Any | None = None,
     ) -> None:
         self._diagnostics = diagnostics
         self._on_transcript = on_transcript
+        self._event_bus = event_bus
+        self._degraded_reason: str | None = None
         self._proxy = GeminiLiveSttProxy(
             diagnostics,
             on_transcript=self._on_gemini_transcript,
+            on_degraded_change=self._on_gemini_degraded,
         )
         self._vocabulary: list[str] = []
         self._start_task: asyncio.Task[bool] | None = None
@@ -475,11 +508,36 @@ class GeminiOpponentStt:
         self._speech_ms = 0
         self._silence_ms = 0
         self._noise_floor = 0.002
+        self._last_rms = 0.0
         self._latest_turn_text = ""
 
     @property
     def is_ready(self) -> bool:
         return self._proxy.is_connected
+
+    @property
+    def last_rms(self) -> float:
+        return self._last_rms
+
+    @property
+    def engine_name(self) -> str:
+        return "gemini_live"
+
+    def get_engine_status(self) -> dict[str, Any]:
+        return {
+            "role": "partner",
+            "engine": "gemini_live",
+            "connected": self.is_ready,
+            "degraded_reason": self._degraded_reason,
+        }
+
+    def _emit_engine_status(self) -> None:
+        if self._event_bus is not None:
+            self._event_bus.emit("stt.engine_status", self.get_engine_status())
+
+    async def _on_gemini_degraded(self, degraded: bool, reason_code: str) -> None:
+        self._degraded_reason = reason_code if degraded else None
+        self._emit_engine_status()
 
     def update_vocabulary(self, terms: list[str]) -> None:
         cleaned = [t.strip() for t in terms if t and t.strip()]
@@ -504,6 +562,7 @@ class GeminiOpponentStt:
                 "Gemini Live Opponent STT ready (streaming)",
                 vocab=len(self._vocabulary),
             )
+        self._emit_engine_status()
         return ok
 
     async def _on_gemini_transcript(self, ev: SttTranscriptEvent) -> None:
@@ -547,6 +606,7 @@ class GeminiOpponentStt:
             pcm_bytes = pcm_bytes[:-1]
 
         rms = _pcm16_rms(pcm_bytes)
+        self._last_rms = rms
         chunk_ms = max(1, int(round((len(pcm_bytes) / 2.0) * 1000.0 / SAMPLE_RATE)))
         speech_thresh = max(SPEECH_RMS_MIN, min(0.025, self._noise_floor * 2.6))
         silence_thresh = max(SILENCE_RMS_MIN, min(0.016, self._noise_floor * 1.8))
@@ -640,3 +700,4 @@ class GeminiOpponentStt:
                 pass
         self._start_task = None
         await self._proxy.stop()
+        self._emit_engine_status()

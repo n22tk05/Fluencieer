@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from app.runtime_log import log_event
+from app.core.runtime_log import log_event
 
 TARGET_SAMPLE_RATE = 16000
 SILENCE_IDLE_BEFORE_TICK_SEC = 0.22  # Only inject silence if WASAPI has been silent >= 220ms (never chop mid-word!)
@@ -69,8 +69,9 @@ def downsample_to_pcm16_16k(raw_pcm: bytes, src_rate: int, channels: int) -> byt
 class WasapiLoopbackCapture:
     """Non-blocking Windows WASAPI Loopback capture feeding 16 kHz Int16 mono PCM."""
 
-    def __init__(self, on_pcm: PcmCallback) -> None:
+    def __init__(self, on_pcm: PcmCallback, *, event_bus: Any | None = None) -> None:
         self._on_pcm = on_pcm
+        self._event_bus = event_bus
         self._pa: Any | None = None
         self._stream: Any | None = None
         self._queue: asyncio.Queue[bytes] | None = None
@@ -80,6 +81,7 @@ class WasapiLoopbackCapture:
         self._device_name = ""
         self._src_rate = 48000
         self._channels = 2
+        self._last_silence_injected = False
 
     @property
     def is_running(self) -> bool:
@@ -88,6 +90,30 @@ class WasapiLoopbackCapture:
     @property
     def device_name(self) -> str:
         return self._device_name
+
+    @property
+    def src_rate(self) -> int:
+        return self._src_rate
+
+    @property
+    def channels(self) -> int:
+        return self._channels
+
+    @property
+    def last_silence_injected(self) -> bool:
+        return self._last_silence_injected
+
+    def _emit_device_status(self) -> None:
+        if self._event_bus is not None:
+            self._event_bus.emit(
+                "audio.device_status",
+                {
+                    "wasapi_device_name": self._device_name,
+                    "src_rate": self._src_rate,
+                    "channels": self._channels,
+                    "running": self._running,
+                },
+            )
 
     async def start(self) -> bool:
         """Start capturing from the default Windows WASAPI Loopback output device."""
@@ -178,6 +204,7 @@ class WasapiLoopbackCapture:
                 rate=src_rate,
                 channels=channels,
             )
+            self._emit_device_status()
             return True
         except Exception as exc:
             self._running = False
@@ -206,12 +233,14 @@ class WasapiLoopbackCapture:
                 try:
                     chunk = await asyncio.wait_for(queue.get(), timeout=SILENCE_TICK_SEC)
                     last_real_audio_ts = time.monotonic()
+                    self._last_silence_injected = False
                 except asyncio.TimeoutError:
                     # NEVER inject artificial silence during brief WASAPI jitter (< 220ms) —
                     # doing so punches 40ms dropouts right into spoken words!
                     if (time.monotonic() - last_real_audio_ts) < SILENCE_IDLE_BEFORE_TICK_SEC:
                         continue
                     chunk = SILENCE_FRAME_BYTES
+                    self._last_silence_injected = True
                 if not self._running:
                     break
                 await self._on_pcm(chunk)
@@ -246,4 +275,6 @@ class WasapiLoopbackCapture:
             self._pa = None
         self._queue = None
         self._loop = None
+        self._last_silence_injected = False
+        self._emit_device_status()
         log_event("STREAM/LOOPBACK", "Windows WASAPI Loopback stopped")

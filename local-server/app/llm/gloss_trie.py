@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
+from typing import Any
 
 _STRIP_PUNCT = ".,!?;:\"'()[]{}"
 _FALLBACK_GLOSS = ""
@@ -48,11 +50,12 @@ def _stem_candidates(word: str) -> list[str]:
 
 
 class _TrieNode:
-    __slots__ = ("children", "gloss")
+    __slots__ = ("children", "gloss", "source")
 
     def __init__(self) -> None:
         self.children: dict[str, _TrieNode] = {}
         self.gloss: str | None = None
+        self.source: str | None = None
 
 
 class GlossTrie:
@@ -92,30 +95,36 @@ class GlossTrie:
 
     def _rebuild(self) -> None:
         root = _TrieNode()
-        merged = dict(self._core)
-        merged.update(self._overlay)
-        for phrase, gloss in merged.items():
-            tokens = phrase.split()
-            if not tokens:
-                continue
-            node = root
-            for tok in tokens:
-                child = node.children.get(tok)
-                if child is None:
-                    child = _TrieNode()
-                    node.children[tok] = child
-                node = child
-            node.gloss = gloss
+        for source_name, table in (("core", self._core), ("overlay", self._overlay)):
+            for phrase, gloss in table.items():
+                tokens = phrase.split()
+                if not tokens:
+                    continue
+                node = root
+                for tok in tokens:
+                    child = node.children.get(tok)
+                    if child is None:
+                        child = _TrieNode()
+                        node.children[tok] = child
+                    node = child
+                node.gloss = gloss
+                node.source = source_name
         self._root = root
 
-    def lookup(self, phrase: str, *, max_items: int = 3) -> str:
-        """Return up to `max_items` Vietnamese keyword/collocation glosses for `phrase`."""
+    def lookup_detailed(self, phrase: str, *, max_items: int = 3) -> dict[str, Any]:
+        """Return Vietnamese gloss text along with per-term match provenance (`core` vs `overlay`) and timing."""
+        t0 = time.perf_counter()
         words = [_normalize_word(w) for w in phrase.split()]
         words = [w for w in words if w]
         if not words:
-            return _FALLBACK_GLOSS
+            return {
+                "text_vi": _FALLBACK_GLOSS,
+                "matched_terms": [],
+                "gloss_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
 
         found: list[str] = []
+        matched_terms: list[dict[str, str]] = []
         seen_keys: set[str] = set()
         idx = 0
         n = len(words)
@@ -124,6 +133,7 @@ class GlossTrie:
             best_len = 0
             best_key = ""
             best_gloss: str | None = None
+            best_source: str = "core"
 
             # Try longest multi-word collocation match starting at idx
             node: _TrieNode | None = self._root
@@ -145,13 +155,29 @@ class GlossTrie:
                     best_len = j - idx + 1
                     best_key = " ".join(matched_tokens)
                     best_gloss = node.gloss
+                    best_source = node.source or "core"
 
             if best_gloss is not None:
                 if best_key not in seen_keys:
                     seen_keys.add(best_key)
                     found.append(f"{best_key}: {best_gloss}")
+                    matched_terms.append(
+                        {
+                            "term": best_key,
+                            "source": best_source,
+                            "gloss": best_gloss,
+                        }
+                    )
                 idx += max(best_len, 1)
             else:
                 idx += 1
 
-        return " · ".join(found) if found else _FALLBACK_GLOSS
+        return {
+            "text_vi": " · ".join(found) if found else _FALLBACK_GLOSS,
+            "matched_terms": matched_terms,
+            "gloss_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    def lookup(self, phrase: str, *, max_items: int = 3) -> str:
+        """Return up to `max_items` Vietnamese keyword/collocation glosses for `phrase`."""
+        return str(self.lookup_detailed(phrase, max_items=max_items)["text_vi"])

@@ -34,13 +34,13 @@ _LOCAL_SERVER_DIR = Path(__file__).resolve().parent.parent
 if str(_LOCAL_SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(_LOCAL_SERVER_DIR))
 
-from app.clean_cut import contains_cjk
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
-from app.opponent_stt import GeminiOpponentStt, OpponentTranscriptEvent
-from app.translator_gemini import GeminiFlashTranslator
-from app.vocab_extractor import extract_context_from_notes
-from app.wasapi_loopback import downsample_to_pcm16_16k
+from app.llm.clean_cut import contains_cjk
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
+from app.stt.opponent_stt import GeminiOpponentStt, OpponentTranscriptEvent
+from app.llm.translator_gemini import GeminiFlashTranslator
+from app.knowledge.vocab_extractor import extract_context_from_notes
+from app.stt.wasapi_loopback import downsample_to_pcm16_16k
 
 REPO_ROOT = _LOCAL_SERVER_DIR.parent
 DEFAULT_README_PATH = REPO_ROOT / "README.md"

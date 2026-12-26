@@ -15,7 +15,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from app.runtime_log import log_event
+from app.core.runtime_log import log_event
 
 DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 _SHARED_MODELS: dict[str, Any] = {}

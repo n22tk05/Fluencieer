@@ -25,10 +25,10 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from app.auth import AuthManager
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
-from app.runtime_log import log_event
+from app.core.auth import AuthManager
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
+from app.core.runtime_log import log_event
 
 WS_CLOSE_AUTH_FAILED = 4401
 WS_CLOSE_CLIENT_BUSY = 4409

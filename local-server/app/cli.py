@@ -11,9 +11,9 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
-from app.downloader import AssetDownloader
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
+from app.llm.downloader import AssetDownloader
 
 
 async def run_warm_branch_benchmark(config: ServerConfig) -> int:

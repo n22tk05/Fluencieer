@@ -24,8 +24,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.diagnostics import DiagnosticsBuffer
-from app.runtime_log import log_event
+from app.core.diagnostics import DiagnosticsBuffer
+from app.core.runtime_log import log_event
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_TIMEOUT_SEC = 5.0
@@ -66,6 +66,18 @@ class ParsedGitHubRef:
     branch: str = ""
 
 
+@dataclass(slots=True)
+class _FunnelStats:
+    removed_chars: int = 0
+    stripped_code_blocks_count: int = 0
+    truncated_at_16000: bool = False
+    pre_trunc_len: int = 0
+
+    @property
+    def raw_chars_before_clean(self) -> int:
+        return self.pre_trunc_len + self.removed_chars
+
+
 @dataclass(frozen=True, slots=True)
 class GitHubFetchResult:
     ok: bool
@@ -82,6 +94,14 @@ class GitHubFetchResult:
     error_code: str = ""
     message_vi: str = ""
     fallback_paste: bool = False
+    raw_chars_before_clean: int = 0
+    clean_chars: int = 0
+    truncated_at_16000: bool = False
+    stripped_code_blocks_count: int = 0
+
+    @property
+    def clean_notes_text(self) -> str:
+        return self.notes
 
 
 def resolve_github_token() -> str | None:
@@ -196,6 +216,23 @@ def clean_github_markdown(text: str) -> str:
     out = "\n".join(ln for ln in lines if ln)
     out = _MULTI_NEWLINE_RE.sub("\n\n", out).strip()
     return out
+
+
+def _clean_markdown_tracked(
+    text: str,
+    stats: _FunnelStats | None = None,
+    *,
+    max_slice: int | None = None,
+) -> str:
+    if not text:
+        return ""
+    if stats is not None:
+        stats.stripped_code_blocks_count += len(_CODE_FENCE_RE.findall(text))
+    cleaned = clean_github_markdown(text)
+    kept = cleaned[:max_slice] if max_slice is not None else cleaned
+    if stats is not None:
+        stats.removed_chars += max(0, len(text) - len(kept))
+    return kept
 
 
 def _is_bot_comment(comment: dict[str, Any]) -> bool:
@@ -376,7 +413,12 @@ _README_BOILERPLATE_HEADING_RE = re.compile(
 )
 
 
-def _extract_readme_summary(readme_data: dict[str, Any], *, max_chars: int = 1400) -> str:
+def _extract_readme_summary(
+    readme_data: dict[str, Any],
+    *,
+    max_chars: int = 1400,
+    stats: _FunnelStats | None = None,
+) -> str:
     """Decode GitHub `/readme` payload and return a clean, multi-point project overview.
 
     Keeps the top intro plus high-signal sections (Features, Architecture, Overview) while
@@ -394,6 +436,9 @@ def _extract_readme_summary(readme_data: dict[str, Any], *, max_chars: int = 140
             return ""
     else:
         decoded = raw_content
+
+    if stats is not None:
+        stats.stripped_code_blocks_count += len(_CODE_FENCE_RE.findall(decoded))
 
     text = _MD_BADGE_RE.sub("", decoded)
     text = _MD_IMAGE_RE.sub("", text)
@@ -424,12 +469,16 @@ def _extract_readme_summary(readme_data: dict[str, Any], *, max_chars: int = 140
             if ln.strip() and not re.fullmatch(r"[-=*_]{3,}", ln.strip())
         ).strip()
     if len(cleaned) <= max_chars:
-        return cleaned
-    cut = cleaned[:max_chars]
-    last_break = max(cut.rfind("\n"), cut.rfind(". "))
-    if last_break > max_chars // 2:
-        cut = cut[: last_break + 1]
-    return cut.strip()
+        result = cleaned
+    else:
+        cut = cleaned[:max_chars]
+        last_break = max(cut.rfind("\n"), cut.rfind(". "))
+        if last_break > max_chars // 2:
+            cut = cut[: last_break + 1]
+        result = cut.strip()
+    if stats is not None:
+        stats.removed_chars += max(0, len(decoded) - len(result))
+    return result
 
 
 def _format_github_notes(
@@ -439,6 +488,7 @@ def _format_github_notes(
     sub_issues_data: list[dict[str, Any]] | None = None,
     *,
     today: date | None = None,
+    stats: _FunnelStats | None = None,
 ) -> tuple[str, str, str, tuple[str, ...], int, int]:
     title = str(issue_data.get("title") or "").strip()
     state = str(issue_data.get("state") or "").strip()
@@ -446,7 +496,7 @@ def _format_github_notes(
     timeline = _format_issue_timeline(issue_data, today=today)
     meta_line = _extract_meta_line(issue_data, today=today, primary_timeline=timeline)
 
-    body = clean_github_markdown(str(issue_data.get("body") or ""))
+    body = _clean_markdown_tracked(str(issue_data.get("body") or ""), stats)
     kind_label = "PR" if ref.kind == "pr" else "Issue"
     header = f"GitHub {kind_label} #{ref.number} ({ref.owner}/{ref.repo}): {title}"
     if state:
@@ -469,7 +519,7 @@ def _format_github_notes(
         sub_num = sub.get("number")
         sub_title = str(sub.get("title") or "").strip()
         sub_state = str(sub.get("state") or "").strip()
-        sub_body = clean_github_markdown(str(sub.get("body") or ""))
+        sub_body = _clean_markdown_tracked(str(sub.get("body") or ""), stats, max_slice=400)
         if not sub_title:
             continue
         sub_time = _format_issue_timeline(sub, today=today)
@@ -480,7 +530,7 @@ def _format_github_notes(
             else f"- {sub_title}{sub_time_str}"
         )
         if sub_body:
-            line += f"\n  {sub_body[:400]}"
+            line += f"\n  {sub_body}"
         sub_lines.append(line)
     if sub_lines:
         sections.append("Sub-issues:\n" + "\n".join(sub_lines))
@@ -491,19 +541,22 @@ def _format_github_notes(
             continue
         raw_user = comment.get("user")
         author = str(raw_user.get("login") if isinstance(raw_user, dict) else "contributor").strip() or "contributor"
-        cleaned = clean_github_markdown(str(comment.get("body") or ""))
+        cleaned = _clean_markdown_tracked(str(comment.get("body") or ""), stats, max_slice=600)
         if not cleaned:
             continue
         c_date = _parse_iso_date(comment.get("updated_at") or comment.get("created_at"))
         if c_date is not None:
-            comment_lines.append(f"- {author} ({format_relative_date(c_date, today)}): {cleaned[:600]}")
+            comment_lines.append(f"- {author} ({format_relative_date(c_date, today)}): {cleaned}")
         else:
-            comment_lines.append(f"- {author}: {cleaned[:600]}")
+            comment_lines.append(f"- {author}: {cleaned}")
 
     if comment_lines:
         sections.append("Discussion:\n" + "\n".join(comment_lines))
 
     full_notes = "\n\n".join(sections).strip()
+    if stats is not None:
+        stats.pre_trunc_len = len(full_notes)
+        stats.truncated_at_16000 = len(full_notes) > MAX_OUTPUT_CHARS
     if len(full_notes) > MAX_OUTPUT_CHARS:
         full_notes = full_notes[:MAX_OUTPUT_CHARS].rstrip()
     return full_notes, title, state, tuple(labels), len(comment_lines), 1 + len(sub_lines)
@@ -515,6 +568,7 @@ def _format_github_issues_list(
     *,
     today: date | None = None,
     max_body_chars: int = 500,
+    stats: _FunnelStats | None = None,
 ) -> tuple[str, str, tuple[str, ...], int]:
     is_pulls = ref.kind == "pulls_list"
     filtered: list[dict[str, Any]] = []
@@ -547,7 +601,7 @@ def _format_github_issues_list(
             if lb.lower() not in seen_labels:
                 seen_labels.add(lb.lower())
                 all_labels.append(lb)
-        body = clean_github_markdown(str(item.get("body") or ""))
+        body = _clean_markdown_tracked(str(item.get("body") or ""), stats, max_slice=max_body_chars)
         timeline = _format_issue_timeline(item, today=today)
         meta_line = _extract_meta_line(item, today=today, primary_timeline=timeline)
         time_str = f" | {timeline}" if timeline else ""
@@ -556,10 +610,13 @@ def _format_github_issues_list(
         if meta_line:
             block += f"\nMetadata: {meta_line}"
         if body:
-            block += f"\n{body[:max_body_chars]}"
+            block += f"\n{body}"
         sections.append(block)
 
     full_notes = "\n\n".join(sections).strip()
+    if stats is not None:
+        stats.pre_trunc_len = len(full_notes)
+        stats.truncated_at_16000 = len(full_notes) > MAX_OUTPUT_CHARS
     if len(full_notes) > MAX_OUTPUT_CHARS:
         full_notes = full_notes[:MAX_OUTPUT_CHARS].rstrip()
     summary_title = f"{len(filtered)} {kind_title} ({ref.owner}/{ref.repo})"
@@ -572,6 +629,7 @@ def _format_github_commits_list(
     *,
     today: date | None = None,
     max_commits: int = MAX_COMMITS,
+    stats: _FunnelStats | None = None,
 ) -> tuple[str, str, int]:
     """Format up to `max_commits` recent non-merge commits grouped by date with relative labels."""
     grouped: dict[date | None, list[str]] = {}
@@ -587,7 +645,8 @@ def _format_github_commits_list(
         if not isinstance(commit_obj, dict):
             continue
         raw_msg = str(commit_obj.get("message") or "").strip()
-        first_line = clean_github_markdown(raw_msg.splitlines()[0] if raw_msg else "")
+        first_raw = raw_msg.splitlines()[0] if raw_msg else ""
+        first_line = _clean_markdown_tracked(first_raw, stats, max_slice=180)
         if not first_line:
             continue
         low = first_line.lower()
@@ -614,7 +673,7 @@ def _format_github_commits_list(
         c_date = _parse_iso_date(raw_date)
 
         author_suffix = f" ({author_name})" if author_name else ""
-        grouped.setdefault(c_date, []).append(f"- {first_line[:180]}{author_suffix}")
+        grouped.setdefault(c_date, []).append(f"- {first_line}{author_suffix}")
         kept += 1
 
     branch_suffix = f" [{ref.branch}]" if ref.branch else ""
@@ -628,6 +687,9 @@ def _format_github_commits_list(
         sections.append(f"{sec_head}\n" + "\n".join(lines))
 
     full_notes = "\n\n".join(sections).strip()
+    if stats is not None:
+        stats.pre_trunc_len = len(full_notes)
+        stats.truncated_at_16000 = len(full_notes) > MAX_OUTPUT_CHARS
     if len(full_notes) > MAX_OUTPUT_CHARS:
         full_notes = full_notes[:MAX_OUTPUT_CHARS].rstrip()
     summary_title = f"{kept} Recent Commits ({ref.owner}/{ref.repo})"
@@ -681,10 +743,32 @@ class GitHubContextFetcher:
         *,
         client: httpx.AsyncClient | None = None,
         timeout_sec: float = GITHUB_TIMEOUT_SEC,
+        event_bus: Any | None = None,
     ) -> None:
         self._diagnostics = diagnostics
         self._external_client = client
         self._timeout_sec = timeout_sec
+        self._event_bus = event_bus
+
+    def _emit_fetch(self, result: GitHubFetchResult) -> GitHubFetchResult:
+        if self._event_bus is not None:
+            self._event_bus.emit(
+                "prep.github_fetch",
+                {
+                    "repo": result.repo,
+                    "kind": result.kind,
+                    "issue_count": result.issue_count,
+                    "comment_count": result.comment_count,
+                    "latency_ms": result.latency_ms,
+                    "raw_chars_before_clean": result.raw_chars_before_clean,
+                    "clean_chars": result.clean_chars,
+                    "truncated_at_16000": result.truncated_at_16000,
+                    "stripped_code_blocks_count": result.stripped_code_blocks_count,
+                    "clean_notes_text": result.notes,
+                    "error_code": result.error_code,
+                },
+            )
+        return result
 
     async def fetch(
         self,
@@ -695,14 +779,16 @@ class GitHubContextFetcher:
     ) -> GitHubFetchResult:
         ref = parse_github_url(url)
         if ref is None:
-            return GitHubFetchResult(
-                ok=False,
-                error_code="INVALID_GITHUB_URL",
-                message_vi=(
-                    "URL không hợp lệ. Dán link dạng "
-                    "https://github.com/owner/repo, /issues, /commits, /issues/123 hoặc /pull/45."
-                ),
-                fallback_paste=True,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=False,
+                    error_code="INVALID_GITHUB_URL",
+                    message_vi=(
+                        "URL không hợp lệ. Dán link dạng "
+                        "https://github.com/owner/repo, /issues, /commits, /issues/123 hoặc /pull/45."
+                    ),
+                    fallback_paste=True,
+                )
             )
 
         t0 = time.perf_counter()
@@ -764,27 +850,31 @@ class GitHubContextFetcher:
                     )
         except httpx.TimeoutException:
             self._diagnostics.record("GITHUB_FETCH_FAILED", error_code="GITHUB_TIMEOUT")
-            return GitHubFetchResult(
-                ok=False,
-                repo=f"{ref.owner}/{ref.repo}",
-                kind=ref.kind,
-                number=ref.number,
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                error_code="GITHUB_TIMEOUT",
-                message_vi="Quá thời gian chờ GitHub API (5 giây). Bạn có thể bấm Dán thủ công để tiếp tục ngay.",
-                fallback_paste=True,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=False,
+                    repo=f"{ref.owner}/{ref.repo}",
+                    kind=ref.kind,
+                    number=ref.number,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    error_code="GITHUB_TIMEOUT",
+                    message_vi="Quá thời gian chờ GitHub API (5 giây). Bạn có thể bấm Dán thủ công để tiếp tục ngay.",
+                    fallback_paste=True,
+                )
             )
         except httpx.HTTPError:
             self._diagnostics.record("GITHUB_FETCH_FAILED", error_code="GITHUB_NETWORK_ERROR")
-            return GitHubFetchResult(
-                ok=False,
-                repo=f"{ref.owner}/{ref.repo}",
-                kind=ref.kind,
-                number=ref.number,
-                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                error_code="GITHUB_NETWORK_ERROR",
-                message_vi="Không thể kết nối tới GitHub API. Kiểm tra mạng hoặc bấm Dán thủ công.",
-                fallback_paste=True,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=False,
+                    repo=f"{ref.owner}/{ref.repo}",
+                    kind=ref.kind,
+                    number=ref.number,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    error_code="GITHUB_NETWORK_ERROR",
+                    message_vi="Không thể kết nối tới GitHub API. Kiểm tra mạng hoặc bấm Dán thủ công.",
+                    fallback_paste=True,
+                )
             )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -799,15 +889,17 @@ class GitHubContextFetcher:
                 error_code=code,
                 http_status=primary_resp.status_code,
             )
-            return GitHubFetchResult(
-                ok=False,
-                repo=f"{ref.owner}/{ref.repo}",
-                kind=ref.kind,
-                number=ref.number,
-                latency_ms=elapsed_ms,
-                error_code=code,
-                message_vi=msg,
-                fallback_paste=True,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=False,
+                    repo=f"{ref.owner}/{ref.repo}",
+                    kind=ref.kind,
+                    number=ref.number,
+                    latency_ms=elapsed_ms,
+                    error_code=code,
+                    message_vi=msg,
+                    fallback_paste=True,
+                )
             )
 
         try:
@@ -818,20 +910,25 @@ class GitHubContextFetcher:
             )
         except (ValueError, TypeError):
             self._diagnostics.record("GITHUB_FETCH_FAILED", error_code="GITHUB_INVALID_RESPONSE")
-            return GitHubFetchResult(
-                ok=False,
-                repo=f"{ref.owner}/{ref.repo}",
-                kind=ref.kind,
-                number=ref.number,
-                latency_ms=elapsed_ms,
-                error_code="GITHUB_INVALID_RESPONSE",
-                message_vi="Phản hồi từ GitHub không đúng định dạng JSON. Bạn có thể bấm Dán thủ công.",
-                fallback_paste=True,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=False,
+                    repo=f"{ref.owner}/{ref.repo}",
+                    kind=ref.kind,
+                    number=ref.number,
+                    latency_ms=elapsed_ms,
+                    error_code="GITHUB_INVALID_RESPONSE",
+                    message_vi="Phản hồi từ GitHub không đúng định dạng JSON. Bạn có thể bấm Dán thủ công.",
+                    fallback_paste=True,
+                )
             )
 
         if is_commits:
+            stats = _FunnelStats()
             commit_items = primary_data if isinstance(primary_data, list) else []
-            notes, title, commit_count = _format_github_commits_list(ref, commit_items, today=today)
+            notes, title, commit_count = _format_github_commits_list(
+                ref, commit_items, today=today, stats=stats
+            )
             self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
             log_event(
                 "PREP/GITHUB",
@@ -841,27 +938,35 @@ class GitHubContextFetcher:
                 chars=len(notes),
                 latency_ms=elapsed_ms,
             )
-            return GitHubFetchResult(
-                ok=True,
-                repo=f"{ref.owner}/{ref.repo}",
-                kind=ref.kind,
-                number=0,
-                title=title,
-                state="all",
-                labels=(),
-                comment_count=0,
-                issue_count=commit_count,
-                notes=notes,
-                latency_ms=elapsed_ms,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=True,
+                    repo=f"{ref.owner}/{ref.repo}",
+                    kind=ref.kind,
+                    number=0,
+                    title=title,
+                    state="all",
+                    labels=(),
+                    comment_count=0,
+                    issue_count=commit_count,
+                    notes=notes,
+                    latency_ms=elapsed_ms,
+                    raw_chars_before_clean=stats.raw_chars_before_clean,
+                    clean_chars=len(notes),
+                    truncated_at_16000=stats.truncated_at_16000,
+                    stripped_code_blocks_count=stats.stripped_code_blocks_count,
+                )
             )
 
         if is_overview:
+            stats = _FunnelStats()
             issue_items = primary_data if isinstance(primary_data, list) else []
             issues_notes, _issues_title, labels, issue_count = _format_github_issues_list(
                 ParsedGitHubRef(ref.owner, ref.repo, "issues_list", 0),
                 issue_items,
                 today=today,
                 max_body_chars=280,
+                stats=stats,
             )
             commit_items: list[dict[str, Any]] = []
             if comments_resp is not None and comments_resp.status_code == 200 and comments_resp.content:
@@ -875,13 +980,14 @@ class GitHubContextFetcher:
                 ParsedGitHubRef(ref.owner, ref.repo, "commits_list", 0, ref.branch),
                 commit_items,
                 today=today,
+                stats=stats,
             )
             readme_summary = ""
             if sub_resp is not None and sub_resp.status_code == 200 and sub_resp.content:
                 try:
                     raw_readme = sub_resp.json()
                     if isinstance(raw_readme, dict):
-                        readme_summary = _extract_readme_summary(raw_readme, max_chars=1400)
+                        readme_summary = _extract_readme_summary(raw_readme, max_chars=1400, stats=stats)
                 except (ValueError, TypeError):
                     readme_summary = ""
             combined_parts = [f"GitHub Repo Overview ({ref.owner}/{ref.repo})"]
@@ -891,7 +997,10 @@ class GitHubContextFetcher:
                 combined_parts.append(commits_notes)
             if issue_count > 0:
                 combined_parts.append(issues_notes)
-            notes = "\n\n".join(combined_parts).strip()[:MAX_OUTPUT_CHARS].rstrip()
+            combined_raw = "\n\n".join(combined_parts).strip()
+            stats.pre_trunc_len = len(combined_raw)
+            stats.truncated_at_16000 = len(combined_raw) > MAX_OUTPUT_CHARS
+            notes = combined_raw[:MAX_OUTPUT_CHARS].rstrip()
             self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
             log_event(
                 "PREP/GITHUB",
@@ -902,23 +1011,32 @@ class GitHubContextFetcher:
                 chars=len(notes),
                 latency_ms=elapsed_ms,
             )
-            return GitHubFetchResult(
-                ok=True,
-                repo=f"{ref.owner}/{ref.repo}",
-                kind=ref.kind,
-                number=0,
-                title=f"{issue_count} Issues + {commit_count} Commits ({ref.owner}/{ref.repo})",
-                state="all",
-                labels=labels,
-                comment_count=commit_count,
-                issue_count=issue_count,
-                notes=notes,
-                latency_ms=elapsed_ms,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=True,
+                    repo=f"{ref.owner}/{ref.repo}",
+                    kind=ref.kind,
+                    number=0,
+                    title=f"{issue_count} Issues + {commit_count} Commits ({ref.owner}/{ref.repo})",
+                    state="all",
+                    labels=labels,
+                    comment_count=commit_count,
+                    issue_count=issue_count,
+                    notes=notes,
+                    latency_ms=elapsed_ms,
+                    raw_chars_before_clean=stats.raw_chars_before_clean,
+                    clean_chars=len(notes),
+                    truncated_at_16000=stats.truncated_at_16000,
+                    stripped_code_blocks_count=stats.stripped_code_blocks_count,
+                )
             )
 
         if is_list:
+            stats = _FunnelStats()
             items = primary_data if isinstance(primary_data, list) else []
-            notes, title, labels, issue_count = _format_github_issues_list(ref, items, today=today)
+            notes, title, labels, issue_count = _format_github_issues_list(
+                ref, items, today=today, stats=stats
+            )
             self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
             log_event(
                 "PREP/GITHUB",
@@ -928,18 +1046,24 @@ class GitHubContextFetcher:
                 chars=len(notes),
                 latency_ms=elapsed_ms,
             )
-            return GitHubFetchResult(
-                ok=True,
-                repo=f"{ref.owner}/{ref.repo}",
-                kind=ref.kind,
-                number=0,
-                title=title,
-                state="all",
-                labels=labels,
-                comment_count=0,
-                issue_count=issue_count,
-                notes=notes,
-                latency_ms=elapsed_ms,
+            return self._emit_fetch(
+                GitHubFetchResult(
+                    ok=True,
+                    repo=f"{ref.owner}/{ref.repo}",
+                    kind=ref.kind,
+                    number=0,
+                    title=title,
+                    state="all",
+                    labels=labels,
+                    comment_count=0,
+                    issue_count=issue_count,
+                    notes=notes,
+                    latency_ms=elapsed_ms,
+                    raw_chars_before_clean=stats.raw_chars_before_clean,
+                    clean_chars=len(notes),
+                    truncated_at_16000=stats.truncated_at_16000,
+                    stripped_code_blocks_count=stats.stripped_code_blocks_count,
+                )
             )
 
         comments_data: list[dict[str, Any]] = []
@@ -960,12 +1084,14 @@ class GitHubContextFetcher:
             except (ValueError, TypeError):
                 sub_issues_data = []
 
+        stats = _FunnelStats()
         notes, title, state, labels, comment_count, issue_count = _format_github_notes(
             ref,
             primary_data if isinstance(primary_data, dict) else {},
             comments_data,
             sub_issues_data,
             today=today,
+            stats=stats,
         )
         self._diagnostics.record("GITHUB_FETCH_OK", ttft_ms=elapsed_ms)
         log_event(
@@ -978,18 +1104,24 @@ class GitHubContextFetcher:
             chars=len(notes),
             latency_ms=elapsed_ms,
         )
-        return GitHubFetchResult(
-            ok=True,
-            repo=f"{ref.owner}/{ref.repo}",
-            kind=ref.kind,
-            number=ref.number,
-            title=title,
-            state=state,
-            labels=labels,
-            comment_count=comment_count,
-            issue_count=issue_count,
-            notes=notes,
-            latency_ms=elapsed_ms,
+        return self._emit_fetch(
+            GitHubFetchResult(
+                ok=True,
+                repo=f"{ref.owner}/{ref.repo}",
+                kind=ref.kind,
+                number=ref.number,
+                title=title,
+                state=state,
+                labels=labels,
+                comment_count=comment_count,
+                issue_count=issue_count,
+                notes=notes,
+                latency_ms=elapsed_ms,
+                raw_chars_before_clean=stats.raw_chars_before_clean,
+                clean_chars=len(notes),
+                truncated_at_16000=stats.truncated_at_16000,
+                stripped_code_blocks_count=stats.stripped_code_blocks_count,
+            )
         )
 
     async def _request_bundle(

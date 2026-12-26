@@ -25,12 +25,13 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
-from app.knowledge_graph import FactItem, GraphEdge, GraphNode, KnowledgeGraph
-from app.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
-from app.turn_classifier import strip_fillers
+from app.knowledge.knowledge_graph import FactItem, GraphEdge, GraphNode, KnowledgeGraph
+from app.knowledge.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
+from app.stt.turn_classifier import strip_fillers
 
 SemanticEmbedder = EmbedderProtocol
 
@@ -186,8 +187,14 @@ class RetrievedSubgraph:
 class GraphRetriever:
     """In-memory Hybrid Semantic (CPU ONNX) + BM25 1-hop GraphRAG retriever (`0 MB VRAM`)."""
 
-    def __init__(self, embedder: SemanticEmbedder | None = None) -> None:
+    def __init__(
+        self,
+        embedder: SemanticEmbedder | None = None,
+        *,
+        event_bus: Any | None = None,
+    ) -> None:
         self._embedder: EmbedderProtocol = embedder if embedder is not None else LocalSemanticEmbedder()
+        self._event_bus = event_bus
         self._graph: KnowledgeGraph | None = None
         self._nodes: list[GraphNode] = []
         self._node_idx_by_id: dict[str, int] = {}
@@ -201,6 +208,12 @@ class GraphRetriever:
         self._fact_content_tokens: list[set[str]] = []
         self._node_title_tokens: list[set[str]] = []
         self._turn_matched_nodes: set[int] = set()
+        self.last_embed_ms: float = 0.0
+        self.last_embed_backend: str = "bm25_only"
+        self.last_retrieval_trace: dict[str, Any] | None = None
+
+    def set_event_bus(self, event_bus: Any | None) -> None:
+        self._event_bus = event_bus
 
     @property
     def graph(self) -> KnowledgeGraph | None:
@@ -285,6 +298,7 @@ class GraphRetriever:
             self._avg_len = max(1.0, sum(self._node_lens) / float(len(self._node_lens)))
 
         # Pre-embed nodes & facts ONCE pre-meeting (0 MB VRAM CPU ONNX; BM25 fallback offline)
+        t_embed = time.perf_counter()
         if node_embed_texts:
             node_mat = self._embedder.embed_texts(node_embed_texts)
             if node_mat is not None and node_mat.ndim == 2 and node_mat.shape[0] == len(self._nodes):
@@ -295,6 +309,10 @@ class GraphRetriever:
             if fact_mat is not None and fact_mat.ndim == 2 and fact_mat.shape[0] == len(self._fact_refs):
                 self._fact_embeddings = _l2_normalize(fact_mat)
 
+        self.last_embed_ms = round((time.perf_counter() - t_embed) * 1000.0, 2)
+        self.last_embed_backend = (
+            "onnx_bge_small" if self._node_embeddings is not None else "bm25_only"
+        )
         return len(self._nodes)
 
     def _bm25_scores(self, q_terms: set[str]) -> list[float]:
@@ -318,13 +336,16 @@ class GraphRetriever:
             scores.append(score)
         return scores
 
-    def _compute_node_relevances(self, query: str) -> list[float]:
+    def _compute_node_relevances_detailed(
+        self, query: str
+    ) -> tuple[list[float], list[float], list[float]]:
         n_nodes = len(self._nodes)
         if n_nodes == 0:
-            return []
+            return [], [], []
         q_clean = (query or "").strip()
         if not q_clean:
-            return [0.0] * n_nodes
+            zeros = [0.0] * n_nodes
+            return zeros, list(zeros), list(zeros)
 
         q_terms = set(_extract_bm25_terms(q_clean))
         bm25_raw = self._bm25_scores(q_terms)
@@ -336,11 +357,17 @@ class GraphRetriever:
             if q_vec is not None and q_vec.shape[0] == self._node_embeddings.shape[1]:
                 q_norm = _l2_normalize(q_vec)
                 sims = self._node_embeddings @ q_norm
-                return [
-                    (0.70 * max(0.0, float(sims[i]))) + (0.30 * norm_bm25[i])
+                cosines = [max(0.0, float(sims[i])) for i in range(n_nodes)]
+                totals = [
+                    (0.70 * cosines[i]) + (0.30 * norm_bm25[i])
                     for i in range(n_nodes)
                 ]
-        return norm_bm25
+                return totals, cosines, norm_bm25
+        return list(norm_bm25), [0.0] * n_nodes, norm_bm25
+
+    def _compute_node_relevances(self, query: str) -> list[float]:
+        totals, _, _ = self._compute_node_relevances_detailed(query)
+        return totals
 
     def _has_unsaid(self, node: GraphNode, *, graph_has_facts: bool) -> bool:
         if graph_has_facts:
@@ -359,14 +386,14 @@ class GraphRetriever:
         edge_prio = EDGE_PRIORITY.get(edge.rel, 0.50) * max(0.0, min(1.0, float(edge.weight)))
         return (0.55 * relevance) + (0.20 * edge_prio) + (0.25 * self._novelty(nbr))
 
-    def _select_seed_node(
+    def _select_seed_node_with_reason(
         self,
         relevances: list[float],
         *,
         q_content_count: int,
         prev_seed_id: str,
         graph_has_facts: bool,
-    ) -> GraphNode | None:
+    ) -> tuple[GraphNode | None, str]:
         assert self._graph is not None
 
         # 1. Sticky-topic inertia on short transitions (< 2 content words)
@@ -374,12 +401,12 @@ class GraphRetriever:
             prev_node = self._graph.node_by_id(prev_seed_id)
             if prev_node is not None:
                 if self._has_unsaid(prev_node, graph_has_facts=graph_has_facts):
-                    return prev_node
+                    return prev_node, "topic_inertia"
                 promoted_prev = self._promote_unsaid_neighbor(
                     prev_node, relevances, graph_has_facts=graph_has_facts
                 )
                 if promoted_prev is not None:
-                    return promoted_prev
+                    return promoted_prev, "seed_exhausted_promoted_neighbor"
 
         # 2. Hybrid relevance ranking over all nodes
         max_rel = max(relevances) if relevances else 0.0
@@ -394,6 +421,7 @@ class GraphRetriever:
                 ),
             )
             seed = self._nodes[best_idx]
+            reason = "top_score"
         else:
             # Generic opener / empty query -> pick highest-novelty unsaid node (project first)
             unsaid_nodes = [
@@ -402,7 +430,7 @@ class GraphRetriever:
                 if self._has_unsaid(n, graph_has_facts=graph_has_facts)
             ]
             if not unsaid_nodes:
-                return None
+                return None, "graph_exhausted"
             unsaid_nodes.sort(
                 key=lambda item: (
                     _NODE_TYPE_STARTER_RANK.get(item[1].node_type, 9),
@@ -411,12 +439,13 @@ class GraphRetriever:
                 )
             )
             seed = unsaid_nodes[0][1]
+            reason = "top_score"
 
         # 3. Seed promotion if chosen seed has 0 unsaid facts
         if not self._has_unsaid(seed, graph_has_facts=graph_has_facts):
             promoted = self._promote_unsaid_neighbor(seed, relevances, graph_has_facts=graph_has_facts)
             if promoted is not None:
-                return promoted
+                return promoted, "seed_exhausted_promoted_neighbor"
             # If no 1-hop neighbor has unsaid facts, check if any other node in the graph does
             remaining = [
                 (i, n)
@@ -424,7 +453,7 @@ class GraphRetriever:
                 if n.id != seed.id and self._has_unsaid(n, graph_has_facts=graph_has_facts)
             ]
             if not remaining:
-                return None
+                return None, "graph_exhausted"
             remaining.sort(
                 key=lambda item: (
                     -relevances[item[0]],
@@ -433,9 +462,25 @@ class GraphRetriever:
                     item[0],
                 )
             )
-            return remaining[0][1]
+            return remaining[0][1], "seed_exhausted_promoted_neighbor"
 
-        return seed
+        return seed, reason
+
+    def _select_seed_node(
+        self,
+        relevances: list[float],
+        *,
+        q_content_count: int,
+        prev_seed_id: str,
+        graph_has_facts: bool,
+    ) -> GraphNode | None:
+        node, _reason = self._select_seed_node_with_reason(
+            relevances,
+            q_content_count=q_content_count,
+            prev_seed_id=prev_seed_id,
+            graph_has_facts=graph_has_facts,
+        )
+        return node
 
     def _promote_unsaid_neighbor(
         self,
@@ -491,8 +536,11 @@ class GraphRetriever:
         prev_seed_id: str = "",
         max_neighbors: int = 2,
         max_tokens: int = 220,
+        turn_id: int | None = None,
+        emit_event: bool = True,
     ) -> RetrievedSubgraph | None:
         """Retrieve a compact 1-hop subgraph around the active topic (`<= max_tokens`)."""
+        t0 = time.perf_counter()
         if self._graph is None or not self._nodes:
             return None
 
@@ -502,9 +550,9 @@ class GraphRetriever:
 
         cleaned_query = strip_fillers(query or "").strip()
         q_content = _content_tokens(cleaned_query)
-        relevances = self._compute_node_relevances(cleaned_query)
+        relevances, cosines, norm_bm25s = self._compute_node_relevances_detailed(cleaned_query)
 
-        seed = self._select_seed_node(
+        seed, selection_reason = self._select_seed_node_with_reason(
             relevances,
             q_content_count=len(q_content),
             prev_seed_id=prev_seed_id,
@@ -513,21 +561,50 @@ class GraphRetriever:
         if seed is None:
             return None
 
-        # Score 1-hop neighbors with hard RELEVANCE_FLOOR = 0.32
+        # Score ALL 1-hop neighbors (capturing dropped candidates too for White-Box telemetry)
         scored_neighbors: list[tuple[float, float, int, GraphEdge, GraphNode]] = []
-        if max_neighbors > 0:
-            for edge, nbr in self._graph.neighbors(seed.id):
-                if nbr.id == seed.id or not self._has_unsaid(nbr, graph_has_facts=graph_has_facts):
-                    continue
-                nbr_idx = self._node_idx_by_id.get(nbr.id, 0)
-                rel = relevances[nbr_idx] if nbr_idx < len(relevances) else 0.0
-                if rel < RELEVANCE_FLOOR:
-                    continue
-                score = self._score_neighbor(edge, nbr, rel)
-                scored_neighbors.append((score, rel, nbr_idx, edge, nbr))
-            scored_neighbors.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        raw_neighbor_records: list[dict[str, Any]] = []
+        for edge, nbr in self._graph.neighbors(seed.id):
+            if nbr.id == seed.id:
+                continue
+            nbr_idx = self._node_idx_by_id.get(nbr.id, 0)
+            rel = relevances[nbr_idx] if nbr_idx < len(relevances) else 0.0
+            edge_score = EDGE_PRIORITY.get(edge.rel, 0.50) * max(0.0, min(1.0, float(edge.weight)))
+            novelty = self._novelty(nbr)
+            total_score = self._score_neighbor(edge, nbr, rel)
+            has_unsaid = self._has_unsaid(nbr, graph_has_facts=graph_has_facts)
 
+            drop_reason: str | None = None
+            if not has_unsaid:
+                drop_reason = "no_unsaid_facts"
+            elif max_neighbors <= 0:
+                drop_reason = "max_neighbors_zero"
+            elif rel < RELEVANCE_FLOOR:
+                drop_reason = "below_relevance_floor_0.32"
+            else:
+                scored_neighbors.append((total_score, rel, nbr_idx, edge, nbr))
+
+            raw_neighbor_records.append(
+                {
+                    "node_id": nbr.id,
+                    "title": nbr.title,
+                    "rel": edge.rel,
+                    "weight": round(float(edge.weight), 3),
+                    "relevance": round(rel, 4),
+                    "edge_score": round(edge_score, 4),
+                    "novelty": round(novelty, 4),
+                    "total_score": round(total_score, 4),
+                    "selected": False,
+                    "drop_reason": drop_reason,
+                }
+            )
+
+        scored_neighbors.sort(key=lambda item: (-item[0], -item[1], item[2]))
         chosen_neighbors = [(e, n) for _, _, _, e, n in scored_neighbors[: max(0, max_neighbors)]]
+        chosen_rank_ids = {n.id for _, n in chosen_neighbors}
+        for rec in raw_neighbor_records:
+            if rec["drop_reason"] is None and rec["node_id"] not in chosen_rank_ids:
+                rec["drop_reason"] = f"over_max_neighbors_{max_neighbors}"
 
         # Build compact spoken-friendly serialization strictly within `max_tokens`
         seed_lines = self._node_display_facts(seed, max_items=3)
@@ -572,6 +649,16 @@ class GraphRetriever:
             )
             neighbor_hints.append(f"{nbr.title}: {primary_hint}")
 
+        included_ids = {nbr.id for _, nbr in included_neighbors}
+        for rec in raw_neighbor_records:
+            if rec["node_id"] in included_ids:
+                rec["selected"] = True
+                rec["drop_reason"] = None
+            elif rec["drop_reason"] is None:
+                rec["drop_reason"] = "over_max_tokens"
+
+        raw_neighbor_records.sort(key=lambda r: (not r["selected"], -r["total_score"]))
+
         formatted = _truncate_to_tokens("\n".join(out_lines), max_tokens)
 
         selected_nodes = [seed] + [nbr for _, nbr in included_neighbors]
@@ -593,6 +680,37 @@ class GraphRetriever:
                 seen_labels.add(lk)
                 source_labels.append(label)
 
+        retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        ranked_seed_indices = sorted(
+            range(len(self._nodes)),
+            key=lambda i: (-relevances[i], i),
+        )[:6]
+        seed_candidates = [
+            {
+                "node_id": self._nodes[i].id,
+                "title": self._nodes[i].title,
+                "cosine": round(cosines[i], 4),
+                "norm_bm25": round(norm_bm25s[i], 4),
+                "total_score": round(relevances[i], 4),
+            }
+            for i in ranked_seed_indices
+        ]
+        trace = {
+            "turn_id": turn_id,
+            "query": cleaned_query,
+            "prev_seed_id": prev_seed_id,
+            "selected_seed_id": seed.id,
+            "selection_reason": selection_reason,
+            "seed_candidates": seed_candidates,
+            "neighbor_candidates": raw_neighbor_records,
+            "formatted_subgraph_text": formatted,
+            "subgraph_tokens": _est_tokens(formatted),
+            "retrieval_ms": retrieval_ms,
+        }
+        self.last_retrieval_trace = trace
+        if self._event_bus is not None and emit_event:
+            self._event_bus.emit("retrieval.subgraph", trace, turn_id=turn_id)
+
         return RetrievedSubgraph(
             seed_node_id=seed.id,
             seed_title=seed.title,
@@ -604,12 +722,19 @@ class GraphRetriever:
             source_labels=source_labels,
         )
 
-    def mark_covered(self, spoken_text: str, *, is_turn_end: bool = False) -> list[str]:
+    def mark_covered(
+        self,
+        spoken_text: str,
+        *,
+        is_turn_end: bool = False,
+        turn_id: int | None = None,
+    ) -> list[str]:
         """Mark matching `FactItem`s as covered (`< 2ms`); bump `mention_count` only at `TURN_END`.
 
         Skips utterances with `< 4` cleaned words so short interims never prematurely mark facts.
         Returns the list of newly covered `FactItem.text` strings.
         """
+        t0 = time.perf_counter()
         if self._graph is None or not self._nodes:
             return []
 
@@ -632,32 +757,37 @@ class GraphRetriever:
                 fact_sims = self._fact_embeddings @ q_vec
 
         newly_covered: list[str] = []
+        newly_covered_events: list[tuple[int, int, str, str, float]] = []
         matched_node_indices: set[int] = set()
 
-        for flat_idx, (node_idx, _local_idx, fact) in enumerate(self._fact_refs):
+        for flat_idx, (node_idx, local_idx, fact) in enumerate(self._fact_refs):
             # Skip already-covered facts during interims; still check at turn_end so mention_count updates
             if fact.covered and not is_turn_end:
                 continue
 
             fact_toks = self._fact_content_tokens[flat_idx]
             lexical_match = False
+            lexical_score = 0.0
             if fact_toks and spoken_tokens:
                 overlap = spoken_tokens & fact_toks
-                if (
-                    len(overlap) >= FACT_LEXICAL_MIN_OVERLAP
-                    and (len(overlap) / len(fact_toks)) >= FACT_LEXICAL_CONTAINMENT
-                ):
-                    lexical_match = True
+                if len(overlap) >= FACT_LEXICAL_MIN_OVERLAP:
+                    lexical_score = len(overlap) / len(fact_toks)
+                    if lexical_score >= FACT_LEXICAL_CONTAINMENT:
+                        lexical_match = True
 
-            semantic_match = (
-                fact_sims is not None and float(fact_sims[flat_idx]) >= FACT_COSINE_THRESHOLD
-            )
+            cos_score = float(fact_sims[flat_idx]) if fact_sims is not None else 0.0
+            semantic_match = fact_sims is not None and cos_score >= FACT_COSINE_THRESHOLD
 
             if lexical_match or semantic_match:
                 matched_node_indices.add(node_idx)
                 if not fact.covered:
                     fact.covered = True
-                    newly_covered.append(fact.text)
+                    ft = fact.text
+                    newly_covered.append(ft)
+                    if self._event_bus is not None:
+                        matched_by = "token_overlap" if lexical_match else "cosine"
+                        score = lexical_score if lexical_match else cos_score
+                        newly_covered_events.append((node_idx, local_idx, ft, matched_by, score))
 
         if is_turn_end:
             # Also check title/summary match for nodes not yet matched via facts
@@ -690,6 +820,26 @@ class GraphRetriever:
             self._turn_matched_nodes.clear()
         else:
             self._turn_matched_nodes.update(matched_node_indices)
+
+        if self._event_bus is not None and newly_covered_events:
+            mark_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            for node_idx, local_idx, ft, matched_by, score in newly_covered_events:
+                node = self._nodes[node_idx]
+                self._event_bus.emit(
+                    "fact.covered",
+                    {
+                        "turn_id": turn_id,
+                        "node_id": node.id,
+                        "fact_index": local_idx,
+                        "fact_text": ft,
+                        "matched_by": matched_by,
+                        "score": round(score, 4),
+                        "is_turn_end": is_turn_end,
+                        "new_mention_count": node.mention_count,
+                        "mark_ms": mark_ms,
+                    },
+                    turn_id=turn_id,
+                )
 
         return newly_covered
 

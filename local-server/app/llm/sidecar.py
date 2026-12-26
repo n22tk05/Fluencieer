@@ -27,9 +27,9 @@ from typing import Any
 import httpx
 import psutil
 
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
-from app.runtime_log import log_event
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
+from app.core.runtime_log import log_event
 
 CREATE_NO_WINDOW = 0x08000000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -205,11 +205,17 @@ class LlamaSidecarManager:
         diagnostics: DiagnosticsBuffer,
         *,
         on_state_change: Callable[[str], Awaitable[None]] | None = None,
+        event_bus: Any | None = None,
+        extension_ws_connected_provider: Callable[[], bool] | None = None,
     ) -> None:
         self._config = config
         self._diagnostics = diagnostics
         self._on_state_change = on_state_change
+        self._event_bus = event_bus
+        self._ext_ws_connected_provider = extension_ws_connected_provider
         self._api_key: str = secrets.token_hex(32)
+        if self._event_bus is not None and hasattr(self._event_bus, "register_secret"):
+            self._event_bus.register_secret(self._api_key)
         self._job: Win32JobObject | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._client: httpx.AsyncClient | None = None
@@ -217,6 +223,37 @@ class LlamaSidecarManager:
         self._stopping: bool = False
         self._slot_erase_supported: bool = True
         self._restart_timestamps: deque[float] = deque()
+        self._total_restarts: int = 0
+        self._llama_status: str = "stopped"
+
+    def set_extension_ws_connected_provider(self, provider: Callable[[], bool] | None) -> None:
+        self._ext_ws_connected_provider = provider
+
+    async def emit_health_snapshot(self, *, llama_status: str | None = None) -> dict[str, Any]:
+        """Collect RAM/VRAM & sidecar status and emit `sys.health` to the event bus."""
+        if llama_status is not None:
+            self._llama_status = llama_status
+        rss_mb, private_mb = measure_process_tree_ram_mb(self.pid)
+        vram_mb = await asyncio.to_thread(probe_nvidia_vram_mb)
+        ext_connected = (
+            bool(self._ext_ws_connected_provider())
+            if self._ext_ws_connected_provider is not None
+            else False
+        )
+        payload: dict[str, Any] = {
+            "vram_mb": vram_mb,
+            "max_vram_mb": self._config.max_vram_mb,
+            "rss_mb": rss_mb,
+            "private_mb": private_mb,
+            "llama_status": self._llama_status,
+            "gpu_backend": "cuda" if vram_mb is not None else "cpu_or_vulkan",
+            "watchdog_restarts": self._total_restarts,
+            "erase_slots_mode": "erase" if self._slot_erase_supported else "dummy_overwrite",
+            "extension_ws_connected": ext_connected,
+        }
+        if self._event_bus is not None:
+            self._event_bus.emit("sys.health", payload)
+        return payload
 
     @property
     def api_key(self) -> str:
@@ -345,6 +382,28 @@ class LlamaSidecarManager:
         if start_watchdog and (self._watchdog_task is None or self._watchdog_task.done()):
             self._watchdog_task = asyncio.create_task(
                 self._watchdog_loop(), name="llama-sidecar-watchdog"
+            )
+
+        self._llama_status = "ready"
+        if self._event_bus is not None:
+            ext_connected = (
+                bool(self._ext_ws_connected_provider())
+                if self._ext_ws_connected_provider is not None
+                else False
+            )
+            self._event_bus.emit(
+                "sys.health",
+                {
+                    "vram_mb": vram_mb,
+                    "max_vram_mb": self._config.max_vram_mb,
+                    "rss_mb": rss_mb,
+                    "private_mb": private_mb,
+                    "llama_status": self._llama_status,
+                    "gpu_backend": "cuda" if vram_mb is not None else "cpu_or_vulkan",
+                    "watchdog_restarts": self._total_restarts,
+                    "erase_slots_mode": "erase" if self._slot_erase_supported else "dummy_overwrite",
+                    "extension_ws_connected": ext_connected,
+                },
             )
 
         return StartupSelfTestResult(
@@ -528,12 +587,17 @@ class LlamaSidecarManager:
     async def _watchdog_loop(self) -> None:
         """Poll `/health` every 2s and restart with exponential backoff on failure."""
         exhausted_logged = False
+        health_tick = 0
         while not self._stopping:
             await asyncio.sleep(self._config.watchdog_interval_seconds)
             if self._stopping:
                 break
             if await self.check_health():
                 exhausted_logged = False
+                self._llama_status = "ready"
+                health_tick += 1
+                if self._event_bus is not None and (health_tick % 2 == 0):
+                    await self.emit_health_snapshot(llama_status="ready")
                 continue
 
             now = time.monotonic()
@@ -548,6 +612,9 @@ class LlamaSidecarManager:
                         attempt=len(self._restart_timestamps),
                     )
                     exhausted_logged = True
+                    self._llama_status = "exhausted"
+                    if self._event_bus is not None:
+                        await self.emit_health_snapshot(llama_status="exhausted")
                     if self._on_state_change is not None:
                         await self._on_state_change("exhausted")
                 wait_s = max(0.5, 60.0 - (now - self._restart_timestamps[0]))
@@ -556,12 +623,18 @@ class LlamaSidecarManager:
 
             self._diagnostics.record("SIDECAR_UNHEALTHY", error_code="HEALTH_CHECK_FAILED")
             log_event("SIDECAR", "watchdog detected unhealthy llama-server; restarting")
+            self._llama_status = "unhealthy"
+            if self._event_bus is not None:
+                await self.emit_health_snapshot(llama_status="unhealthy")
             if self._on_state_change is not None:
                 await self._on_state_change("unhealthy")
             recovered = await self._attempt_recovery()
             if recovered:
                 exhausted_logged = False
+                self._llama_status = "ready"
                 log_event("SIDECAR", "watchdog recovered llama-server")
+                if self._event_bus is not None:
+                    await self.emit_health_snapshot(llama_status="ready")
                 if self._on_state_change is not None:
                     await self._on_state_change("recovered")
 
@@ -581,6 +654,7 @@ class LlamaSidecarManager:
                 break
             await asyncio.sleep(delay)
             self._restart_timestamps.append(time.monotonic())
+            self._total_restarts += 1
             try:
                 await self._spawn_process_async()
                 await self._wait_for_health(
@@ -644,4 +718,7 @@ class LlamaSidecarManager:
             await self._client.aclose()
             self._client = None
 
+        self._llama_status = "stopped"
+        if self._event_bus is not None:
+            await self.emit_health_snapshot(llama_status="stopped")
         self._diagnostics.record("SIDECAR_STOPPED")

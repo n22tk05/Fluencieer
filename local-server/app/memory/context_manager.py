@@ -26,11 +26,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 
-from app.doc_retriever import LocalDocumentRetriever, RetrievedChunk
-from app.graph_retriever import GraphRetriever, RetrievedSubgraph
-from app.knowledge_graph import KnowledgeGraph
-from app.turn_classifier import strip_fillers
+from app.knowledge.doc_retriever import LocalDocumentRetriever, RetrievedChunk
+from app.knowledge.graph_retriever import GraphRetriever, RetrievedSubgraph
+from app.knowledge.knowledge_graph import KnowledgeGraph
+from app.stt.turn_classifier import strip_fillers
 
 # Step 2B two-tier memory constants: keep 8 recent verbatim turns in KV-cache,
 # compress batches of 4 older turns into Running Digest in the background.
@@ -194,6 +195,8 @@ class SlotPrompt:
     intent_label: str
     source_snippet: str = ""
     from_rag: bool = False
+    slot_tail: str = ""
+    shared_head: str = ""
 
 
 class ContextManager:
@@ -210,6 +213,7 @@ class ContextManager:
         window_hard_limit: int = 900,
         evict_block_tokens: int = 256,
         today_provider: Callable[[], date] | None = None,
+        event_bus: Any | None = None,
     ) -> None:
         self._max_system = max_system_tokens
         self._max_summary = max_summary_tokens
@@ -218,6 +222,7 @@ class ContextManager:
         self._window_hard_limit = window_hard_limit
         self._evict_block_tokens = evict_block_tokens
         self._today_provider: Callable[[], date] = today_provider or date.today
+        self._event_bus = event_bus
 
         self._custom_system_prompt = system_prompt != DEFAULT_SYSTEM_PROMPT
         self._system_buf = bytearray(truncate_to_tokens(system_prompt, max_system_tokens).encode("utf-8"))
@@ -229,12 +234,18 @@ class ContextManager:
         self._active_digest_buf = bytearray()
         self._pending_digest_buf = bytearray()
         self._pending_digest_until_idx: int = 0
+        self._pending_digest_source: str = "local_fallback"
+        self._pending_digest_latency_ms: float = 0.0
+        self._pending_digest_backoff_s: float = 0.0
         self._compressed_turn_count: int = 0
         self._active_user_buf = bytearray()
         self._promoted_sentence_keys: set[str] = set()
         self._retriever = LocalDocumentRetriever(today_provider=self._today_provider)
-        self._graph_retriever = GraphRetriever(embedder=self._retriever._embedder)
+        self._graph_retriever = GraphRetriever(
+            embedder=self._retriever._embedder, event_bus=event_bus
+        )
         self._last_seed_node_id: str = ""
+        self._last_subgraph_formatted: str = ""
         self._cached_excerpt_turn: str = ""
         self._cached_excerpt: str = ""
         self._cached_chunks_key: str = ""
@@ -282,6 +293,19 @@ class ContextManager:
     def graph_node_count(self) -> int:
         return self._graph_retriever.node_count
 
+    @property
+    def graph_embed_ms(self) -> float:
+        return self._graph_retriever.last_embed_ms
+
+    @property
+    def graph_embed_backend(self) -> str:
+        return self._graph_retriever.last_embed_backend
+
+    @property
+    def last_retrieval_ms(self) -> float:
+        trace = self._graph_retriever.last_retrieval_trace
+        return float(trace.get("retrieval_ms", 0.0)) if isinstance(trace, dict) else 0.0
+
     def set_knowledge_graph(self, graph: KnowledgeGraph) -> int:
         """Ingest a pre-meeting `KnowledgeGraph` into `GraphRetriever` and update core Key Terms."""
         count = self._graph_retriever.ingest(graph)
@@ -293,11 +317,17 @@ class ContextManager:
         self._version += 1
         return count
 
-    def mark_spoken_covered(self, text: str, *, is_turn_end: bool = False) -> list[str]:
+    def mark_spoken_covered(
+        self,
+        text: str,
+        *,
+        is_turn_end: bool = False,
+        turn_id: int | None = None,
+    ) -> list[str]:
         """Mark spoken facts as covered in `GraphRetriever` (`< 2ms`); bumps `mention_count` at `TURN_END`."""
         if not self._graph_retriever.has_graph:
             return []
-        return self._graph_retriever.mark_covered(text, is_turn_end=is_turn_end)
+        return self._graph_retriever.mark_covered(text, is_turn_end=is_turn_end, turn_id=turn_id)
 
     def get_digest_batch(self) -> tuple[str, list[tuple[str, str]], int] | None:
         """Return `(active_digest, oldest_batch_turns, end_full_idx)` when a background compression is due."""
@@ -317,6 +347,10 @@ class ContextManager:
         compressed_until_idx: int,
         *,
         expected_epoch: int | None = None,
+        source: str = "local_fallback",
+        latency_ms: float = 0.0,
+        rate_limited_backoff_s: float = 0.0,
+        turn_id: int | None = None,
     ) -> bool:
         """Stage a background-compressed digest safely without disturbing active KV-cache.
 
@@ -330,12 +364,32 @@ class ContextManager:
         trimmed = _truncate_multiline_to_tokens(text, MAX_DIGEST_TOKENS)
         if not trimmed:
             return False
+        prev_digest = self.active_digest
         self._zero_buf(self._pending_digest_buf)
         self._pending_digest_buf.extend(trimmed.encode("utf-8"))
         self._pending_digest_until_idx = compressed_until_idx
+        self._pending_digest_source = source
+        self._pending_digest_latency_ms = float(latency_ms)
+        self._pending_digest_backoff_s = float(rate_limited_backoff_s)
+        if self._event_bus is not None:
+            self._event_bus.emit(
+                "digest.updated",
+                {
+                    "session_epoch": self._session_epoch,
+                    "source": source,
+                    "latency_ms": round(float(latency_ms), 2),
+                    "rate_limited_backoff_s": round(float(rate_limited_backoff_s), 2),
+                    "compressed_until_idx": compressed_until_idx,
+                    "previous_digest": prev_digest,
+                    "new_digest": trimmed,
+                    "applied_immediately": False,
+                    "queued_until_turn_end": True,
+                },
+                turn_id=turn_id,
+            )
         return True
 
-    def apply_pending_digest_if_ready(self) -> bool:
+    def apply_pending_digest_if_ready(self, *, turn_id: int | None = None) -> bool:
         """Atomically swap `pending_digest` into `active_digest` and trim compressed turns.
 
         Call ONLY at a `TURN_END` or idle `Partner` turn boundary to protect llama.cpp KV-cache.
@@ -349,6 +403,13 @@ class ContextManager:
             self._pending_digest_until_idx = 0
             return False
 
+        prev_digest = self.active_digest
+        new_digest = self._pending_digest_buf.decode("utf-8", errors="replace").strip()
+        target_idx = self._pending_digest_until_idx
+        source = self._pending_digest_source
+        latency_ms = self._pending_digest_latency_ms
+        backoff_s = self._pending_digest_backoff_s
+
         self._zero_buf(self._active_digest_buf)
         self._active_digest_buf.extend(self._pending_digest_buf)
         self._zero_buf(self._pending_digest_buf)
@@ -359,7 +420,98 @@ class ContextManager:
         self._compressed_turn_count += drop_count
         self._pending_digest_until_idx = 0
         self._version += 1
+
+        if self._event_bus is not None:
+            self._event_bus.emit(
+                "digest.updated",
+                {
+                    "session_epoch": self._session_epoch,
+                    "source": source,
+                    "latency_ms": round(float(latency_ms), 2),
+                    "rate_limited_backoff_s": round(float(backoff_s), 2),
+                    "compressed_until_idx": target_idx,
+                    "previous_digest": prev_digest,
+                    "new_digest": new_digest,
+                    "applied_immediately": True,
+                    "queued_until_turn_end": False,
+                },
+                turn_id=turn_id,
+            )
+            self.emit_memory_snapshot(turn_id=turn_id)
         return True
+
+    def get_memory_snapshot(
+        self,
+        *,
+        spoken_prefix: str | None = None,
+        subgraph_text: str | None = None,
+        slot_tail_tokens: int = 32,
+        n_predict: int = 40,
+        limit: int = 2048,
+        turn_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Compute exact token breakdown vs the 2048/slot KV-cache ceiling."""
+        pinned_tok = estimate_tokens(self.build_pinned_prefix())
+        digest_tok = estimate_tokens(self.active_digest)
+        recent_tok = self.window_tokens
+        sub_txt = self._last_subgraph_formatted if subgraph_text is None else subgraph_text
+        subgraph_tok = estimate_tokens(sub_txt) if sub_txt else 0
+        raw_spoken = (
+            spoken_prefix
+            if spoken_prefix is not None
+            else self._active_user_buf.decode("utf-8", errors="replace")
+        )
+        spoken_clean = re.sub(r"\s+", " ", strip_fillers(raw_spoken)).strip()
+        spoken_tok = estimate_tokens(spoken_clean) if spoken_clean else 0
+        total = (
+            pinned_tok
+            + digest_tok
+            + recent_tok
+            + subgraph_tok
+            + spoken_tok
+            + int(slot_tail_tokens)
+            + int(n_predict)
+        )
+        return {
+            "turn_id": turn_id,
+            "session_epoch": self._session_epoch,
+            "full_transcript_count": len(self._full_transcript),
+            "recent_turns_count": len(self._turns),
+            "compressed_turn_count": self._compressed_turn_count,
+            "token_budget": {
+                "pinned": pinned_tok,
+                "digest": digest_tok,
+                "recent_turns": recent_tok,
+                "subgraph": subgraph_tok,
+                "spoken_prefix": spoken_tok,
+                "slot_tail": int(slot_tail_tokens),
+                "n_predict": int(n_predict),
+                "total": total,
+                "limit": int(limit),
+            },
+        }
+
+    def emit_memory_snapshot(
+        self,
+        *,
+        turn_id: int | None = None,
+        spoken_prefix: str | None = None,
+        subgraph_text: str | None = None,
+        slot_tail_tokens: int = 32,
+        n_predict: int = 40,
+        limit: int = 2048,
+    ) -> dict[str, Any]:
+        snap = self.get_memory_snapshot(
+            spoken_prefix=spoken_prefix,
+            subgraph_text=subgraph_text,
+            slot_tail_tokens=slot_tail_tokens,
+            n_predict=n_predict,
+            limit=limit,
+            turn_id=turn_id,
+        )
+        if self._event_bus is not None:
+            self._event_bus.emit("memory.snapshot", snap, turn_id=turn_id)
+        return snap
 
     def latest_opponent_turn(self) -> str:
         """Return the most recent opponent caption stored in the Sliding Window (or '')."""
@@ -551,7 +703,12 @@ class ContextManager:
         self._active_user_buf.extend(active_clause.encode("utf-8"))
         self._version += 1
 
-    def commit_user_turn(self, final_text: str | None = None) -> int:
+    def commit_user_turn(
+        self,
+        final_text: str | None = None,
+        *,
+        turn_id: int | None = None,
+    ) -> int:
         """Finalize active user turn, apply any pending Running Digest swap at TURN_END, and evict."""
         text = final_text if final_text is not None else self._active_user_buf.decode("utf-8", errors="replace")
         cleaned = re.sub(r"\s+", " ", strip_fillers(text)).strip()
@@ -564,10 +721,13 @@ class ContextManager:
             if active_clause and tail_key and tail_key not in self._promoted_sentence_keys:
                 self._append_user_turn(active_clause)
         self._promoted_sentence_keys.clear()
-        self.apply_pending_digest_if_ready()
-        return self.evict_if_needed()
+        self.apply_pending_digest_if_ready(turn_id=turn_id)
+        evicted = self.evict_if_needed(turn_id=turn_id)
+        if self._event_bus is not None:
+            self.emit_memory_snapshot(turn_id=turn_id)
+        return evicted
 
-    def evict_if_needed(self) -> int:
+    def evict_if_needed(self, *, turn_id: int | None = None) -> int:
         """Block-evict oldest ~256 tokens once window exceeds `window_hard_limit` (900 tok default).
 
         Advances `_compressed_turn_count` by the evicted count so `get_digest_batch()` and
@@ -594,6 +754,16 @@ class ContextManager:
                 self._zero_buf(self._pending_digest_buf)
                 self._pending_digest_until_idx = 0
             self._version += 1
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "memory.evicted",
+                    {
+                        "evicted_count": evicted_turns,
+                        "evicted_tokens": evicted_tokens,
+                        "new_recent_tokens": self.window_tokens,
+                    },
+                    turn_id=turn_id,
+                )
         return evicted_turns
 
     def build_pinned_prefix(self) -> str:
@@ -694,7 +864,11 @@ class ContextManager:
         return list(self._cached_chunks[:max_chunks])
 
     def _build_shared_head_internal(
-        self, spoken_prefix: str | None = None
+        self,
+        spoken_prefix: str | None = None,
+        *,
+        turn_id: int | None = None,
+        emit_retrieval: bool = True,
     ) -> tuple[str, RetrievedSubgraph | None, list[RetrievedChunk]]:
         """Assemble unified `shared_head` (identical across all 3 slots for >95% KV-cache reuse)."""
         pinned = self.build_pinned_prefix()
@@ -724,11 +898,16 @@ class ContextManager:
                 prev_seed_id=self._last_seed_node_id,
                 max_neighbors=2,
                 max_tokens=MAX_SUBGRAPH_TOKENS,
+                turn_id=turn_id,
+                emit_event=emit_retrieval,
             )
             if subgraph is not None:
                 self._last_seed_node_id = subgraph.seed_node_id
+                self._last_subgraph_formatted = subgraph.formatted or ""
                 if subgraph.formatted:
                     context_block = f"\n\nActive Knowledge Context:\n{subgraph.formatted}"
+            else:
+                self._last_subgraph_formatted = ""
         elif self._retriever.chunk_count > 0:
             fallback_chunks = self._retrieve_fallback_chunks(spoken_clean, completed, max_chunks=2)
             if fallback_chunks:
@@ -736,8 +915,13 @@ class ContextManager:
                     "\n".join(ch.formatted for ch in fallback_chunks if ch.formatted),
                     MAX_SUBGRAPH_TOKENS,
                 )
+                self._last_subgraph_formatted = combined
                 if combined:
                     context_block = f"\n\nRelevant Document Context:\n{combined}"
+            else:
+                self._last_subgraph_formatted = ""
+        else:
+            self._last_subgraph_formatted = ""
 
         speaking_line = f"\n\nMe (speaking now): {spoken_clean}" if spoken_clean else ""
         shared_head = (
@@ -748,7 +932,11 @@ class ContextManager:
         return shared_head, subgraph, fallback_chunks
 
     def build_shared_head(
-        self, spoken_prefix: str | None = None
+        self,
+        spoken_prefix: str | None = None,
+        *,
+        turn_id: int | None = None,
+        emit_retrieval: bool = True,
     ) -> tuple[str, RetrievedSubgraph | None]:
         """Build the unified `shared_head` prompt prefix + active 1-hop `RetrievedSubgraph`.
 
@@ -756,7 +944,9 @@ class ContextManager:
         Subgraph (`<= 220 tok`, identical across all 3 GPU slots) + `Me (speaking now)`.
         Used directly by background prefill and `build_intent_branch_prompts()`.
         """
-        shared_head, subgraph, _ = self._build_shared_head_internal(spoken_prefix)
+        shared_head, subgraph, _ = self._build_shared_head_internal(
+            spoken_prefix, turn_id=turn_id, emit_retrieval=emit_retrieval
+        )
         return shared_head, subgraph
 
     def build_intent_branch_prompts(
@@ -764,6 +954,8 @@ class ContextManager:
         spoken_prefix: str | None = None,
         *,
         num_slots: int = 3,
+        turn_id: int | None = None,
+        n_predict: int = 40,
     ) -> list[SlotPrompt]:
         """Build 1..3 parallel slot prompts sharing the exact `shared_head` KV-cache prefix.
 
@@ -774,14 +966,15 @@ class ContextManager:
         - Slot 2 (`Bước tiếp`): share practical impact, next step, or brief follow-up question.
         """
         slots = max(1, min(3, num_slots))
-        shared_head, subgraph, fallback_chunks = self._build_shared_head_internal(spoken_prefix)
+        shared_head, subgraph, fallback_chunks = self._build_shared_head_internal(
+            spoken_prefix, turn_id=turn_id
+        )
+
+        def _make_tail(direction: str) -> str:
+            return f"\nDirection: {direction}<|im_end|>\n<|im_start|>assistant\n"
 
         def _make_prompt(direction: str) -> str:
-            return (
-                f"{shared_head}\n"
-                f"Direction: {direction}<|im_end|>\n"
-                f"<|im_start|>assistant\n"
-            )
+            return f"{shared_head}{_make_tail(direction)}"
 
         has_context = subgraph is not None or bool(fallback_chunks)
 
@@ -849,15 +1042,27 @@ class ContextManager:
                 ),
             )
 
-        return [
+        built = [
             SlotPrompt(
                 prompt=_make_prompt(direction),
                 intent_label=label,
                 source_snippet=snippet,
                 from_rag=has_context,
+                slot_tail=_make_tail(direction),
+                shared_head=shared_head,
             )
             for label, direction, snippet in role_specs[:slots]
         ]
+        if self._event_bus is not None:
+            max_tail_tok = max((estimate_tokens(sp.slot_tail) for sp in built), default=32)
+            self.emit_memory_snapshot(
+                turn_id=turn_id,
+                spoken_prefix=spoken_prefix,
+                subgraph_text=self._last_subgraph_formatted,
+                slot_tail_tokens=max_tail_tok,
+                n_predict=n_predict,
+            )
+        return built
 
     def build_completion_prompt(self, spoken_prefix: str | None = None) -> str:
         """Deprecated legacy ChatML completion prompt retained for backward compatibility with tests."""
@@ -922,6 +1127,7 @@ class ContextManager:
         self._graph_retriever.wipe()
         self._retriever.wipe()
         self._last_seed_node_id = ""
+        self._last_subgraph_formatted = ""
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
         self._cached_chunks_key = ""
