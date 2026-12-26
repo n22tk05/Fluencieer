@@ -6,8 +6,8 @@ import time
 
 from _runner import run_file
 
-from app.context_manager import ContextManager, estimate_tokens, truncate_to_tokens
-from app.vocab_extractor import extract_context_from_notes
+from app.memory.context_manager import ContextManager, estimate_tokens, truncate_to_tokens
+from app.knowledge.vocab_extractor import extract_context_from_notes
 
 
 def test_truncate_to_tokens_handles_long_unspaced_token_without_hanging() -> None:

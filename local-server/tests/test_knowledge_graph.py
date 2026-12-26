@@ -8,7 +8,7 @@ import json
 import httpx
 from _runner import run_file
 
-from app.knowledge_graph import (
+from app.knowledge.knowledge_graph import (
     KnowledgeGraphBuilder,
     build_knowledge_graph_fallback,
     extract_verified_hotwords,

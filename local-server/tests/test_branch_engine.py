@@ -11,11 +11,11 @@ import websockets
 
 from _runner import run_file
 
-from app.branch_engine import BranchEngine
-from app.config import ServerConfig
-from app.context_manager import ContextManager
-from app.diagnostics import DiagnosticsBuffer
-from app.gloss_trie import GlossTrie
+from app.llm.branch_engine import BranchEngine
+from app.core.config import ServerConfig
+from app.memory.context_manager import ContextManager
+from app.core.diagnostics import DiagnosticsBuffer
+from app.llm.gloss_trie import GlossTrie
 from app.main import FluencieerLocalServer
 
 

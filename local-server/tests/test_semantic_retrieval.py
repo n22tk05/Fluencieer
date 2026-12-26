@@ -9,9 +9,9 @@ import numpy as np
 
 from _runner import run_file
 
-from app.context_manager import ContextManager
-from app.doc_retriever import LocalDocumentRetriever
-from app.semantic_embedder import _l2_normalize
+from app.memory.context_manager import ContextManager
+from app.knowledge.doc_retriever import LocalDocumentRetriever
+from app.knowledge.semantic_embedder import _l2_normalize
 
 
 class _MockConceptEmbedder:

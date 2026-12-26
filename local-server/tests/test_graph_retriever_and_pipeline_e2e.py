@@ -16,24 +16,24 @@ import httpx
 import numpy as np
 from _runner import run_file
 
-from app.branch_engine import BranchEngine, DEFAULT_N_PREDICT, SLOT_TEMPERATURES
-from app.config import ServerConfig
-from app.context_manager import ContextManager, MAX_SUBGRAPH_TOKENS, estimate_tokens
-from app.diagnostics import DiagnosticsBuffer
-from app.gemini_stt import SttTranscriptEvent
-from app.gloss_trie import GlossTrie
-from app.graph_retriever import GraphRetriever
-from app.knowledge_graph import (
+from app.llm.branch_engine import BranchEngine, DEFAULT_N_PREDICT, SLOT_TEMPERATURES
+from app.core.config import ServerConfig
+from app.memory.context_manager import ContextManager, MAX_SUBGRAPH_TOKENS, estimate_tokens
+from app.core.diagnostics import DiagnosticsBuffer
+from app.stt.gemini_stt import SttTranscriptEvent
+from app.llm.gloss_trie import GlossTrie
+from app.knowledge.graph_retriever import GraphRetriever
+from app.knowledge.knowledge_graph import (
     GraphEdge,
     GraphNode,
     KnowledgeGraph,
     build_knowledge_graph_fallback,
 )
 from app.main import FluencieerLocalServer
-from app.opponent_stt import OpponentTranscriptEvent
-from app.semantic_embedder import _l2_normalize
-from app.turn_classifier import DEFAULT_SAMPLE_RATE, TurnState
-from app.ws_server import ClientEnvelope
+from app.stt.opponent_stt import OpponentTranscriptEvent
+from app.knowledge.semantic_embedder import _l2_normalize
+from app.stt.turn_classifier import DEFAULT_SAMPLE_RATE, TurnState
+from app.core.ws_server import ClientEnvelope
 
 
 class _MockGraphEmbedder:

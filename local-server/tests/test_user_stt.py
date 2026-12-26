@@ -14,9 +14,9 @@ from websockets.http11 import Response
 
 from _runner import patch_env, run_file
 
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
-from app.gemini_stt import (
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
+from app.stt.gemini_stt import (
     BATCH_BYTES,
     SILENCE_PAD_BYTES,
     GeminiLiveSttProxy,
@@ -25,7 +25,7 @@ from app.gemini_stt import (
     build_gemini_live_setup,
 )
 from app.main import FluencieerLocalServer
-from app.user_stt import (
+from app.stt.user_stt import (
     DeepgramLiveSttProxy,
     WhisperUserSttProxy,
     build_deepgram_ws_url,
@@ -105,13 +105,19 @@ class FakeDeepgramWs:
 
 
 async def test_deepgram_user_stt_url_streaming_and_factory() -> None:
-    url = build_deepgram_ws_url(model="nova-3", vocabulary=["Fluencieer", "Google Meet", "Fluencieer"])
+    url = build_deepgram_ws_url(
+        model="nova-3",
+        vocabulary=["Fluencieer", "Google Meet", "Fluencieer", "MB", "GB", "UI", "ms", "PR", "PgBouncer"],
+    )
     assert "model=nova-3" in url
     assert "punctuate=true" in url
     assert "smart_format=true" in url
     assert "keyterm=Fluencieer" in url
     assert "keyterm=Google+Meet" in url
+    assert "keyterm=PgBouncer" in url
     assert url.count("keyterm=Fluencieer") == 1
+    for noisy in ("MB", "GB", "UI", "ms", "PR"):
+        assert f"keyterm={noisy}" not in url
 
     fake_ws = FakeDeepgramWs()
     events: list[SttTranscriptEvent] = []
@@ -148,11 +154,11 @@ async def test_deepgram_user_stt_url_streaming_and_factory() -> None:
     finally:
         await proxy.stop()
 
-    with patch_env(FLUENCIEER_USER_STT="deepgram"):
+    with patch_env("FLUENCIEER_USER_STT", "deepgram"):
         assert isinstance(create_user_stt(diag), DeepgramLiveSttProxy)
-    with patch_env(FLUENCIEER_USER_STT="whisper"):
+    with patch_env("FLUENCIEER_USER_STT", "whisper"):
         assert isinstance(create_user_stt(diag), WhisperUserSttProxy)
-    with patch_env(FLUENCIEER_USER_STT="gemini"):
+    with patch_env("FLUENCIEER_USER_STT", "gemini"):
         assert isinstance(create_user_stt(diag), GeminiLiveSttProxy)
 
 
@@ -187,7 +193,10 @@ async def test_gemini_dual_socket_rotation_and_vocab_swap() -> None:
         assert await proxy.start(vocabulary=["PgBouncer", "UI-104"]) is True
         frame = b"\x01\x02" * (BATCH_BYTES // 2)
         await proxy.send_pcm_chunk(frame)
-        await asyncio.sleep(0.09)
+        for _ in range(30):
+            if proxy.rotations_count >= 1 and len(created) >= 2:
+                break
+            await asyncio.sleep(0.02)
         await proxy.send_pcm_chunk(frame)
 
         assert len(created) >= 2

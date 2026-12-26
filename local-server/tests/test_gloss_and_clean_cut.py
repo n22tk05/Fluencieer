@@ -7,7 +7,7 @@ from pathlib import Path
 
 from _runner import run_file
 
-from app.clean_cut import (
+from app.llm.clean_cut import (
     clean_complete_sentence,
     clean_cut_branch,
     contains_cjk,
@@ -16,7 +16,7 @@ from app.clean_cut import (
     is_speakable,
     needs_explicit_negation,
 )
-from app.gloss_trie import GlossTrie
+from app.llm.gloss_trie import GlossTrie
 
 
 def test_gloss_trie_collocations_stemmer_overlay_and_speed() -> None:

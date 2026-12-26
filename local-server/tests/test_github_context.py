@@ -10,10 +10,10 @@ import httpx
 
 from _runner import SkipTest, live_test, patch_attr, patch_env, run_file
 
-import app.github_context as github_context_mod
-from app.config import ServerConfig
-from app.diagnostics import DiagnosticsBuffer
-from app.github_context import (
+import app.knowledge.github_context as github_context_mod
+from app.core.config import ServerConfig
+from app.core.diagnostics import DiagnosticsBuffer
+from app.knowledge.github_context import (
     GitHubContextFetcher,
     clean_github_markdown,
     merge_github_notes,
@@ -287,7 +287,7 @@ async def test_fetch_live_private_repo_issue(urls: list[str] | None = None) -> N
     and put `GITHUB_TOKEN=github_pat_...` in `local-server/.env` or shell env.
     """
     ServerConfig.from_env()  # Auto-loads local-server/.env (including GITHUB_TOKEN)
-    from app.github_context import resolve_github_token
+    from app.knowledge.github_context import resolve_github_token
 
     tok = resolve_github_token()
     tok_hint = f"LOADED (prefix={tok[:11]}..., len={len(tok)})" if tok else "MISSING (no GITHUB_TOKEN / keyring)"
@@ -549,7 +549,7 @@ async def test_fetch_repo_overview_combines_issues_and_commits() -> None:
 async def test_live_fluencieer_issues_context_hints(urls: list[str] | None = None) -> None:
     """Fetch full live GitHub issues/PR (with all timestamps, metadata, comments, sub-issues),
     print everything clearly, and test temporal + semantic context hints."""
-    from app.context_manager import ContextManager
+    from app.memory.context_manager import ContextManager
 
     ServerConfig.from_env()
     cli_urls: list[str] = list(urls or [])
