@@ -53,8 +53,12 @@ export interface SidePanelState {
   scriptPrefix: string;
   lockedText: string;
   lockedBranchId: number | null;
+  lockedConsumedWords: number;
   branchMode: string;
   branches: BranchOption[];
+  nextBranchMode: string;
+  nextBranches: BranchOption[];
+  nextRequestId: string | null;
   branchesVisible: boolean;
   branchesDimmed: boolean;
   proactiveReady: boolean;
@@ -89,8 +93,12 @@ export function createInitialState(): SidePanelState {
     scriptPrefix: "",
     lockedText: "",
     lockedBranchId: null,
+    lockedConsumedWords: 0,
     branchMode: "",
     branches: [],
+    nextBranchMode: "",
+    nextBranches: [],
+    nextRequestId: null,
     branchesVisible: false,
     branchesDimmed: false,
     proactiveReady: false,

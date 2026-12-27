@@ -501,11 +501,11 @@ body {
 }
 
 .script-box {
-  font-size: 14px;
-  font-weight: 700;
-  line-height: 1.45;
-  color: var(--text-main);
-  max-height: 4.35em; /* 3 trailing lines, auto-scrolled to bottom so newest words stay visible */
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.42;
+  color: var(--text-sub);
+  height: 2.84em; /* Fixed 2-line box so STT updates never shift the branch rail vertically */
   overflow-y: auto;
   scrollbar-width: none;
 }
@@ -573,6 +573,11 @@ body {
 .branch-row[data-locked="true"] {
   border-color: var(--accent);
   background: var(--accent-soft);
+}
+
+.branch-row[data-dimmed="true"] {
+  opacity: 0.34;
+  transition: opacity 140ms ease;
 }
 
 .branch-row[data-ending="true"] {
@@ -655,11 +660,96 @@ body {
   color: var(--text-main);
 }
 
+.branch-spoken {
+  opacity: 0.38;
+  font-weight: 500;
+  transition: opacity 120ms ease;
+}
+
+.branch-remaining {
+  color: var(--text-main);
+  font-weight: 700;
+}
+
 .branch-gloss {
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.38;
   color: var(--text-sub);
+}
+
+.branch-sub {
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.38;
+  color: var(--text-sub);
+}
+
+/* Look-ahead 3-branch preview while reading a locked branch */
+.next-preview-box {
+  margin-top: 2px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px dashed rgba(37, 99, 235, 0.35);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.next-preview-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.next-preview-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--accent);
+}
+
+.next-preview-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.next-preview-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.next-branch-row {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  cursor: pointer;
+}
+
+.next-branch-row:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.keycap-next {
+  background: var(--bg-panel);
+  color: var(--text-sub);
+  border: 1px solid var(--border-strong);
+}
+
+.next-branch-en {
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 .footer-hint {

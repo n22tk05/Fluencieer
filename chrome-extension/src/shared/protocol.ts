@@ -15,6 +15,7 @@ export interface BranchOption {
   id: number;
   en: string;
   gloss: string;
+  sub_vi?: string;
   speakable: boolean;
   speak_reason: string;
   is_ending?: boolean;
@@ -209,6 +210,14 @@ export type WsServerMsg =
       payload: { request_id: string; branch_id: number; en: string };
     }
   | {
+      type: "branch.translations";
+      payload: {
+        request_id: string;
+        chained?: boolean;
+        translations: Record<string, string>;
+      };
+    }
+  | {
       type: "branch.result";
       seq?: number;
       payload: {
@@ -274,6 +283,7 @@ export type WsServerMsg =
         is_final: boolean;
         is_first_interim: boolean;
         echo_consumed: boolean;
+        consumed_words?: number;
         turn_reopened?: boolean;
       };
     }
@@ -285,6 +295,7 @@ export type WsServerMsg =
         text: string;
         prefix?: string;
         display_script?: string;
+        consumed_words?: number;
         next_request_id?: string | null;
         turn_complete?: boolean;
       };

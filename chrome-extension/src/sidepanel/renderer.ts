@@ -14,7 +14,15 @@ interface BranchRowEls {
   en: HTMLSpanElement;
   tagBadge: HTMLSpanElement;
   endBadge: HTMLSpanElement;
+  subVi: HTMLSpanElement;
   gloss: HTMLSpanElement;
+}
+
+interface NextBranchRowEls {
+  row: HTMLButtonElement;
+  en: HTMLSpanElement;
+  tagBadge: HTMLSpanElement;
+  subVi: HTMLSpanElement;
 }
 
 function mustGet<T extends HTMLElement>(id: string): T {
@@ -62,6 +70,7 @@ export class SidePanelRenderer {
   private readonly lockedCueBox = mustGet<HTMLDivElement>("locked-cue-box");
   private readonly scriptLocked = mustGet<HTMLSpanElement>("script-locked");
   private readonly branchRail = mustGet<HTMLDivElement>("branch-rail");
+  private readonly nextPreviewBox = mustGet<HTMLDivElement>("next-preview-box");
   private readonly branchFooterHint = mustGet<HTMLDivElement>("branch-footer-hint");
 
   private readonly branchRows: readonly [BranchRowEls, BranchRowEls, BranchRowEls] = [
@@ -70,6 +79,7 @@ export class SidePanelRenderer {
       en: mustGet<HTMLSpanElement>("branch-en-1"),
       tagBadge: mustGet<HTMLSpanElement>("branch-tag-1"),
       endBadge: mustGet<HTMLSpanElement>("branch-end-1"),
+      subVi: mustGet<HTMLSpanElement>("branch-sub-1"),
       gloss: mustGet<HTMLSpanElement>("branch-gloss-1"),
     },
     {
@@ -77,6 +87,7 @@ export class SidePanelRenderer {
       en: mustGet<HTMLSpanElement>("branch-en-2"),
       tagBadge: mustGet<HTMLSpanElement>("branch-tag-2"),
       endBadge: mustGet<HTMLSpanElement>("branch-end-2"),
+      subVi: mustGet<HTMLSpanElement>("branch-sub-2"),
       gloss: mustGet<HTMLSpanElement>("branch-gloss-2"),
     },
     {
@@ -84,7 +95,33 @@ export class SidePanelRenderer {
       en: mustGet<HTMLSpanElement>("branch-en-3"),
       tagBadge: mustGet<HTMLSpanElement>("branch-tag-3"),
       endBadge: mustGet<HTMLSpanElement>("branch-end-3"),
+      subVi: mustGet<HTMLSpanElement>("branch-sub-3"),
       gloss: mustGet<HTMLSpanElement>("branch-gloss-3"),
+    },
+  ];
+
+  private readonly nextBranchRows: readonly [
+    NextBranchRowEls,
+    NextBranchRowEls,
+    NextBranchRowEls,
+  ] = [
+    {
+      row: mustGet<HTMLButtonElement>("next-branch-row-1"),
+      en: mustGet<HTMLSpanElement>("next-branch-en-1"),
+      tagBadge: mustGet<HTMLSpanElement>("next-branch-tag-1"),
+      subVi: mustGet<HTMLSpanElement>("next-branch-sub-1"),
+    },
+    {
+      row: mustGet<HTMLButtonElement>("next-branch-row-2"),
+      en: mustGet<HTMLSpanElement>("next-branch-en-2"),
+      tagBadge: mustGet<HTMLSpanElement>("next-branch-tag-2"),
+      subVi: mustGet<HTMLSpanElement>("next-branch-sub-2"),
+    },
+    {
+      row: mustGet<HTMLButtonElement>("next-branch-row-3"),
+      en: mustGet<HTMLSpanElement>("next-branch-en-3"),
+      tagBadge: mustGet<HTMLSpanElement>("next-branch-tag-3"),
+      subVi: mustGet<HTMLSpanElement>("next-branch-sub-3"),
     },
   ];
 
@@ -152,18 +189,24 @@ export class SidePanelRenderer {
       return;
     }
 
-    // Live spoken script on top (always follows user voice) + dedicated locked cue strip underneath
+    // Live spoken script on top (fixed 2-line height prevents vertical jump)
     const displayPrefix = state.scriptPrefix.trim();
     const displayLocked = state.lockedText.trim();
     const hasPrefix = displayPrefix.length > 0;
-    const hasLocked = displayLocked.length > 0;
+    const lockedInRail =
+      state.livePhase === "branch_locked" &&
+      state.lockedBranchId !== null &&
+      state.branches.some((b) => b.id === state.lockedBranchId);
+    // Zero-Jump rule: never pop #locked-cue-box above #branch-rail when the locked row is already
+    // visible in the rail (showing a new bar above it shifts the sentence the user is reading!).
+    const showFallbackLockedBox = displayLocked.length > 0 && !lockedInRail;
     this.scriptPrefix.textContent = hasPrefix
       ? displayPrefix
       : state.proactiveReady
         ? "Gợi ý mở lời cho câu hỏi trên:"
         : "Đang nghe giọng nói...";
-    this.lockedCueBox.classList.toggle("hidden", !hasLocked);
-    if (hasLocked) {
+    this.lockedCueBox.classList.toggle("hidden", !showFallbackLockedBox);
+    if (showFallbackLockedBox) {
       this.scriptLocked.textContent = displayLocked;
     }
     const scriptBox = this.scriptPrefix.parentElement;
@@ -184,14 +227,13 @@ export class SidePanelRenderer {
         continue;
       }
 
-      // In branch_locked state, hide unselected rows and emphasize locked row
-      if (state.livePhase === "branch_locked" && state.lockedBranchId !== branch.id) {
-        rowEls.row.classList.add("hidden");
-        continue;
-      }
+      // In branch_locked state, keep unselected rows visible but dimmed while emphasizing the locked row
+      const isUnselectedLocked =
+        state.livePhase === "branch_locked" && state.lockedBranchId !== branch.id;
 
       rowEls.row.classList.remove("hidden");
       rowEls.row.dataset["locked"] = String(state.lockedBranchId === branch.id);
+      rowEls.row.dataset["dimmed"] = String(isUnselectedLocked);
       const isEnding = Boolean(branch.is_ending);
       rowEls.row.dataset["ending"] = String(isEnding);
       const intentTag = (branch.intent_label ?? "").trim();
@@ -199,10 +241,44 @@ export class SidePanelRenderer {
       rowEls.tagBadge.textContent = intentTag;
       rowEls.tagBadge.title = (branch.source_snippet ?? "").trim();
       rowEls.endBadge.classList.toggle("hidden", !isEnding);
-      rowEls.en.textContent = branch.en;
-      const hasGloss = branch.gloss.trim().length > 0;
+      const isThisLocked = state.livePhase === "branch_locked" && state.lockedBranchId === branch.id;
+      this.renderBranchTextWithProgress(
+        rowEls.en,
+        branch.en,
+        isThisLocked ? state.lockedConsumedWords : 0
+      );
+      const subViText = state.showViTranslation ? (branch.sub_vi ?? "").trim() : "";
+      rowEls.subVi.classList.toggle("hidden", subViText.length === 0);
+      rowEls.subVi.textContent = subViText;
+      const hasGloss = subViText.length === 0 && branch.gloss.trim().length > 0;
       rowEls.gloss.classList.toggle("hidden", !hasGloss);
       rowEls.gloss.textContent = hasGloss ? branch.gloss : "";
+    }
+
+    // Look-ahead preview panel: appears below the locked branch so user can glance at the next 3 options
+    const showNextPreview =
+      state.livePhase === "branch_locked" && state.nextBranches.length > 0;
+    this.nextPreviewBox.classList.toggle("hidden", !showNextPreview);
+    if (showNextPreview) {
+      for (let i = 0; i < 3; i++) {
+        const nextEls = this.nextBranchRows[i];
+        if (!nextEls) continue;
+        const nb = state.nextBranches[i];
+        if (!nb) {
+          nextEls.row.classList.add("hidden");
+          continue;
+        }
+        nextEls.row.classList.remove("hidden");
+        nextEls.en.textContent = nb.en;
+        const tag = (nb.intent_label ?? "").trim();
+        nextEls.tagBadge.classList.toggle("hidden", tag.length === 0);
+        nextEls.tagBadge.textContent = tag;
+        const nbSub = state.showViTranslation
+          ? (nb.sub_vi ?? "").trim() || nb.gloss.trim()
+          : "";
+        nextEls.subVi.classList.toggle("hidden", nbSub.length === 0);
+        nextEls.subVi.textContent = nbSub;
+      }
     }
 
     // Calm Turn-Complete badge or Fact-Locked hint
@@ -221,6 +297,36 @@ export class SidePanelRenderer {
       this.branchFooterHint.dataset["kind"] = "fact";
       this.branchFooterHint.textContent = `${state.branches.length} đáp án xác thực từ ngữ cảnh`;
     }
+  }
+
+  private renderBranchTextWithProgress(
+    el: HTMLSpanElement,
+    fullText: string,
+    consumedWords: number
+  ): void {
+    const trimmed = fullText.trim();
+    if (consumedWords <= 0 || !trimmed) {
+      el.textContent = trimmed;
+      return;
+    }
+    const words = trimmed.split(/\s+/);
+    const splitAt = Math.min(words.length, consumedWords);
+    const spokenPart = words.slice(0, splitAt).join(" ");
+    const remainingPart = words.slice(splitAt).join(" ");
+
+    const spokenSpan = document.createElement("span");
+    spokenSpan.className = "branch-spoken";
+    spokenSpan.textContent = remainingPart ? `${spokenPart} ` : spokenPart;
+
+    if (!remainingPart) {
+      el.replaceChildren(spokenSpan);
+      return;
+    }
+
+    const remSpan = document.createElement("span");
+    remSpan.className = "branch-remaining";
+    remSpan.textContent = remainingPart;
+    el.replaceChildren(spokenSpan, remSpan);
   }
 
   private renderConversationHistory(entries: SidePanelState["conversationHistory"]): void {
