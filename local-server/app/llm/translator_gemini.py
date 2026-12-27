@@ -368,6 +368,133 @@ class GeminiFlashTranslator:
                 )
             return None
 
+    async def translate_branches(
+        self,
+        branches: list[tuple[int, str]],
+        *,
+        turn_id: int | None = None,
+    ) -> dict[int, str]:
+        """Translate 1-3 short English teleprompter branches into concise Vietnamese subtitles
+        in ONE batched Gemini Flash-Lite request (0ms added to English branch delivery)."""
+        if not self._enabled or not branches:
+            return {}
+        if time.monotonic() < self._backoff_until:
+            return {}
+
+        results: dict[int, str] = {}
+        missing: list[tuple[int, str]] = []
+        for bid, raw_en in branches:
+            cleaned = re.sub(r"\s+", " ", (raw_en or "")).strip()
+            if not cleaned:
+                continue
+            cached_vi = self._cache.get(cleaned.lower())
+            if cached_vi is not None:
+                self._cache.move_to_end(cleaned.lower())
+                results[bid] = cached_vi
+            else:
+                missing.append((bid, cleaned))
+
+        if not missing:
+            return results
+
+        api_key = self._api_key_provider()
+        if not api_key:
+            return results
+
+        t0 = time.perf_counter()
+        url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
+        call_id = f"btrans-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+        vocab_hint = (
+            f" Keep these product/technical terms in English: {', '.join(self._vocabulary[:25])}."
+            if self._vocabulary
+            else ""
+        )
+        system_prompt = (
+            "Translate each numbered English teleprompter cue into 1 very short, natural Vietnamese subtitle "
+            "(for quick glancing while speaking). Output ONLY lines in exact format `1: <Vietnamese>`."
+            f"{vocab_hint} No explanations, no markdown."
+        )
+        user_lines = "\n".join(f"{bid}: {text}" for bid, text in missing)
+        full_prompt_text = f"[SYSTEM]\n{system_prompt}\n\n[USER]\n{user_lines}"
+        body: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_lines}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 180,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+        try:
+            resp = await self._client.post(
+                url,
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                },
+                json=body,
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            if resp.status_code == 429:
+                self._backoff_until = time.monotonic() + RATE_LIMIT_BACKOFF_SEC
+                return results
+            resp.raise_for_status()
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            usage_metadata = (
+                data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+            )
+            finish_reason = (
+                candidates[0].get("finishReason")
+                if candidates and isinstance(candidates[0], dict)
+                else None
+            )
+            parts = (((candidates[0].get("content") or {}).get("parts")) or []) if candidates else []
+            raw_vi = "".join(str(p.get("text") or "") for p in parts)
+
+            missing_by_id = {bid: text for bid, text in missing}
+            for line in raw_vi.splitlines():
+                m = re.match(r"^\s*(\d+)\s*[:.)-]\s*(.+)$", line)
+                if not m:
+                    continue
+                bid = int(m.group(1))
+                if bid not in missing_by_id:
+                    continue
+                vi = _clean_translation(m.group(2))
+                if not vi:
+                    continue
+                results[bid] = vi
+                ck = missing_by_id[bid].lower()
+                self._cache[ck] = vi
+                if len(self._cache) > CACHE_MAX_ITEMS:
+                    self._cache.popitem(last=False)
+
+            if self._event_bus is not None:
+                self._event_bus.emit(
+                    "gemini.call",
+                    {
+                        "call_id": call_id,
+                        "purpose": "branch_translate",
+                        "model": self._model,
+                        "url": url,
+                        "latency_ms": latency_ms,
+                        "http_status": resp.status_code,
+                        "finish_reason": finish_reason,
+                        "usage_metadata": usage_metadata,
+                        "rate_limited_backoff_s": 0.0,
+                        "error": None if results else "empty_branch_translation",
+                        "request_prompt": full_prompt_text,
+                        "raw_response_text": raw_vi,
+                    },
+                    turn_id=turn_id,
+                )
+            return results
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_event("STREAM/TRANS", "branch subtitle translation skipped", err=type(exc).__name__)
+            return results
+
     async def _run_translate(
         self, text_en: str, expected_epoch: int, *, turn_id: int | None = None
     ) -> None:

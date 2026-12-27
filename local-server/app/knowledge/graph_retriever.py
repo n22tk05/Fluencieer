@@ -1,21 +1,20 @@
-"""Step 3 GraphRAG 1-Hop Retrieval & Fact-Level Coverage Tracker (`0 MB VRAM`, `FR-15`).
+"""Step 3 GraphRAG 1-Hop Retrieval, Phase-2 Live Delta Merge & Fact-Level Coverage Tracker (`0 MB VRAM`, `FR-15`).
 
-Pre-embeds all `GraphNode` and `FactItem` texts ONCE pre-meeting via CPU ONNX
+Pre-embeds all `GraphNode` and `FactItem` texts pre-meeting via CPU ONNX
 (`LocalSemanticEmbedder`, gracefully degrading to BM25-only offline). During a live meeting:
-- Selects a `seed_node` using hybrid `0.70 * cosine + 0.30 * norm_bm25` with sticky-topic
-  inertia on short transitions (`< 2` content words).
-- Promotes the highest-scoring 1-hop neighbor with `unsaid_facts()` when the chosen seed is
-  already exhausted.
-- Scores 1-hop neighbors with `0.55 * relevance + 0.20 * (edge_priority * weight) + 0.25 * novelty`
-  subject to a hard `RELEVANCE_FLOOR = 0.32`.
-- Filters out already-covered facts (`covered == True`) for previously mentioned nodes and
-  serializes a single compact spoken-friendly subgraph (`<= max_tokens`) shared across all 3
-  GPU slots for >95% KV-cache reuse.
-- Marks facts covered in `< 2ms` via lexical containment (`>= 3` content tokens & `>= 0.55`
-  coverage) OR single-query cosine (`>= 0.72`), incrementing `GraphNode.mention_count` ONLY
-  at `TURN_END`.
-- Zero-fills all numpy embedding arrays (`arr.fill(0.0)`) and wipes the underlying
-  `KnowledgeGraph` on `wipe()` (`FR-15`).
+- Selects a `seed_node` using hybrid `0.70 * cosine + 0.30 * norm_bm25` plus Phase-2 live
+  `change` weighting (`gap` highest priority, `override` boosts new & demotes superseded old,
+  `final` low active weight & exposed as settled ledger), with sticky-topic inertia on short
+  transitions (`< 2` content words).
+- Computes per-slot grounded anchor candidates (`slot_anchors`) and a Pure Silence Gate signal
+  (`out_of_doc`, `confidence`, `max_cosine`, `used_topic_inertia`).
+- Serializes a plain, natural compact subgraph (`<= 150` tokens default, zero robotic
+  `Related (feature) —` labels) shared across all 3 GPU slots.
+- Supports atomic Phase-2 live graph mutation strictly at `TURN_END` via `queue_pending_delta()`
+  + `apply_pending_delta()`, enforcing bilateral confirmation before `change:gap -> change:final`.
+- Marks facts covered in `< 2ms` via lexical containment or single-query cosine, bumping
+  `GraphNode.mention_count` ONLY at `TURN_END`.
+- Zero-fills all numpy embedding arrays (`arr.fill(0.0)`) and wipes `KnowledgeGraph` on `wipe()` (`FR-15`).
 """
 
 from __future__ import annotations
@@ -24,25 +23,42 @@ import math
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
-from app.knowledge.knowledge_graph import FactItem, GraphEdge, GraphNode, KnowledgeGraph
+from app.knowledge.knowledge_graph import (
+    FactItem,
+    GraphEdge,
+    GraphNode,
+    KnowledgeGraph,
+    normalize_change_tag,
+    normalize_edge_rel,
+    normalize_node_type,
+    normalize_origin,
+)
 from app.knowledge.semantic_embedder import EmbedderProtocol, LocalSemanticEmbedder
 from app.stt.turn_classifier import strip_fillers
 
 SemanticEmbedder = EmbedderProtocol
 
 EDGE_PRIORITY: dict[str, float] = {
-    "has_feature": 1.00,
-    "implements": 0.95,
-    "fixes": 0.90,
-    "blocks": 0.85,
+    "solves": 1.00,
+    "proves": 0.95,
+    "justified_by": 0.92,
+    "trade_off": 0.90,
+    "uses": 0.85,
+    "alternative_to": 0.80,
+    "next_step": 0.78,
+    # Back-compat fallbacks for legacy edge labels
+    "has_feature": 0.85,
+    "implements": 0.85,
+    "fixes": 1.00,
+    "blocks": 0.90,
     "part_of": 0.75,
-    "related_to": 0.60,
-    "modified_by": 0.45,
+    "related_to": 0.65,
+    "modified_by": 0.50,
 }
 
 RELEVANCE_FLOOR: float = 0.32
@@ -51,23 +67,32 @@ FACT_LEXICAL_MIN_OVERLAP: int = 3
 FACT_LEXICAL_CONTAINMENT: float = 0.55
 MIN_MARK_COVERED_WORDS: int = 4
 
-_NODE_TYPE_STARTER_RANK: dict[str, int] = {
-    "project": 0,
-    "feature": 1,
-    "issue": 2,
-    "concept": 3,
-    "metric": 4,
-    "commit": 5,
-}
+# Pure Silence Gate calibration thresholds (per locked brainstorm-intent.md contract)
+SILENCE_COSINE_THRESHOLD: float = 0.34
+SILENCE_BM25_RAW_THRESHOLD: float = 1.20
+SILENCE_BM25_ONLY_THRESHOLD: float = 0.85
+DEFAULT_SUBGRAPH_MAX_TOKENS: int = 150
 
-_REL_SPOKEN_LABEL: dict[str, str] = {
-    "has_feature": "feature",
-    "implements": "implementation",
-    "fixes": "fix",
-    "blocks": "blocker",
-    "part_of": "part of",
-    "related_to": "related",
-    "modified_by": "recent change",
+# Phase-2 live `change` multiplicative weighting (gap highest, override boosts new & demotes old, final low)
+CHANGE_GAP_WEIGHT: float = 1.60
+CHANGE_OVERRIDE_NEW_WEIGHT: float = 1.35
+CHANGE_OVERRIDE_OLD_WEIGHT: float = 0.25
+CHANGE_FINAL_WEIGHT: float = 0.30
+
+_NODE_TYPE_STARTER_RANK: dict[str, int] = {
+    "subject": 0,
+    "problem": 1,
+    "mechanism": 2,
+    "evidence": 3,
+    "boundary": 4,
+    "action": 5,
+    # Legacy fallbacks
+    "project": 0,
+    "issue": 1,
+    "feature": 2,
+    "concept": 0,
+    "metric": 3,
+    "commit": 5,
 }
 
 _TERM_RE = re.compile(r"[a-z0-9][a-z0-9\-_/.']{1,30}")
@@ -155,7 +180,6 @@ def _truncate_to_tokens(text: str, max_tokens: int) -> str:
         if _est_tokens(candidate) <= max_tokens:
             kept.append(line)
             continue
-        # Trim the overflowing line word-by-word while preserving existing newlines
         words = line.split()
         partial: list[str] = []
         for word in words:
@@ -170,6 +194,24 @@ def _truncate_to_tokens(text: str, max_tokens: int) -> str:
     return "\n".join(kept)
 
 
+def _node_change_multiplier(node: GraphNode) -> float:
+    """Phase-2 live change multiplier: gap=1.60x, override=1.35x, superseded=0.25x, final=0.30x."""
+    if node.has_active_gap():
+        return CHANGE_GAP_WEIGHT
+    has_override = node.change == "override" or any(
+        f.change == "override" and not f.superseded for f in node.facts
+    )
+    if has_override:
+        return CHANGE_OVERRIDE_NEW_WEIGHT
+    if node.facts and all(f.superseded for f in node.facts):
+        return CHANGE_OVERRIDE_OLD_WEIGHT
+    if node.change == "final" or (
+        node.facts and all(f.change == "final" or f.superseded for f in node.facts)
+    ):
+        return CHANGE_FINAL_WEIGHT
+    return 1.0
+
+
 @dataclass(frozen=True, slots=True)
 class RetrievedSubgraph:
     """Compact 1-hop GraphRAG subgraph shared across all 3 GPU slots inside `shared_head`."""
@@ -182,10 +224,22 @@ class RetrievedSubgraph:
     neighbor_hints: list[str]
     active_terms: list[str]
     source_labels: list[str]
+    seed_node_type: str = "subject"
+    slot_anchors: list[str] = field(default_factory=list)
+    max_cosine: float = 0.0
+    max_relevance: float = 0.0
+    top_bm25: float = 0.0
+    embed_backend: str = "bm25_only"
+    used_topic_inertia: bool = False
+    out_of_doc: bool = False
+    confidence: float = 0.0
+    has_active_gap: bool = False
+    has_settled_final: bool = False
+    active_gap_pairs: list[dict[str, str]] = field(default_factory=list)
 
 
 class GraphRetriever:
-    """In-memory Hybrid Semantic (CPU ONNX) + BM25 1-hop GraphRAG retriever (`0 MB VRAM`)."""
+    """In-memory Hybrid Semantic (CPU ONNX) + BM25 1-hop GraphRAG retriever with Phase-2 live delta queue."""
 
     def __init__(
         self,
@@ -205,9 +259,12 @@ class GraphRetriever:
         self._node_embeddings: np.ndarray | None = None
         self._fact_embeddings: np.ndarray | None = None
         self._fact_refs: list[tuple[int, int, FactItem]] = []
+        self._fact_by_id: dict[str, tuple[GraphNode, FactItem]] = {}
         self._fact_content_tokens: list[set[str]] = []
         self._node_title_tokens: list[set[str]] = []
         self._turn_matched_nodes: set[int] = set()
+        self._last_covered_fact_id: str = ""
+        self._pending_deltas: list[dict[str, Any]] = []
         self.last_embed_ms: float = 0.0
         self.last_embed_backend: str = "bm25_only"
         self.last_retrieval_trace: dict[str, Any] | None = None
@@ -227,6 +284,49 @@ class GraphRetriever:
     def has_graph(self) -> bool:
         return self._graph is not None and len(self._nodes) > 0
 
+    @property
+    def has_pending_delta(self) -> bool:
+        return bool(self._pending_deltas)
+
+    @property
+    def pending_delta_count(self) -> int:
+        return len(self._pending_deltas)
+
+    @property
+    def last_covered_fact_id(self) -> str:
+        return self._last_covered_fact_id
+
+    def has_active_gap(self) -> bool:
+        return self._graph.has_active_gap() if self._graph is not None else False
+
+    def has_settled_final(self) -> bool:
+        return self._graph.has_settled_final() if self._graph is not None else False
+
+    def get_settled_finals(self) -> list[dict[str, str]]:
+        """Expose settled `change:final` ledger entries for Tier-1 Digest & Stage 4 Close."""
+        return self._graph.settled_finals() if self._graph is not None else []
+
+    def get_settled_ledger(self, max_tokens: int = 80) -> str:
+        """Render a compact natural bullet block of settled `change:final` agreements for Tier 1."""
+        finals = self.get_settled_finals()
+        if not finals:
+            return ""
+        lines: list[str] = []
+        for entry in finals:
+            txt = _clean_spoken_line(entry.get("text") or entry.get("live_value") or "")
+            title = _clean_spoken_line(entry.get("title") or "")
+            if not txt:
+                continue
+            line = f"- {title}: {txt}" if title and title.lower() not in txt.lower() else f"- {txt}"
+            lines.append(line)
+        return _truncate_to_tokens("\n".join(lines), max_tokens)
+
+    def get_graph_summary_for_delta(self, max_chars: int = 1600) -> str:
+        """Compact graph directory for `RunningDigestBuilder` Phase-2 delta extraction."""
+        if self._graph is None:
+            return ""
+        return self._graph.compact_summary_for_delta(max_chars=max_chars)
+
     def _clear_index_only(self) -> None:
         if self._node_embeddings is not None:
             self._node_embeddings.fill(0.0)
@@ -241,22 +341,15 @@ class GraphRetriever:
         self._df.clear()
         self._avg_len = 1.0
         self._fact_refs.clear()
+        self._fact_by_id.clear()
         self._fact_content_tokens.clear()
         self._node_title_tokens.clear()
         self._turn_matched_nodes.clear()
 
-    def ingest(self, graph: KnowledgeGraph) -> int:
-        """Index and pre-embed all nodes and facts from `graph` ONCE pre-meeting.
-
-        Wipes any previously loaded graph before indexing the new one.
-        Returns the number of indexed nodes.
-        """
-        prev_graph = self._graph
+    def _rebuild_index(self) -> int:
+        """Rebuild BM25 & CPU ONNX embedding indices in-place over `self._graph` (preserving coverage)."""
         self._clear_index_only()
-        if prev_graph is not None and prev_graph is not graph:
-            prev_graph.wipe()
-
-        self._graph = graph
+        graph = self._graph
         if graph is None or not graph.nodes:
             return 0
 
@@ -268,13 +361,16 @@ class GraphRetriever:
             self._node_idx_by_id[node.id] = node_idx
             title = node.title
             summary = node.summary
-            fact_texts = [f.text for f in node.facts if f.text.strip()]
+            active_fact_texts = [
+                f.format_natural() for f in node.facts if f.text.strip() and not f.superseded
+            ]
 
-            # Build BM25 term frequencies (weight title + source_ref + terms 2x)
             tf: Counter[str] = Counter()
-            for tok in _extract_bm25_terms(f"{summary} {' '.join(fact_texts)}"):
+            for tok in _extract_bm25_terms(f"{summary} {' '.join(active_fact_texts)}"):
                 tf[tok] += 1
-            for tok in _extract_bm25_terms(f"{title} {node.source_ref} {' '.join(node.terms)}"):
+            for tok in _extract_bm25_terms(
+                f"{title} {node.source_ref} {node.doc_value} {node.live_value} {' '.join(node.terms)}"
+            ):
                 tf[tok] += 2
             self._node_tfs.append(tf)
             self._node_lens.append(max(1, sum(tf.values())))
@@ -283,12 +379,14 @@ class GraphRetriever:
 
             self._node_title_tokens.append(_content_tokens(f"{title} {summary}"))
 
-            embed_blob = ". ".join(p for p in [title, summary, *fact_texts] if p and p.strip())
+            embed_blob = ". ".join(p for p in [title, summary, *active_fact_texts] if p and p.strip())
             node_embed_texts.append(embed_blob or node.id)
 
             for fact_local_idx, fact in enumerate(node.facts):
-                ft = fact.text.strip()
-                if not ft:
+                if fact.id:
+                    self._fact_by_id[fact.id] = (node, fact)
+                ft = fact.format_natural().strip()
+                if not ft or fact.superseded:
                     continue
                 self._fact_refs.append((node_idx, fact_local_idx, fact))
                 self._fact_content_tokens.append(_content_tokens(ft))
@@ -297,7 +395,6 @@ class GraphRetriever:
         if self._node_lens:
             self._avg_len = max(1.0, sum(self._node_lens) / float(len(self._node_lens)))
 
-        # Pre-embed nodes & facts ONCE pre-meeting (0 MB VRAM CPU ONNX; BM25 fallback offline)
         t_embed = time.perf_counter()
         if node_embed_texts:
             node_mat = self._embedder.embed_texts(node_embed_texts)
@@ -314,6 +411,379 @@ class GraphRetriever:
             "onnx_bge_small" if self._node_embeddings is not None else "bm25_only"
         )
         return len(self._nodes)
+
+    def ingest(self, graph: KnowledgeGraph) -> int:
+        """Index and pre-embed all nodes and facts from `graph` ONCE pre-meeting."""
+        prev_graph = self._graph
+        self._pending_deltas.clear()
+        self._last_covered_fact_id = ""
+        self._clear_index_only()
+        if prev_graph is not None and prev_graph is not graph:
+            prev_graph.wipe()
+
+        self._graph = graph
+        return self._rebuild_index()
+
+    def queue_pending_delta(
+        self,
+        delta: dict[str, Any] | None,
+        *,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Queue a Phase-2 live graph delta to be merged atomically ONLY at `TURN_END`."""
+        if not isinstance(delta, dict):
+            return False
+        ops = delta.get("operations")
+        if not isinstance(ops, list) or not ops:
+            return False
+        entry = dict(delta)
+        if expected_epoch is not None:
+            entry["session_epoch"] = expected_epoch
+        self._pending_deltas.append(entry)
+        return True
+
+    def apply_pending_delta(
+        self,
+        *,
+        turn_id: int | None = None,
+        current_epoch: int | None = None,
+        applied_at_turn_end: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically merge all queued `pending_graph_delta` batches into the live graph (call ONLY at `TURN_END`).
+
+        Enforces bilateral confirmation or `user_commitment` before transitioning `change:gap -> change:final`.
+        Re-indexes CPU BM25/ONNX embeddings (`0 MB VRAM`) and emits `graph.delta_applied` +
+        `change.transition` events via `event_bus` when attached.
+        """
+        if not self._pending_deltas:
+            return {
+                "applied": False,
+                "turn_id": turn_id,
+                "session_epoch": current_epoch,
+                "source": "none",
+                "added_nodes": [],
+                "updated_nodes": [],
+                "added_facts": 0,
+                "changes_count": 0,
+                "applied_at_turn_end": bool(applied_at_turn_end),
+                "operations_applied": 0,
+                "change_transitions": [],
+                "skipped_unconfirmed_finals": 0,
+                "graph": None,
+            }
+
+        batches = list(self._pending_deltas)
+        self._pending_deltas.clear()
+
+        if self._graph is None:
+            self._graph = KnowledgeGraph(builder="live_delta")
+
+        ops_applied = 0
+        added_nodes: list[str] = []
+        updated_nodes: list[str] = []
+        updated_nodes_set: set[str] = set()
+        added_facts = 0
+        change_transitions: list[dict[str, Any]] = []
+        skipped_unconfirmed = 0
+        last_source = "gemini"
+
+        def _mark_updated(nid: str) -> None:
+            if nid and nid not in updated_nodes_set and nid not in added_nodes:
+                updated_nodes_set.add(nid)
+                updated_nodes.append(nid)
+
+        def _next_fact_id(node: GraphNode) -> str:
+            used = {f.id for f in node.facts if f.id}
+            idx = len(node.facts) + 1
+            while f"{node.id}_f{idx}" in used:
+                idx += 1
+            return f"{node.id}_f{idx}"
+
+        for batch in batches:
+            batch_epoch = batch.get("session_epoch")
+            if current_epoch is not None and batch_epoch is not None and batch_epoch != current_epoch:
+                continue
+            if batch.get("source"):
+                last_source = str(batch["source"])
+            for raw_op in batch.get("operations", []):
+                if not isinstance(raw_op, dict):
+                    continue
+                op = str(raw_op.get("op") or "").strip().lower()
+                node_id = str(raw_op.get("node_id") or "").strip()
+                node_title = str(raw_op.get("node_title") or "").strip()
+                node_type = normalize_node_type(str(raw_op.get("node_type") or "subject"))
+                origin = normalize_origin(str(raw_op.get("origin") or "partner_live"))
+                text = _clean_spoken_line(str(raw_op.get("text") or ""))
+                doc_val = _clean_spoken_line(str(raw_op.get("doc_value") or ""))
+                live_val = _clean_spoken_line(str(raw_op.get("live_value") or ""))
+                target_hint = _clean_spoken_line(str(raw_op.get("target_fact_hint") or ""))
+                bilateral_confirmed = bool(raw_op.get("bilateral_confirmed", False))
+
+                target_node: GraphNode | None = None
+                if node_id:
+                    target_node = self._graph.node_by_id(node_id)
+                if target_node is None and node_title:
+                    target_node = self._graph.find_node_by_title(node_title)
+
+                if op == "add_node" or target_node is None:
+                    if op == "resolve_gap" and target_node is None:
+                        continue
+                    new_id = node_id or f"live_{len(self._graph.nodes) + 1}"
+                    if self._graph.node_by_id(new_id) is not None:
+                        new_id = f"{new_id}_{len(self._graph.nodes) + 1}"
+                    init_change = (
+                        "gap" if op == "add_gap"
+                        else ("override" if op == "override_fact" else normalize_change_tag(raw_op.get("change")))
+                    )
+                    fact_text = text or (f"Standard: {doc_val} / Client: {live_val}" if doc_val and live_val else "")
+                    init_facts = (
+                        [
+                            FactItem.create(
+                                fact_text,
+                                origin=origin,
+                                change=init_change,
+                                doc_value=doc_val,
+                                live_value=live_val,
+                            )
+                        ]
+                        if fact_text
+                        else []
+                    )
+                    new_node = GraphNode.create(
+                        node_id=new_id,
+                        node_type=node_type,
+                        title=node_title or new_id.replace("_", " ").title(),
+                        summary=fact_text or node_title,
+                        facts=init_facts,
+                        origin=origin,
+                        change=init_change,
+                        doc_value=doc_val,
+                        live_value=live_val,
+                    )
+                    self._graph.nodes.append(new_node)
+                    added_nodes.append(new_node.id)
+                    added_facts += len(init_facts)
+                    ops_applied += 1
+
+                    edge_to = str(raw_op.get("edge_to") or "").strip()
+                    if edge_to and self._graph.node_by_id(edge_to) is not None and edge_to != new_node.id:
+                        rel, _ = normalize_edge_rel(str(raw_op.get("edge_rel") or "uses"))
+                        self._graph.edges.append(GraphEdge(src=new_node.id, dst=edge_to, rel=rel, weight=0.85))
+                    if init_change in {"gap", "override"}:
+                        change_transitions.append(
+                            {
+                                "turn_id": turn_id,
+                                "node_id": new_node.id,
+                                "node_title": new_node.title,
+                                "fact_text": fact_text,
+                                "from_change": None,
+                                "to_change": init_change,
+                                "origin": origin,
+                                "doc_value": doc_val,
+                                "live_value": live_val,
+                                "reason": f"live_{op}",
+                            }
+                        )
+                    continue
+
+                if op == "add_fact":
+                    if not text:
+                        continue
+                    if not any(_norm_key(f.text) == _norm_key(text) for f in target_node.facts):
+                        target_node.facts.append(
+                            FactItem.create(
+                                text,
+                                origin=origin,
+                                change=normalize_change_tag(raw_op.get("change")),
+                                fact_id=_next_fact_id(target_node),
+                            )
+                        )
+                        _mark_updated(target_node.id)
+                        added_facts += 1
+                        ops_applied += 1
+
+                elif op == "override_fact":
+                    prev_change = target_node.change
+                    matched_fact = self._find_matching_fact(target_node, target_hint or doc_val or text)
+                    resolved_doc = doc_val or (matched_fact.text if matched_fact is not None else "")
+                    if matched_fact is not None:
+                        matched_fact.superseded = True
+                    new_txt = text or live_val
+                    if new_txt:
+                        target_node.facts.insert(
+                            0,
+                            FactItem.create(
+                                new_txt,
+                                origin=origin,
+                                change="override",
+                                doc_value=resolved_doc,
+                                live_value=live_val or new_txt,
+                                fact_id=_next_fact_id(target_node),
+                            ),
+                        )
+                        added_facts += 1
+                    if target_node.change != "gap":
+                        target_node.set_change("override", doc_value=resolved_doc, live_value=live_val or new_txt)
+                    _mark_updated(target_node.id)
+                    ops_applied += 1
+                    change_transitions.append(
+                        {
+                            "turn_id": turn_id,
+                            "node_id": target_node.id,
+                            "node_title": target_node.title,
+                            "fact_text": new_txt,
+                            "from_change": prev_change,
+                            "to_change": "override",
+                            "origin": origin,
+                            "doc_value": resolved_doc,
+                            "live_value": live_val or new_txt,
+                            "reason": "live_override_fact",
+                        }
+                    )
+
+                elif op == "add_gap":
+                    prev_change = target_node.change
+                    matched_fact = self._find_matching_fact(target_node, target_hint or doc_val)
+                    resolved_doc = doc_val or (matched_fact.text if matched_fact is not None else "")
+                    resolved_live = live_val or text
+                    gap_text = text or (
+                        f"Standard: {resolved_doc} / Client: {resolved_live}"
+                        if (resolved_doc and resolved_live)
+                        else resolved_live
+                    )
+                    if not gap_text:
+                        continue
+                    target_node.facts.insert(
+                        0,
+                        FactItem.create(
+                            gap_text,
+                            origin=origin,
+                            change="gap",
+                            doc_value=resolved_doc,
+                            live_value=resolved_live,
+                            fact_id=_next_fact_id(target_node),
+                            fact_type="constraint",
+                        ),
+                    )
+                    target_node.set_change("gap", doc_value=resolved_doc, live_value=resolved_live)
+                    _mark_updated(target_node.id)
+                    added_facts += 1
+                    ops_applied += 1
+                    change_transitions.append(
+                        {
+                            "turn_id": turn_id,
+                            "node_id": target_node.id,
+                            "node_title": target_node.title,
+                            "fact_text": gap_text,
+                            "from_change": prev_change,
+                            "to_change": "gap",
+                            "origin": origin,
+                            "doc_value": resolved_doc,
+                            "live_value": resolved_live,
+                            "reason": "live_gap_detected",
+                        }
+                    )
+
+                elif op == "resolve_gap":
+                    # Confirmation gate: requires bilateral confirmation OR user_commitment (never partner_live alone)
+                    is_confirmed = bilateral_confirmed or (origin == "user_commitment")
+                    if not is_confirmed:
+                        skipped_unconfirmed += 1
+                        continue
+                    prev_change = target_node.change
+                    resolved_doc = doc_val or target_node.doc_value
+                    resolved_live = live_val or text or target_node.live_value
+                    final_text = text or (f"Agreed: {resolved_live}" if resolved_live else "")
+                    transitioned_any = False
+                    for f in target_node.facts:
+                        if f.change == "gap" and not f.superseded:
+                            f.set_change(
+                                "final",
+                                doc_value=resolved_doc or f.doc_value,
+                                live_value=resolved_live or f.live_value,
+                                text=final_text or f.text,
+                            )
+                            f.origin = "user_commitment"
+                            transitioned_any = True
+                    if not transitioned_any and final_text:
+                        target_node.facts.insert(
+                            0,
+                            FactItem.create(
+                                final_text,
+                                origin="user_commitment",
+                                change="final",
+                                doc_value=resolved_doc,
+                                live_value=resolved_live,
+                                fact_id=_next_fact_id(target_node),
+                                fact_type="constraint",
+                            ),
+                        )
+                        added_facts += 1
+                    target_node.set_change("final", doc_value=resolved_doc, live_value=resolved_live)
+                    _mark_updated(target_node.id)
+                    ops_applied += 1
+                    change_transitions.append(
+                        {
+                            "turn_id": turn_id,
+                            "node_id": target_node.id,
+                            "node_title": target_node.title,
+                            "fact_text": final_text,
+                            "from_change": prev_change or "gap",
+                            "to_change": "final",
+                            "origin": "user_commitment",
+                            "doc_value": resolved_doc,
+                            "live_value": resolved_live,
+                            "reason": "bilateral_confirmed" if bilateral_confirmed else "user_commitment",
+                        }
+                    )
+
+        if ops_applied > 0:
+            self._rebuild_index()
+
+        graph_dict = self._graph.to_dict() if self._graph is not None else None
+        summary = {
+            "applied": ops_applied > 0,
+            "turn_id": turn_id,
+            "session_epoch": current_epoch,
+            "source": last_source,
+            "added_nodes": added_nodes,
+            "updated_nodes": updated_nodes,
+            "added_facts": added_facts,
+            "changes_count": len(change_transitions),
+            "applied_at_turn_end": bool(applied_at_turn_end),
+            "operations_applied": ops_applied,
+            "change_transitions": change_transitions,
+            "skipped_unconfirmed_finals": skipped_unconfirmed,
+            "graph": graph_dict,
+        }
+
+        if self._event_bus is not None and ops_applied > 0:
+            self._event_bus.emit("graph.delta_applied", summary, turn_id=turn_id)
+            for trans in change_transitions:
+                self._event_bus.emit("change.transition", trans, turn_id=turn_id)
+
+        return summary
+
+    @staticmethod
+    def _find_matching_fact(node: GraphNode, hint: str) -> FactItem | None:
+        if not hint or not node.facts:
+            return None
+        hint_toks = _content_tokens(hint)
+        if not hint_toks:
+            return None
+        best_fact: FactItem | None = None
+        best_overlap = 0.0
+        for f in node.facts:
+            if f.superseded:
+                continue
+            ftoks = _content_tokens(f.text)
+            if not ftoks:
+                continue
+            overlap = len(hint_toks & ftoks) / max(1, min(len(hint_toks), len(ftoks)))
+            if overlap > best_overlap and overlap >= 0.40:
+                best_overlap = overlap
+                best_fact = f
+        return best_fact
 
     def _bm25_scores(self, q_terms: set[str]) -> list[float]:
         n_docs = len(self._nodes)
@@ -336,21 +806,42 @@ class GraphRetriever:
             scores.append(score)
         return scores
 
+    _QUERY_TYPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("subject", re.compile(r"\b(?:introduce|introducing|overview|what\s+is|tell\s+me\s+about|about)\b", re.I)),
+        ("mechanism", re.compile(r"\b(?:how\s+does|how\s+it\s+works?|mechanism|architecture|workflow|pipeline|integrat\w*)\b", re.I)),
+        ("problem", re.compile(r"\b(?:problem|pain\s*point|issue|bug|challenge|bottleneck|risk|fail\w*)\b", re.I)),
+        ("evidence", re.compile(r"\b(?:roi|benchmark|metric|result|latency|accuracy|performance|speed|before\s+and\s+after)\b", re.I)),
+        ("boundary", re.compile(r"\b(?:price|pricing|cost|budget|discount|tier|plan|limit|sla|policy|security|privacy)\b", re.I)),
+        ("action", re.compile(r"\b(?:next\s+step|timeline|onboard\w*|deploy\w*|rollout|schedule|roadmap)\b", re.I)),
+    )
+
+    @classmethod
+    def _infer_query_node_type(cls, query: str) -> str | None:
+        """Lightweight (<0.5ms CPU) topic-intent to node-type matcher."""
+        if not query:
+            return None
+        for ntype, pat in cls._QUERY_TYPE_PATTERNS:
+            if pat.search(query):
+                return ntype
+        return None
+
     def _compute_node_relevances_detailed(
         self, query: str
-    ) -> tuple[list[float], list[float], list[float]]:
+    ) -> tuple[list[float], list[float], list[float], float]:
+        """Return `(totals, cosines, norm_bm25, max_bm25_raw)` for `query`."""
         n_nodes = len(self._nodes)
         if n_nodes == 0:
-            return [], [], []
+            return [], [], [], 0.0
         q_clean = (query or "").strip()
         if not q_clean:
             zeros = [0.0] * n_nodes
-            return zeros, list(zeros), list(zeros)
+            return zeros, list(zeros), list(zeros), 0.0
 
         q_terms = set(_extract_bm25_terms(q_clean))
         bm25_raw = self._bm25_scores(q_terms)
         max_bm25 = max(bm25_raw) if bm25_raw else 0.0
         norm_bm25 = [(s / max_bm25) if max_bm25 > 1e-6 else 0.0 for s in bm25_raw]
+        inferred_type = self._infer_query_node_type(q_clean)
 
         if self._node_embeddings is not None:
             q_vec = self._embedder.embed_query(q_clean)
@@ -359,32 +850,43 @@ class GraphRetriever:
                 sims = self._node_embeddings @ q_norm
                 cosines = [max(0.0, float(sims[i])) for i in range(n_nodes)]
                 totals = [
-                    (0.70 * cosines[i]) + (0.30 * norm_bm25[i])
+                    (0.70 * cosines[i])
+                    + (0.30 * norm_bm25[i])
+                    + (0.14 if inferred_type and self._nodes[i].node_type == inferred_type and cosines[i] >= 0.30 else 0.0)
                     for i in range(n_nodes)
                 ]
-                return totals, cosines, norm_bm25
-        return list(norm_bm25), [0.0] * n_nodes, norm_bm25
+                return totals, cosines, norm_bm25, max_bm25
+        totals_bm25 = [
+            norm_bm25[i] + (0.14 if inferred_type and self._nodes[i].node_type == inferred_type and max_bm25 >= 0.85 else 0.0)
+            for i in range(n_nodes)
+        ]
+        return totals_bm25, [0.0] * n_nodes, norm_bm25, max_bm25
 
     def _compute_node_relevances(self, query: str) -> list[float]:
-        totals, _, _ = self._compute_node_relevances_detailed(query)
+        totals, _, _, _ = self._compute_node_relevances_detailed(query)
         return totals
 
     def _has_unsaid(self, node: GraphNode, *, graph_has_facts: bool) -> bool:
+        if node.has_active_gap():
+            return True
         if graph_has_facts:
             return bool(node.unsaid_facts())
         return node.mention_count == 0 and bool(node.summary.strip())
 
     @staticmethod
     def _novelty(node: GraphNode) -> float:
-        if node.facts:
-            ratio = len(node.unsaid_facts()) / max(1, len(node.facts))
+        active_facts = [f for f in node.facts if not f.superseded]
+        if active_facts:
+            unsaid_cnt = sum(1 for f in active_facts if not f.covered)
+            ratio = unsaid_cnt / max(1, len(active_facts))
         else:
             ratio = 1.0 if node.mention_count == 0 else 0.0
         return ratio / (1.0 + 0.5 * node.mention_count)
 
     def _score_neighbor(self, edge: GraphEdge, nbr: GraphNode, relevance: float) -> float:
-        edge_prio = EDGE_PRIORITY.get(edge.rel, 0.50) * max(0.0, min(1.0, float(edge.weight)))
-        return (0.55 * relevance) + (0.20 * edge_prio) + (0.25 * self._novelty(nbr))
+        edge_prio = EDGE_PRIORITY.get(edge.rel, 0.55) * max(0.0, min(1.0, float(edge.weight)))
+        base = (0.55 * relevance) + (0.20 * edge_prio) + (0.25 * self._novelty(nbr))
+        return max(0.0, base * _node_change_multiplier(nbr))
 
     def _select_seed_node_with_reason(
         self,
@@ -408,13 +910,13 @@ class GraphRetriever:
                 if promoted_prev is not None:
                     return promoted_prev, "seed_exhausted_promoted_neighbor"
 
-        # 2. Hybrid relevance ranking over all nodes
+        # 2. Hybrid relevance + Phase-2 change multiplicative weighting (gap=1.60x, override=1.35x, final=0.30x)
         max_rel = max(relevances) if relevances else 0.0
         if max_rel > 1e-6:
             best_idx = max(
                 range(len(self._nodes)),
                 key=lambda i: (
-                    round(relevances[i], 6),
+                    round(relevances[i] * _node_change_multiplier(self._nodes[i]), 6),
                     1 if self._has_unsaid(self._nodes[i], graph_has_facts=graph_has_facts) else 0,
                     -_NODE_TYPE_STARTER_RANK.get(self._nodes[i].node_type, 9),
                     -i,
@@ -423,7 +925,7 @@ class GraphRetriever:
             seed = self._nodes[best_idx]
             reason = "top_score"
         else:
-            # Generic opener / empty query -> pick highest-novelty unsaid node (project first)
+            # Generic opener / empty query -> prioritize unresolved active gap or subject starter
             unsaid_nodes = [
                 (i, n)
                 for i, n in enumerate(self._nodes)
@@ -433,6 +935,7 @@ class GraphRetriever:
                 return None, "graph_exhausted"
             unsaid_nodes.sort(
                 key=lambda item: (
+                    0 if item[1].has_active_gap() else 1,
                     _NODE_TYPE_STARTER_RANK.get(item[1].node_type, 9),
                     -self._novelty(item[1]),
                     item[0],
@@ -446,7 +949,6 @@ class GraphRetriever:
             promoted = self._promote_unsaid_neighbor(seed, relevances, graph_has_facts=graph_has_facts)
             if promoted is not None:
                 return promoted, "seed_exhausted_promoted_neighbor"
-            # If no 1-hop neighbor has unsaid facts, check if any other node in the graph does
             remaining = [
                 (i, n)
                 for i, n in enumerate(self._nodes)
@@ -505,29 +1007,132 @@ class GraphRetriever:
 
     @staticmethod
     def _node_display_facts(node: GraphNode, *, max_items: int = 3) -> list[str]:
-        """Return spoken-friendly lines for a node respecting `mention_count` & `covered`."""
-        unsaid = [_clean_spoken_line(f) for f in node.unsaid_facts() if _clean_spoken_line(f)]
+        """Return spoken-friendly lines respecting `mention_count`, `covered`, `superseded`, and `change`."""
+        items = node.unsaid_fact_items()
+        # Prioritize active gaps, then overrides, while preserving sequence order on ordered action nodes
+        if not node.ordered:
+            items = sorted(
+                items,
+                key=lambda f: (
+                    0 if f.change == "gap" else (1 if f.change == "override" else (3 if f.change == "final" else 2)),
+                ),
+            )
+        unsaid = [
+            _clean_spoken_line(f.format_natural())
+            for f in items
+            if _clean_spoken_line(f.format_natural()) and f.change != "final"
+        ]
+        # If node only has final facts and nothing else, surface cleanly when directly queried
+        if not unsaid and items:
+            unsaid = [
+                _clean_spoken_line(f.format_natural())
+                for f in items
+                if _clean_spoken_line(f.format_natural())
+            ]
+
         if node.mention_count >= 1:
-            # Previously mentioned node: surface ONLY uncovered FactItems (never repeat summary)
             return unsaid[:max_items]
 
         lines: list[str] = []
         seen_keys: set[str] = set()
-        summary = _clean_spoken_line(node.summary)
-        if summary and not any(_norm_key(summary) == _norm_key(u) for u in unsaid[:max_items]):
-            sk = _norm_key(summary)
-            if sk:
-                seen_keys.add(sk)
-                lines.append(summary)
         for fact in unsaid:
             fk = _norm_key(fact)
             if not fk or fk in seen_keys:
                 continue
             seen_keys.add(fk)
             lines.append(fact)
-            if len(lines) >= max_items + (1 if summary and summary in lines else 0):
+            if len(lines) >= max_items:
                 break
-        return lines[: max_items + 1]
+        if not lines:
+            summary = _clean_spoken_line(node.summary)
+            if summary:
+                lines.append(summary)
+        return lines[:max_items]
+
+    def _build_slot_anchors(
+        self,
+        seed: GraphNode,
+        seed_lines: list[str],
+        included_neighbors: list[tuple[GraphEdge, GraphNode]],
+        active_gap_pairs: list[dict[str, str]],
+    ) -> tuple[list[str], list[str]]:
+        """Select up to 3 distinct, concise grounded anchors for Slots 0/1/2.
+
+        Prioritizes:
+        1. Unresolved active `change:gap` pair on seed
+        2. Outgoing `FactItem.links` (`leads_to`, `elaborates`, `proves`, `contrasts_with`) from
+           `_last_covered_fact_id` pointing to unsaid same-node or cross-node `FactItem`s
+        3. Core definition (`seed.summary`) on first mention & sequential unsaid seed/neighbor facts.
+        Returns `(slot_anchors, linked_anchor_ids)`.
+        """
+        anchors: list[str] = []
+        linked_anchor_ids: list[str] = []
+        seen: set[str] = set()
+
+        def _push(raw: str, *, linked_fact_id: str = "") -> bool:
+            cleaned = _clean_spoken_line(raw)[:120]
+            k = _norm_key(cleaned)
+            if cleaned and k and k not in seen and len(anchors) < 3:
+                seen.add(k)
+                anchors.append(cleaned)
+                if linked_fact_id:
+                    linked_anchor_ids.append(linked_fact_id)
+                return True
+            return False
+
+        # 1. Top priority: unresolved active gap on seed
+        for gap in active_gap_pairs:
+            if gap.get("node_id") == seed.id and gap.get("text"):
+                _push(gap["text"])
+                break
+
+        # 2. Sub-Graph traversal: outgoing links from `_last_covered_fact_id` -> unsaid FactItems
+        if self._last_covered_fact_id and self._last_covered_fact_id in self._fact_by_id:
+            src_node, src_fact = self._fact_by_id[self._last_covered_fact_id]
+            rel_order = {"leads_to": 0, "elaborates": 1, "proves": 2, "contrasts_with": 3}
+            ordered_links = sorted(
+                src_fact.links,
+                key=lambda lk: rel_order.get(lk.rel, 9),
+            )
+            for link in ordered_links:
+                if len(anchors) >= 3:
+                    break
+                target_entry = self._fact_by_id.get(link.target_id)
+                if target_entry is None:
+                    continue
+                tgt_node, tgt_fact = target_entry
+                if tgt_fact.covered or tgt_fact.superseded:
+                    continue
+                nat = _clean_spoken_line(tgt_fact.format_natural())
+                if not nat:
+                    continue
+                if tgt_node.id != src_node.id and tgt_node.title:
+                    _push(f"{tgt_node.title}: {nat}", linked_fact_id=tgt_fact.id)
+                else:
+                    _push(nat, linked_fact_id=tgt_fact.id)
+
+        # 3. Fallback: core definition (`summary`) on first mention, then sequential unsaid facts
+        if seed.mention_count == 0 and seed.summary.strip():
+            _push(seed.summary)
+        if seed_lines:
+            _push(seed_lines[0])
+        if len(seed_lines) >= 2:
+            _push(seed_lines[1])
+        for _edge, nbr in included_neighbors:
+            if nbr.mention_count == 0 and nbr.summary.strip():
+                _push(f"{nbr.title}: {nbr.summary}")
+                continue
+            nbr_unsaid = nbr.unsaid_facts()
+            if nbr_unsaid:
+                _push(f"{nbr.title}: {nbr_unsaid[0]}")
+
+        for extra in seed_lines[2:]:
+            _push(extra)
+        for gap in active_gap_pairs:
+            if gap.get("text"):
+                _push(gap["text"])
+
+        return anchors, linked_anchor_ids
 
     def retrieve_subgraph(
         self,
@@ -535,11 +1140,11 @@ class GraphRetriever:
         *,
         prev_seed_id: str = "",
         max_neighbors: int = 2,
-        max_tokens: int = 220,
+        max_tokens: int = DEFAULT_SUBGRAPH_MAX_TOKENS,
         turn_id: int | None = None,
         emit_event: bool = True,
     ) -> RetrievedSubgraph | None:
-        """Retrieve a compact 1-hop subgraph around the active topic (`<= max_tokens`)."""
+        """Retrieve a compact, natural 1-hop subgraph (`<= 150` tokens default) + silence-gate signal."""
         t0 = time.perf_counter()
         if self._graph is None or not self._nodes:
             return None
@@ -550,7 +1155,11 @@ class GraphRetriever:
 
         cleaned_query = strip_fillers(query or "").strip()
         q_content = _content_tokens(cleaned_query)
-        relevances, cosines, norm_bm25s = self._compute_node_relevances_detailed(cleaned_query)
+        relevances, cosines, norm_bm25s, max_bm25_raw = self._compute_node_relevances_detailed(
+            cleaned_query
+        )
+        max_cosine = max(cosines) if cosines else 0.0
+        max_relevance = max(relevances) if relevances else 0.0
 
         seed, selection_reason = self._select_seed_node_with_reason(
             relevances,
@@ -561,7 +1170,26 @@ class GraphRetriever:
         if seed is None:
             return None
 
-        # Score ALL 1-hop neighbors (capturing dropped candidates too for White-Box telemetry)
+        used_topic_inertia = selection_reason == "topic_inertia"
+        has_embeddings = self._node_embeddings is not None
+
+        # Pure Silence Gate thresholds (per locked brainstorm-intent.md contract)
+        if len(q_content) < 2 or used_topic_inertia:
+            out_of_doc = False
+        elif has_embeddings:
+            out_of_doc = (max_cosine < SILENCE_COSINE_THRESHOLD) and (
+                max_bm25_raw < SILENCE_BM25_RAW_THRESHOLD
+            )
+        else:
+            out_of_doc = max_bm25_raw < SILENCE_BM25_ONLY_THRESHOLD
+
+        confidence = (
+            1.0
+            if used_topic_inertia
+            else round(min(1.0, max(max_cosine, max_relevance)), 4)
+        )
+
+        # Score ALL 1-hop neighbors (including dropped candidates for White-Box telemetry)
         scored_neighbors: list[tuple[float, float, int, GraphEdge, GraphNode]] = []
         raw_neighbor_records: list[dict[str, Any]] = []
         for edge, nbr in self._graph.neighbors(seed.id):
@@ -569,17 +1197,18 @@ class GraphRetriever:
                 continue
             nbr_idx = self._node_idx_by_id.get(nbr.id, 0)
             rel = relevances[nbr_idx] if nbr_idx < len(relevances) else 0.0
-            edge_score = EDGE_PRIORITY.get(edge.rel, 0.50) * max(0.0, min(1.0, float(edge.weight)))
+            edge_score = EDGE_PRIORITY.get(edge.rel, 0.55) * max(0.0, min(1.0, float(edge.weight)))
             novelty = self._novelty(nbr)
             total_score = self._score_neighbor(edge, nbr, rel)
             has_unsaid = self._has_unsaid(nbr, graph_has_facts=graph_has_facts)
+            is_active_gap = nbr.has_active_gap()
 
             drop_reason: str | None = None
             if not has_unsaid:
                 drop_reason = "no_unsaid_facts"
             elif max_neighbors <= 0:
                 drop_reason = "max_neighbors_zero"
-            elif rel < RELEVANCE_FLOOR:
+            elif rel < RELEVANCE_FLOOR and not is_active_gap:
                 drop_reason = "below_relevance_floor_0.32"
             else:
                 scored_neighbors.append((total_score, rel, nbr_idx, edge, nbr))
@@ -588,11 +1217,13 @@ class GraphRetriever:
                 {
                     "node_id": nbr.id,
                     "title": nbr.title,
+                    "node_type": nbr.node_type,
                     "rel": edge.rel,
                     "weight": round(float(edge.weight), 3),
                     "relevance": round(rel, 4),
                     "edge_score": round(edge_score, 4),
                     "novelty": round(novelty, 4),
+                    "change": nbr.change,
                     "total_score": round(total_score, 4),
                     "selected": False,
                     "drop_reason": drop_reason,
@@ -606,7 +1237,7 @@ class GraphRetriever:
             if rec["drop_reason"] is None and rec["node_id"] not in chosen_rank_ids:
                 rec["drop_reason"] = f"over_max_neighbors_{max_neighbors}"
 
-        # Build compact spoken-friendly serialization strictly within `max_tokens`
+        # Build plain natural spoken serialization (NO `Related (feature) —` labels!) within `max_tokens`
         seed_lines = self._node_display_facts(seed, max_items=3)
         seed_unsaid_list = seed.unsaid_facts()
         seed_unsaid_fact = (
@@ -615,7 +1246,7 @@ class GraphRetriever:
             else (_clean_spoken_line(seed.summary) if seed.mention_count == 0 else "")
         )
 
-        out_lines: list[str] = [f"Main topic — {seed.title}:"]
+        out_lines: list[str] = [f"{seed.title}:"]
         for line in seed_lines:
             candidate = "\n".join(out_lines + [f"- {line}"])
             if len(out_lines) > 1 and _est_tokens(candidate) > max_tokens:
@@ -628,8 +1259,7 @@ class GraphRetriever:
             nbr_lines = self._node_display_facts(nbr, max_items=2)
             if not nbr_lines:
                 continue
-            rel_label = _REL_SPOKEN_LABEL.get(edge.rel, edge.rel.replace("_", " "))
-            header = f"Related ({rel_label}) — {nbr.title}:"
+            header = f"{nbr.title}:"
             first_block = "\n".join(out_lines + [header, f"- {nbr_lines[0]}"])
             if _est_tokens(first_block) > max_tokens:
                 continue
@@ -680,6 +1310,13 @@ class GraphRetriever:
                 seen_labels.add(lk)
                 source_labels.append(label)
 
+        all_gaps = self._graph.active_gaps()
+        has_active_gap = bool(all_gaps)
+        has_settled_final = self._graph.has_settled_final()
+        slot_anchors, linked_anchor_ids = self._build_slot_anchors(
+            seed, seed_lines, included_neighbors, all_gaps
+        )
+
         retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         ranked_seed_indices = sorted(
             range(len(self._nodes)),
@@ -689,6 +1326,8 @@ class GraphRetriever:
             {
                 "node_id": self._nodes[i].id,
                 "title": self._nodes[i].title,
+                "node_type": self._nodes[i].node_type,
+                "change": self._nodes[i].change,
                 "cosine": round(cosines[i], 4),
                 "norm_bm25": round(norm_bm25s[i], 4),
                 "total_score": round(relevances[i], 4),
@@ -700,9 +1339,22 @@ class GraphRetriever:
             "query": cleaned_query,
             "prev_seed_id": prev_seed_id,
             "selected_seed_id": seed.id,
+            "seed_node_type": seed.node_type,
             "selection_reason": selection_reason,
             "seed_candidates": seed_candidates,
             "neighbor_candidates": raw_neighbor_records,
+            "slot_anchors": slot_anchors,
+            "last_covered_fact_id": self._last_covered_fact_id,
+            "linked_anchor_ids": linked_anchor_ids,
+            "max_cosine": round(max_cosine, 4),
+            "max_relevance": round(max_relevance, 4),
+            "top_bm25": round(max_bm25_raw, 4),
+            "embed_backend": self.last_embed_backend,
+            "confidence": confidence,
+            "used_topic_inertia": used_topic_inertia,
+            "out_of_doc": out_of_doc,
+            "has_active_gap": has_active_gap,
+            "has_settled_final": has_settled_final,
             "formatted_subgraph_text": formatted,
             "subgraph_tokens": _est_tokens(formatted),
             "retrieval_ms": retrieval_ms,
@@ -720,6 +1372,18 @@ class GraphRetriever:
             neighbor_hints=neighbor_hints,
             active_terms=active_terms,
             source_labels=source_labels,
+            seed_node_type=seed.node_type,
+            slot_anchors=slot_anchors,
+            max_cosine=round(max_cosine, 4),
+            max_relevance=round(max_relevance, 4),
+            top_bm25=round(max_bm25_raw, 4),
+            embed_backend=self.last_embed_backend,
+            used_topic_inertia=used_topic_inertia,
+            out_of_doc=out_of_doc,
+            confidence=confidence,
+            has_active_gap=has_active_gap,
+            has_settled_final=has_settled_final,
+            active_gap_pairs=all_gaps,
         )
 
     def mark_covered(
@@ -729,11 +1393,7 @@ class GraphRetriever:
         is_turn_end: bool = False,
         turn_id: int | None = None,
     ) -> list[str]:
-        """Mark matching `FactItem`s as covered (`< 2ms`); bump `mention_count` only at `TURN_END`.
-
-        Skips utterances with `< 4` cleaned words so short interims never prematurely mark facts.
-        Returns the list of newly covered `FactItem.text` strings.
-        """
+        """Mark matching `FactItem`s as covered (`< 2ms`); bump `mention_count` only at `TURN_END`."""
         t0 = time.perf_counter()
         if self._graph is None or not self._nodes:
             return []
@@ -761,7 +1421,8 @@ class GraphRetriever:
         matched_node_indices: set[int] = set()
 
         for flat_idx, (node_idx, local_idx, fact) in enumerate(self._fact_refs):
-            # Skip already-covered facts during interims; still check at turn_end so mention_count updates
+            if fact.superseded:
+                continue
             if fact.covered and not is_turn_end:
                 continue
 
@@ -780,9 +1441,11 @@ class GraphRetriever:
 
             if lexical_match or semantic_match:
                 matched_node_indices.add(node_idx)
+                if fact.id:
+                    self._last_covered_fact_id = fact.id
                 if not fact.covered:
                     fact.covered = True
-                    ft = fact.text
+                    ft = fact.format_natural()
                     newly_covered.append(ft)
                     if self._event_bus is not None:
                         matched_by = "token_overlap" if lexical_match else "cosine"
@@ -790,7 +1453,6 @@ class GraphRetriever:
                         newly_covered_events.append((node_idx, local_idx, ft, matched_by, score))
 
         if is_turn_end:
-            # Also check title/summary match for nodes not yet matched via facts
             node_sims: np.ndarray | None = None
             if self._node_embeddings is not None:
                 if q_vec is None:
@@ -844,8 +1506,10 @@ class GraphRetriever:
         return newly_covered
 
     def wipe(self) -> float:
-        """Zero-fill all embedding arrays, wipe underlying `KnowledgeGraph`, and clear caches (`FR-15`)."""
+        """Zero-fill all embedding arrays, clear pending deltas, and wipe `KnowledgeGraph` (`FR-15`)."""
         t0 = time.perf_counter()
+        self._pending_deltas.clear()
+        self._last_covered_fact_id = ""
         self._clear_index_only()
         if self._graph is not None:
             self._graph.wipe()

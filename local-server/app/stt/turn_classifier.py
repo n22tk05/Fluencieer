@@ -476,6 +476,7 @@ class TurnClassifier:
         now_ms: float,
         pcm_bytes: bytes = b"",
         transcript: str | None = None,
+        is_final: bool = False,
         partner_text: str = "",
         partner_speaking_ms: float = 0.0,
         turn_id: int | None = None,
@@ -523,8 +524,12 @@ class TurnClassifier:
 
         # Avoid idle trap and allow same-turn resume when new transcript text arrives
         # without an active PCM speech tick (e.g. client VAD paused PCM or quiet mic).
-        if transcript_has_new_text or (
-            self._committed_for_turn and transcript is not None and bool(transcript.strip())
+        # Do NOT bounce back to SPEAKING if STT is merely finalizing the current utterance
+        # while the user is already silent in THINKING_PAUSE.
+        is_late_finalization = is_final and prev_state == TurnState.THINKING_PAUSE
+        if not is_late_finalization and (
+            transcript_has_new_text
+            or (self._committed_for_turn and transcript is not None and bool(transcript.strip()))
         ):
             self._last_speech_ms = now_ms
             self._state = TurnState.SPEAKING

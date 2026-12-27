@@ -31,6 +31,7 @@ from typing import Any
 from app.knowledge.doc_retriever import LocalDocumentRetriever, RetrievedChunk
 from app.knowledge.graph_retriever import GraphRetriever, RetrievedSubgraph
 from app.knowledge.knowledge_graph import KnowledgeGraph
+from app.stt.stage_router import STAGE_META, VALID_STAGES
 from app.stt.turn_classifier import strip_fillers
 
 # Step 2B two-tier memory constants: keep 8 recent verbatim turns in KV-cache,
@@ -38,22 +39,98 @@ from app.stt.turn_classifier import strip_fillers
 RECENT_VERBATIM_TURNS = 8
 DIGEST_BATCH_TURNS = 4
 MAX_DIGEST_TOKENS = 240
-MAX_SUBGRAPH_TOKENS = 220
+MAX_SETTLED_LEDGER_TOKENS = 80
+MAX_SUBGRAPH_TOKENS = 150
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are an English speaking coach in a live technical meeting. "
-    "Output ONE complete, natural human spoken thought (1-2 short sentences, ~12-22 words) "
-    "with a concrete detail, reason, or impact grounded in Active Knowledge Context. "
-    "Use everyday spoken English — never write AI slide slogans, raw commit tags, "
-    "em-dashes, underscores, markdown, speaker labels, or repeat what Me just said."
+    "You are Me talking live to a colleague in a meeting. "
+    "Output 1 short, natural spoken English sentence (8-16 words) that flows smoothly from what you just said, "
+    "using ONLY the facts in Next point. Use natural pronouns (it/this/they) instead of repeating the product name; "
+    "never invent tools or numbers, never write slide bullets, and never reply as a chatbot."
 )
 
 CASUAL_SYSTEM_PROMPT = (
-    "You are an English speaking coach in a live conversation. "
-    "Output ONE complete, natural human spoken thought (1-2 short sentences, ~12-22 words) "
-    "that Me can say next with a concrete reason or detail. "
-    "Never repeat what Me just said, and never output speaker labels, markdown, or meta-phrases."
+    "You are Me talking live to a colleague in a meeting. "
+    "Output 1 short, natural spoken English sentence (8-16 words) that flows smoothly from what you just said. "
+    "Keep it conversational and direct; never use chatbot replies, markdown, or repeat what you just said."
 )
+
+_TERMINAL_SENTENCE_RE = re.compile(r"[.!?][\"')\]]*$")
+_MID_SENTENCE_TAIL_WORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+        "to", "for", "of", "with", "in", "on", "at", "by", "from", "into",
+        "about", "through", "over", "under", "between", "and", "but", "or",
+        "nor", "so", "yet", "that", "which", "who", "whom", "whose",
+        "because", "while", "when", "where", "if", "as", "than", "like",
+        "using", "via", "such", "very", "really", "just", "also", "can",
+        "will", "would", "should", "could", "may", "might", "must",
+        "have", "has", "had", "do", "does", "did", "our", "my", "your",
+        "its", "their", "this", "these", "those",
+    }
+)
+
+# Stage-specific 3-slot role specs aligned with Pillar 1 & STAGE_META (shared_head stays byte-identical).
+_STAGE_SLOT_DIRECTIVES: dict[str, tuple[tuple[str, str], tuple[str, str], tuple[str, str]]] = {
+    "present": (
+        (
+            STAGE_META["present"]["slot_labels"][0],
+            "Deliver the core point directly with a concrete reason",
+        ),
+        (
+            STAGE_META["present"]["slot_labels"][1],
+            "Deepen how it works with one concrete mechanism or workflow detail",
+        ),
+        (
+            STAGE_META["present"]["slot_labels"][2],
+            "Add a related angle or practical benefit for Partner",
+        ),
+    ),
+    "qa": (
+        (
+            STAGE_META["qa"]["slot_labels"][0],
+            "Answer Partner's question directly and clearly",
+        ),
+        (
+            STAGE_META["qa"]["slot_labels"][1],
+            "Back it up with concrete evidence, metric, or reason",
+        ),
+        (
+            STAGE_META["qa"]["slot_labels"][2],
+            "Add a brief clarifying check to confirm Partner's exact need",
+        ),
+    ),
+    "negotiate": (
+        (
+            STAGE_META["negotiate"]["slot_labels"][0],
+            "Stabilize calmly and anchor on core value or ROI (no fabricated numbers)",
+        ),
+        (
+            STAGE_META["negotiate"]["slot_labels"][1],
+            "Offer a conditional trade-off strictly within documented boundaries",
+        ),
+        (
+            STAGE_META["negotiate"]["slot_labels"][2],
+            "Propose a safe controlled compromise or alternative grounded in documented terms",
+        ),
+    ),
+    "close": (
+        (
+            STAGE_META["close"]["slot_labels"][0],
+            "Recap the settled agreements accurately",
+        ),
+        (
+            STAGE_META["close"]["slot_labels"][1],
+            "Confirm the concrete next action step",
+        ),
+        (
+            STAGE_META["close"]["slot_labels"][2],
+            "Confirm the target timeline, owner, or follow-up date",
+        ),
+    ),
+}
+
+_LEGACY_ROLE_LABELS: tuple[str, str, str] = ("Tiếp ý", "Mở rộng", "Bước tiếp")
 
 # Conservative approximation: ~1.35 tokens per whitespace word (or 1 token per 3.8 chars)
 _TOKEN_RATIO_CHARS = 3.8
@@ -246,6 +323,12 @@ class ContextManager:
         )
         self._last_seed_node_id: str = ""
         self._last_subgraph_formatted: str = ""
+        self._last_subgraph: RetrievedSubgraph | None = None
+        self._frozen_subgraph: RetrievedSubgraph | None = None
+        self._frozen_subgraph_valid: bool = False
+        self._frozen_query_has_topic: bool = False
+        self._active_settled_ledger_buf = bytearray()
+        self._last_silence_gate: dict[str, Any] | None = None
         self._cached_excerpt_turn: str = ""
         self._cached_excerpt: str = ""
         self._cached_chunks_key: str = ""
@@ -306,10 +389,82 @@ class ContextManager:
         trace = self._graph_retriever.last_retrieval_trace
         return float(trace.get("retrieval_ms", 0.0)) if isinstance(trace, dict) else 0.0
 
+    @property
+    def last_subgraph(self) -> RetrievedSubgraph | None:
+        return self._last_subgraph
+
+    @property
+    def last_silence_gate(self) -> dict[str, Any] | None:
+        return dict(self._last_silence_gate) if self._last_silence_gate is not None else None
+
+    @property
+    def active_settled_ledger(self) -> str:
+        return self._active_settled_ledger_buf.decode("utf-8", errors="replace").strip()
+
+    def unfreeze_subgraph(self) -> None:
+        """Unfreeze Tier 3 Active Subgraph at a TURN_END or idle Partner boundary."""
+        self._frozen_subgraph = None
+        self._frozen_subgraph_valid = False
+        self._frozen_query_has_topic = False
+
+    def _refresh_settled_ledger_locked(self) -> None:
+        """Refresh Tier 1 `change:final` settled ledger (call ONLY at TURN_END or idle Partner boundary)."""
+        self._zero_buf(self._active_settled_ledger_buf)
+        if self._graph_retriever.has_graph:
+            ledger = self._graph_retriever.get_settled_ledger(max_tokens=MAX_SETTLED_LEDGER_TOKENS)
+            if ledger:
+                self._active_settled_ledger_buf.extend(ledger.encode("utf-8"))
+
+    def has_active_gap(self) -> bool:
+        return self._graph_retriever.has_active_gap()
+
+    def has_settled_final(self) -> bool:
+        return self._graph_retriever.has_settled_final()
+
+    def get_graph_summary_for_delta(self, *, max_chars: int = 1600) -> str:
+        return self._graph_retriever.get_graph_summary_for_delta(max_chars=max_chars)
+
+    def queue_pending_graph_delta(
+        self,
+        delta: dict[str, Any] | None,
+        *,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Queue a Phase-2 live graph delta for atomic TURN_END merge (with FR-15 epoch fencing)."""
+        if expected_epoch is not None and expected_epoch != self._session_epoch:
+            return False
+        return self._graph_retriever.queue_pending_delta(
+            delta, expected_epoch=expected_epoch if expected_epoch is not None else self._session_epoch
+        )
+
+    def apply_pending_graph_delta(
+        self,
+        *,
+        turn_id: int | None = None,
+        applied_at_turn_end: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically merge queued Phase-2 graph deltas at TURN_END / idle Partner boundary."""
+        if not self._graph_retriever.has_pending_delta:
+            return {"applied": False, "operations_applied": 0}
+        summary = self._graph_retriever.apply_pending_delta(
+            turn_id=turn_id,
+            current_epoch=self._session_epoch,
+            applied_at_turn_end=applied_at_turn_end,
+        )
+        if summary.get("applied"):
+            self._refresh_settled_ledger_locked()
+            self.unfreeze_subgraph()
+            self._version += 1
+        return summary
+
     def set_knowledge_graph(self, graph: KnowledgeGraph) -> int:
         """Ingest a pre-meeting `KnowledgeGraph` into `GraphRetriever` and update core Key Terms."""
         count = self._graph_retriever.ingest(graph)
         self._last_seed_node_id = ""
+        self._last_subgraph = None
+        self._last_silence_gate = None
+        self.unfreeze_subgraph()
+        self._refresh_settled_ledger_locked()
         if count > 0:
             core_terms = graph.select_core_terms(15)
             if core_terms:
@@ -419,6 +574,7 @@ class ContextManager:
             oldest.zero_fill()
         self._compressed_turn_count += drop_count
         self._pending_digest_until_idx = 0
+        self._refresh_settled_ledger_locked()
         self._version += 1
 
         if self._event_bus is not None:
@@ -452,7 +608,9 @@ class ContextManager:
     ) -> dict[str, Any]:
         """Compute exact token breakdown vs the 2048/slot KV-cache ceiling."""
         pinned_tok = estimate_tokens(self.build_pinned_prefix())
-        digest_tok = estimate_tokens(self.active_digest)
+        digest_tok = estimate_tokens(self.active_digest) + estimate_tokens(
+            self.active_settled_ledger
+        )
         recent_tok = self.window_tokens
         sub_txt = self._last_subgraph_formatted if subgraph_text is None else subgraph_text
         subgraph_tok = estimate_tokens(sub_txt) if sub_txt else 0
@@ -541,8 +699,13 @@ class ContextManager:
         self._pending_digest_until_idx = 0
         self._compressed_turn_count = 0
         self._zero_buf(self._active_user_buf)
+        self._zero_buf(self._active_settled_ledger_buf)
         self._promoted_sentence_keys.clear()
         self._last_seed_node_id = ""
+        self._last_subgraph = None
+        self._last_subgraph_formatted = ""
+        self._last_silence_gate = None
+        self.unfreeze_subgraph()
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
         self._cached_chunks_key = ""
@@ -655,6 +818,8 @@ class ContextManager:
         # Safe KV-cache swap boundary when user is idle (listening to Partner)
         if not self._active_user_buf:
             self.apply_pending_digest_if_ready()
+            self.apply_pending_graph_delta(applied_at_turn_end=False)
+            self.unfreeze_subgraph()
         # Emergency hard-limit guard against long opponent monologues without turn.end
         if self.window_tokens > self._window_hard_limit:
             self.evict_if_needed()
@@ -663,6 +828,21 @@ class ContextManager:
         cleaned = strip_fillers(text) or re.sub(r"\s+", " ", text).strip()
         if not cleaned:
             return
+        # Guard against repeated turn commits when live STT keeps carrying an earlier turn's prefix
+        new_key = _sentence_key(cleaned)
+        recent_user_turns = [t for t in self._turns[-4:] if t.role == "user"]
+        for prev in reversed(recent_user_turns):
+            prev_text = prev.text.strip()
+            prev_key = _sentence_key(prev_text)
+            if new_key and prev_key and new_key == prev_key:
+                return
+            if prev_text and cleaned.lower().startswith(prev_text.lower()):
+                suffix = cleaned[len(prev_text) :].strip(" ,;-")
+                if not suffix:
+                    return
+                cleaned = suffix
+                new_key = _sentence_key(cleaned)
+                break
         now = time.monotonic()
         tok = estimate_tokens(cleaned) + 4
         self._turns.append(
@@ -722,6 +902,8 @@ class ContextManager:
                 self._append_user_turn(active_clause)
         self._promoted_sentence_keys.clear()
         self.apply_pending_digest_if_ready(turn_id=turn_id)
+        self.apply_pending_graph_delta(turn_id=turn_id, applied_at_turn_end=True)
+        self.unfreeze_subgraph()
         evicted = self.evict_if_needed(turn_id=turn_id)
         if self._event_bus is not None:
             self.emit_memory_snapshot(turn_id=turn_id)
@@ -814,7 +996,8 @@ class ContextManager:
                 dialogue_lines.append(f"Me: {sent}")
                 seen_turn_keys.add(skey)
 
-        transcript_block = "\n".join(dialogue_lines) if dialogue_lines else "Partner: Hello."
+        # Never inject a fake `"Partner: Hello."` placeholder (avoids 51% LCP drop on Turn 1).
+        transcript_block = "\n".join(dialogue_lines)
         spoken_clean = re.sub(r"\s+", " ", latest_clause).strip()
         return transcript_block, completed, spoken_clean
 
@@ -863,26 +1046,77 @@ class ContextManager:
             self._cached_chunks = found
         return list(self._cached_chunks[:max_chunks])
 
+    @staticmethod
+    def _detect_utterance_mode(spoken_clean: str) -> str:
+        """Return `'mid_sentence'` if Me paused mid-clause, else `'next_thought'`.
+
+        Live STT engines (e.g., Gemini Live) frequently omit trailing periods on
+        already-complete sentences. Treat clauses with >= 9 words that do not end
+        on a connector/article/preposition/auxiliary as `'next_thought'` so Qwen
+        generates a fresh next sentence instead of emitting a lone `'.'`.
+        """
+        text = (spoken_clean or "").strip()
+        if not text:
+            return "next_thought"
+        if _TERMINAL_SENTENCE_RE.search(text):
+            return "next_thought"
+        if text.endswith((",", ";", ":", "-", "—")):
+            return "mid_sentence"
+        words = [w.strip(".,!?;:\"'()-").lower() for w in text.split() if w.strip(".,!?;:\"'()-")]
+        if len(words) >= 9 and words[-1] not in _MID_SENTENCE_TAIL_WORDS:
+            return "next_thought"
+        return "mid_sentence"
+
+    @staticmethod
+    def _compact_anchor(anchor: str, *, max_words: int = 16, max_chars: int = 110) -> str:
+        cleaned = re.sub(r"\s+", " ", (anchor or "")).strip(" -*•\t\"'")
+        if not cleaned:
+            return ""
+        words = cleaned.split()
+        if len(words) > max_words:
+            cleaned = " ".join(words[:max_words]).rstrip(",;:-")
+        if len(cleaned) > max_chars:
+            cleaned = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(",;:-")
+        return cleaned
+
     def _build_shared_head_internal(
         self,
         spoken_prefix: str | None = None,
         *,
         turn_id: int | None = None,
         emit_retrieval: bool = True,
-    ) -> tuple[str, RetrievedSubgraph | None, list[RetrievedChunk]]:
-        """Assemble unified `shared_head` (identical across all 3 slots for >95% KV-cache reuse)."""
+        freeze_tier3: bool = True,
+    ) -> tuple[str, RetrievedSubgraph | None, list[RetrievedChunk], str]:
+        """Assemble volatility-ordered 5-tier `shared_head` (byte-identical across all 3 slots):
+
+        - Tier 0 (Immutable): Pinned Prefix (System + Today + Notes + Core Terms)
+        - Tier 1 (Slow swap at TURN_END): Running Digest + Settled Agreements (`change:final` ledger)
+        - Tier 2 (Append-only): Recent Verbatim Turns (no fake `Partner: Hello.` placeholder)
+        - Tier 3 (Turn-Frozen <= 150 tok): Active Subgraph (plain natural text, frozen mid-turn)
+        - Tier 4 (Ephemeral tail): `Me (speaking now)` (+ per-slot `Direction` appended by caller)
+        """
         pinned = self.build_pinned_prefix()
         transcript_block, completed, spoken_clean = self._prepare_dialogue_and_spoken(spoken_prefix)
+
+        # Tier 1: Running Digest + change:final Settled Agreements (swapped ONLY at TURN_END)
+        tier1_parts: list[str] = []
         digest_text = self.active_digest
-        digest_block = f"Earlier Conversation Digest:\n{digest_text}\n\n" if digest_text else ""
+        if digest_text:
+            tier1_parts.append(f"Earlier Conversation Digest:\n{digest_text}")
+        settled_ledger = self.active_settled_ledger
+        if settled_ledger:
+            tier1_parts.append(f"Settled Agreements:\n{settled_ledger}")
+        tier1_block = ("\n\n".join(tier1_parts) + "\n\n") if tier1_parts else ""
 
         subgraph: RetrievedSubgraph | None = None
         fallback_chunks: list[RetrievedChunk] = []
         context_block = ""
+        graph_query = ""
 
         if self._graph_retriever.has_graph:
             opp_turn = self.latest_opponent_turn()
             prev_user = completed[-1] if completed else self.latest_user_turn()
+            spoken_terms: list[str] = []
             if spoken_clean:
                 raw_terms = re.findall(r"[a-z0-9]{3,}", spoken_clean.lower())
                 spoken_terms = [t for t in raw_terms if t not in _CACHE_KEY_STOP]
@@ -893,15 +1127,71 @@ class ContextManager:
             else:
                 graph_query = f"{opp_turn} {prev_user}".strip()
 
-            subgraph = self._graph_retriever.retrieve_subgraph(
-                graph_query,
-                prev_seed_id=self._last_seed_node_id,
-                max_neighbors=2,
-                max_tokens=MAX_SUBGRAPH_TOKENS,
-                turn_id=turn_id,
-                emit_event=emit_retrieval,
+            can_reuse_frozen = (
+                freeze_tier3
+                and self._frozen_subgraph_valid
+                and self._frozen_subgraph is not None
+                and bool(spoken_clean)
+                and self._frozen_query_has_topic
+                and not emit_retrieval
             )
-            if subgraph is not None:
+            if can_reuse_frozen:
+                subgraph = self._frozen_subgraph
+            else:
+                fresh = self._graph_retriever.retrieve_subgraph(
+                    graph_query,
+                    prev_seed_id=self._last_seed_node_id,
+                    max_neighbors=2,
+                    max_tokens=MAX_SUBGRAPH_TOKENS,
+                    turn_id=turn_id,
+                    emit_event=emit_retrieval,
+                )
+                if (
+                    freeze_tier3
+                    and self._frozen_subgraph_valid
+                    and self._frozen_subgraph is not None
+                    and fresh is not None
+                    and not fresh.out_of_doc
+                    and fresh.seed_node_id == self._frozen_subgraph.seed_node_id
+                    and bool(spoken_clean)
+                ):
+                    # Preserve exact frozen Tier 3 bytes for KV-cache hit while updating metadata/anchors
+                    subgraph = RetrievedSubgraph(
+                        seed_node_id=fresh.seed_node_id,
+                        seed_title=fresh.seed_title,
+                        neighbor_ids=fresh.neighbor_ids,
+                        formatted=self._frozen_subgraph.formatted,
+                        seed_unsaid_fact=fresh.seed_unsaid_fact,
+                        neighbor_hints=fresh.neighbor_hints,
+                        active_terms=fresh.active_terms,
+                        source_labels=fresh.source_labels,
+                        seed_node_type=fresh.seed_node_type,
+                        slot_anchors=fresh.slot_anchors,
+                        max_cosine=fresh.max_cosine,
+                        max_relevance=fresh.max_relevance,
+                        top_bm25=fresh.top_bm25,
+                        embed_backend=fresh.embed_backend,
+                        used_topic_inertia=fresh.used_topic_inertia,
+                        out_of_doc=fresh.out_of_doc,
+                        confidence=fresh.confidence,
+                        has_active_gap=fresh.has_active_gap,
+                        has_settled_final=fresh.has_settled_final,
+                        active_gap_pairs=fresh.active_gap_pairs,
+                    )
+                else:
+                    subgraph = fresh
+                    if (
+                        freeze_tier3
+                        and fresh is not None
+                        and not fresh.out_of_doc
+                        and bool(spoken_clean)
+                    ):
+                        self._frozen_subgraph = fresh
+                        self._frozen_subgraph_valid = True
+                        self._frozen_query_has_topic = len(spoken_terms) >= 2
+
+            self._last_subgraph = subgraph
+            if subgraph is not None and not subgraph.out_of_doc:
                 self._last_seed_node_id = subgraph.seed_node_id
                 self._last_subgraph_formatted = subgraph.formatted or ""
                 if subgraph.formatted:
@@ -909,6 +1199,7 @@ class ContextManager:
             else:
                 self._last_subgraph_formatted = ""
         elif self._retriever.chunk_count > 0:
+            self._last_subgraph = None
             fallback_chunks = self._retrieve_fallback_chunks(spoken_clean, completed, max_chunks=2)
             if fallback_chunks:
                 combined = _truncate_multiline_to_tokens(
@@ -921,15 +1212,20 @@ class ContextManager:
             else:
                 self._last_subgraph_formatted = ""
         else:
+            self._last_subgraph = None
             self._last_subgraph_formatted = ""
 
-        speaking_line = f"\n\nMe (speaking now): {spoken_clean}" if spoken_clean else ""
+        # Tier 2: append-only conversation history (empty header stays constant until Turn 1 appends).
+        # Note: `Me (speaking now)` is seeded right after `<|im_start|>assistant\n` in `slot_tail`
+        # so the Instruct model continues in Me's own voice (never replying to Me as Partner/assistant)
+        # AND `shared_head` stays 100% immutable across mid-turn STT deltas for maximum KV-cache hit.
+        convo_block = f"Conversation so far:\n{transcript_block}" if transcript_block else "Conversation so far:"
         shared_head = (
             f"<|im_start|>system\n{pinned}<|im_end|>\n"
-            f"<|im_start|>user\n{digest_block}Conversation so far:\n{transcript_block}"
-            f"{context_block}{speaking_line}"
+            f"<|im_start|>user\n{tier1_block}{convo_block}"
+            f"{context_block}"
         )
-        return shared_head, subgraph, fallback_chunks
+        return shared_head, subgraph, fallback_chunks, graph_query
 
     def build_shared_head(
         self,
@@ -938,13 +1234,13 @@ class ContextManager:
         turn_id: int | None = None,
         emit_retrieval: bool = True,
     ) -> tuple[str, RetrievedSubgraph | None]:
-        """Build the unified `shared_head` prompt prefix + active 1-hop `RetrievedSubgraph`.
+        """Build the unified 5-tier `shared_head` prompt prefix + active 1-hop `RetrievedSubgraph`.
 
-        Contains Pinned Prefix + Running Digest + Recent Verbatim Turns + SINGLE Active 1-hop
-        Subgraph (`<= 220 tok`, identical across all 3 GPU slots) + `Me (speaking now)`.
-        Used directly by background prefill and `build_intent_branch_prompts()`.
+        Contains Tier 0 Pinned Prefix + Tier 1 Running Digest & Settled Ledger + Tier 2 Recent
+        Verbatim Turns + Tier 3 Turn-Frozen Active 1-hop Subgraph (`<= 150 tok`) + Tier 4
+        `Me (speaking now)`. Used directly by background prefill and `build_intent_branch_prompts()`.
         """
-        shared_head, subgraph, _ = self._build_shared_head_internal(
+        shared_head, subgraph, _, _ = self._build_shared_head_internal(
             spoken_prefix, turn_id=turn_id, emit_retrieval=emit_retrieval
         )
         return shared_head, subgraph
@@ -956,29 +1252,101 @@ class ContextManager:
         num_slots: int = 3,
         turn_id: int | None = None,
         n_predict: int = 40,
+        stage: str | None = None,
+        utterance_mode: str | None = None,
+        emit_silence_event: bool = True,
+        emit_retrieval: bool = True,
     ) -> list[SlotPrompt]:
-        """Build 1..3 parallel slot prompts sharing the exact `shared_head` KV-cache prefix.
+        """Build 0..3 parallel slot prompts sharing the exact `shared_head` KV-cache prefix.
 
-        All 3 slots share 95%+ of the prompt (including the SINGLE Active 1-hop Subgraph),
-        differing ONLY in a compact ~25-30 token per-slot role suffix:
-        - Slot 0 (`Tiếp ý`): continue/complete Me's point directly using an uncovered seed fact.
-        - Slot 1 (`Mở rộng`): add one concrete technical detail, feature, or reason from a neighbor.
-        - Slot 2 (`Bước tiếp`): share practical impact, next step, or brief follow-up question.
+        - **Pure Silence Gate**: When a KnowledgeGraph is loaded and retrieval reports
+          `out_of_doc=True`, emits `silence.gate` and returns `[]` (0 branches) so
+          `BranchEngine` abstains cleanly without fabricating answers.
+        - **Stage-Adaptive Roles**: When `stage` (`present|qa|negotiate|close`) is provided,
+          tailors all 3 slot labels & directions to the active meeting stage while keeping
+          `shared_head` 100% byte-identical across slots. Passing `stage=None` preserves
+          legacy role labels (`Tiếp ý`, `Mở rộng`, `Bước tiếp`) for backward compatibility.
+        - **Per-Slot Anchors & Utterance Mode**: Injects each slot's grounded anchor from
+          `subgraph.slot_anchors` and `mid_sentence` vs `next_thought` continuation rule
+          inside the compact `Direction:` tail.
         """
         slots = max(1, min(3, num_slots))
-        shared_head, subgraph, fallback_chunks = self._build_shared_head_internal(
-            spoken_prefix, turn_id=turn_id
+        shared_head, subgraph, fallback_chunks, graph_query = self._build_shared_head_internal(
+            spoken_prefix, turn_id=turn_id, emit_retrieval=emit_retrieval
         )
 
+        # Pure Silence Gate: abstain (0 slot prompts) when graph is loaded and query is out-of-doc
+        if self._graph_retriever.has_graph and subgraph is not None and subgraph.out_of_doc:
+            silence_payload: dict[str, Any] = {
+                "turn_id": turn_id,
+                "abstained": True,
+                "reason": "out_of_doc",
+                "embed_backend": subgraph.embed_backend,
+                "top_cosine": round(float(subgraph.max_cosine), 4),
+                "top_bm25": round(float(subgraph.top_bm25), 4),
+                "topic_inertia_active": bool(subgraph.used_topic_inertia),
+                "query": graph_query,
+            }
+            self._last_silence_gate = silence_payload
+            if self._event_bus is not None and emit_silence_event:
+                self._event_bus.emit("silence.gate", silence_payload, turn_id=turn_id)
+            return []
+
+        if self._graph_retriever.has_graph and subgraph is not None:
+            self._last_silence_gate = {
+                "turn_id": turn_id,
+                "abstained": False,
+                "reason": "in_doc",
+                "embed_backend": subgraph.embed_backend,
+                "top_cosine": round(float(subgraph.max_cosine), 4),
+                "top_bm25": round(float(subgraph.top_bm25), 4),
+                "topic_inertia_active": bool(subgraph.used_topic_inertia),
+                "query": graph_query,
+            }
+        else:
+            self._last_silence_gate = None
+
+        raw_spoken = (
+            spoken_prefix
+            if spoken_prefix is not None
+            else self._active_user_buf.decode("utf-8", errors="replace")
+        )
+        spoken_clean = re.sub(r"\s+", " ", strip_fillers(raw_spoken)).strip()
+        completed_sents, latest_clause = split_completed_sentences(spoken_clean)
+        latest_clause = re.sub(r"\s+", " ", latest_clause).strip()
+        just_said = (
+            latest_clause
+            or (completed_sents[-1] if completed_sents else "")
+            or self.latest_user_turn()
+        )
+        just_said_compact = self._compact_anchor(just_said, max_words=18, max_chars=120)
+        mode = utterance_mode or self._detect_utterance_mode(latest_clause)
+        mode_lead = (
+            "Finish Me's exact sentence naturally without repeating the opener."
+            if mode == "mid_sentence"
+            else "Say the next spoken sentence aloud as Me, flowing naturally from what you just said."
+        )
+        # CRITICAL for Qwen2.5 BPE & EOS behavior:
+        # 1. ONLY seed `latest_clause` after `<|im_start|>assistant\n` when `mode == "mid_sentence"`.
+        #    When `mode == "next_thought"` (`latest_clause` already ends with `.` / `!` / `?`),
+        #    seeding a finished sentence makes Qwen2.5-3B think the 1-sentence instruction is
+        #    already satisfied and immediately emit `<|im_end|>` (predicted_n=1, empty output!).
+        # 2. NEVER append a trailing ASCII space here — English word tokens carry their own
+        #    leading space (" It", " We"); a trailing space biases sampling toward bare digits.
+        assistant_seed = latest_clause if (mode == "mid_sentence" and latest_clause) else ""
+
         def _make_tail(direction: str) -> str:
-            return f"\nDirection: {direction}<|im_end|>\n<|im_start|>assistant\n"
+            return f"\n{direction}<|im_end|>\n<|im_start|>assistant\n{assistant_seed}"
 
         def _make_prompt(direction: str) -> str:
             return f"{shared_head}{_make_tail(direction)}"
 
         has_context = subgraph is not None or bool(fallback_chunks)
 
+        # Resolve per-slot grounded anchors (Layer 3)
+        anchors: list[str] = ["", "", ""]
         if subgraph is not None:
+            raw_anchors = [a for a in (subgraph.slot_anchors or []) if a and a.strip()]
             seed_snip = subgraph.seed_unsaid_fact or subgraph.seed_title
             nbr_snip_1 = subgraph.neighbor_hints[0] if subgraph.neighbor_hints else seed_snip
             nbr_snip_2 = (
@@ -986,61 +1354,41 @@ class ContextManager:
                 if len(subgraph.neighbor_hints) > 1
                 else nbr_snip_1
             )
-            role_specs = (
-                (
-                    "Tiếp ý",
-                    "Continue Me's current point directly using an unsaid main-topic detail with a clear reason (1-2 short natural sentences, 12-22 words, no repetition).",
-                    seed_snip,
-                ),
-                (
-                    "Mở rộng",
-                    "Expand with one concrete detail, feature, or mechanism from a related topic above (1-2 short natural sentences, 12-22 words).",
-                    nbr_snip_1,
-                ),
-                (
-                    "Bước tiếp",
-                    "Share practical impact, a clear next step, or a brief follow-up question for Partner (1-2 short natural sentences, 12-22 words).",
-                    nbr_snip_2,
-                ),
-            )
+            fallback_anchors = [seed_snip, nbr_snip_1, nbr_snip_2]
+            for i in range(3):
+                anchors[i] = raw_anchors[i] if i < len(raw_anchors) else fallback_anchors[i]
         elif fallback_chunks:
             snip_0 = fallback_chunks[0].snippet
             snip_1 = fallback_chunks[1].snippet if len(fallback_chunks) > 1 else snip_0
-            role_specs = (
-                (
-                    "Tiếp ý",
-                    "Continue Me's current point directly using a concrete fact from the context above (1-2 short natural sentences, 12-22 words, no repetition).",
-                    snip_0,
-                ),
-                (
-                    "Mở rộng",
-                    "Expand with one concrete detail, reason, or mechanism from the context above (1-2 short natural sentences, 12-22 words).",
-                    snip_1,
-                ),
-                (
-                    "Bước tiếp",
-                    "Share practical impact, a clear next step, or a brief follow-up question for Partner (1-2 short natural sentences, 12-22 words).",
-                    snip_0,
-                ),
-            )
-        else:
-            role_specs = (
-                (
-                    "Tiếp ý",
-                    "Continue Me's current point directly with a concrete reason or detail (1-2 short natural sentences, 12-22 words, no repetition).",
-                    "",
-                ),
-                (
-                    "Mở rộng",
-                    "Expand with one concrete example, mechanism, or supporting detail (1-2 short natural sentences, 12-22 words).",
-                    "",
-                ),
-                (
-                    "Bước tiếp",
-                    "Share practical impact, a clear next step, or a brief follow-up question for Partner (1-2 short natural sentences, 12-22 words).",
-                    "",
-                ),
-            )
+            anchors = [snip_0, snip_1, snip_0]
+
+        resolved_stage = stage if (stage in VALID_STAGES) else "present"
+        stage_directives = _STAGE_SLOT_DIRECTIVES[resolved_stage]
+        use_legacy_labels = stage is None
+
+        role_specs: list[tuple[str, str, str]] = []
+        for idx in range(slots):
+            stage_label, stage_goal = stage_directives[min(idx, len(stage_directives) - 1)]
+            label = _LEGACY_ROLE_LABELS[idx] if use_legacy_labels else stage_label
+            anchor_full = anchors[idx]
+            anchor_compact = self._compact_anchor(anchor_full)
+            if anchor_compact:
+                if mode == "mid_sentence":
+                    direction = (
+                        f"Next point: \"{anchor_compact}\"\n"
+                        f"Direction: Finish Me's current sentence naturally (6-12 words) using only Next point."
+                    )
+                else:
+                    just_said_line = f"Just said: \"{just_said_compact}\"\n" if just_said_compact else ""
+                    direction = (
+                        f"{just_said_line}"
+                        f"Next point: \"{anchor_compact}\"\n"
+                        f"Direction: Continue speaking naturally in 1 short spoken sentence (8-16 words) covering Next point."
+                    )
+            else:
+                just_said_line = f"Just said: \"{just_said_compact}\"\n" if (mode != "mid_sentence" and just_said_compact) else ""
+                direction = f"{just_said_line}Direction: {mode_lead} {stage_goal} (1 short spoken sentence, 8-16 words)."
+            role_specs.append((label, direction, anchor_full))
 
         built = [
             SlotPrompt(
@@ -1120,6 +1468,7 @@ class ContextManager:
         self._zero_buf(self._active_user_buf)
         self._zero_buf(self._active_digest_buf)
         self._zero_buf(self._pending_digest_buf)
+        self._zero_buf(self._active_settled_ledger_buf)
         self._pending_digest_until_idx = 0
         self._compressed_turn_count = 0
         self._vocab_terms.clear()
@@ -1127,7 +1476,10 @@ class ContextManager:
         self._graph_retriever.wipe()
         self._retriever.wipe()
         self._last_seed_node_id = ""
+        self._last_subgraph = None
         self._last_subgraph_formatted = ""
+        self._last_silence_gate = None
+        self.unfreeze_subgraph()
         self._cached_excerpt_turn = ""
         self._cached_excerpt = ""
         self._cached_chunks_key = ""

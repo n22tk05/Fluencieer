@@ -55,7 +55,66 @@ STOP_WORDS: frozenset[str] = WEAK_STARTERS | DANGLING_ENDINGS | {"we", "i", "it"
 _CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 _UNMATCHED_OPEN_PAREN_TAIL_RE = re.compile(r"\s*\([^)]*$")
 _SPEAKER_PREFIX_RE = re.compile(r"^(?:Me|Partner|User|Assistant)\s*:\s*", re.IGNORECASE)
+_SLIDE_LABEL_PREFIX_RE = re.compile(
+    r"^(?:new\s+feature|feature|update|key\s+point|summary|note|overview|"
+    r"highlight|takeaway|point|tip|action\s+item|next\s+step|status|recap|detail)"
+    r"\s*:\s*",
+    re.IGNORECASE,
+)
+_CHATBOT_ACK_PREFIX_RE = re.compile(
+    r"^(?:sure\s+thing|sure|certainly|of\s+course|absolutely|no\s+problem|got\s+it|great\s+question)"
+    r"\s*[!,.\-:]+\s*",
+    re.IGNORECASE,
+)
 _TRUNCATED_ISO_DATE_RE = re.compile(r"^20\d{2}-\d{1,2}$")
+
+
+def strip_chatbot_ack_prefix(text: str) -> str:
+    """Remove chatbot-reply openers ('Sure,', 'Sure thing!', 'Of course,') so output reads as Me speaking."""
+    cleaned = text.strip()
+    for _ in range(2):
+        m = _CHATBOT_ACK_PREFIX_RE.match(cleaned)
+        if not m:
+            break
+        rest = cleaned[m.end() :].strip()
+        if len(rest.split()) >= 3:
+            cleaned = rest[0].upper() + rest[1:] if rest else rest
+        else:
+            break
+    return cleaned
+
+# Presentation / transition opener patterns for immediate user-opener echo guard
+_USER_OPENER_LEAD_RE = re.compile(
+    r"^(?:(?:okay|ok|alright|so|well|now|next|first|today)[\s,]+)*"
+    r"(?:i(?:\s+will|'ll|\s+am\s+going\s+to|'m\s+going\s+to|\s+want\s+to|\s+would\s+like\s+to|'d\s+like\s+to)"
+    r"|we(?:\s+will|'ll|\s+are\s+going\s+to|'re\s+going\s+to|\s+want\s+to)"
+    r"|let\s+me|let(?:'s|\s+us))\s+"
+    r"(?:introduce|show|walk|talk\s+about|explain|present|cover|share|tell|go\s+over|dive\s+into|discuss|focus\s+on)\b",
+    re.IGNORECASE,
+)
+_CANDIDATE_OPENER_LEAD_RE = re.compile(
+    r"^(?:(?:sure|okay|ok|alright|got\s+it|right)[\s,]+)*"
+    r"(?:(?:now|next|first|so|today)\s+)*"
+    r"(?:i(?:\s+will|'ll|\u2019ll|\s+am\s+going\s+to|\s+want\s+to|'d\s+like\s+to|\u2019d\s+like\s+to)"
+    r"|we(?:\s+will|'ll|\u2019ll|\s+are\s+going\s+to)"
+    r"|let\s+me|let(?:'s|\u2019s|\s+us))\s+"
+    r"(?:show(?:\s+you)?|introduce(?:\s+to\s+you)?|tell\s+you(?:\s+about)?|"
+    r"walk(?:\s+you)?\s+through|talk\s+about|dive\s+into|explain|present|share|cover|"
+    r"go\s+over|discuss|focus\s+on)\s+(?:how\s+|about\s+)?",
+    re.IGNORECASE,
+)
+_BAD_STRIPPED_STARTERS: frozenset[str] = frozenset(
+    {"how", "what", "why", "whether", "about", "to", "of", "in", "for", "on", "with", "at", "by", "from", "into"}
+)
+_CONTRACTIONS_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bi['\u2019]ll\b", re.IGNORECASE), "i will"),
+    (re.compile(r"\bwe['\u2019]ll\b", re.IGNORECASE), "we will"),
+    (re.compile(r"\blet['\u2019]s\b", re.IGNORECASE), "let us"),
+    (re.compile(r"\bi['\u2019]m\b", re.IGNORECASE), "i am"),
+    (re.compile(r"\bwe['\u2019]re\b", re.IGNORECASE), "we are"),
+    (re.compile(r"\bit['\u2019]s\b", re.IGNORECASE), "it is"),
+    (re.compile(r"\bi['\u2019]d\b", re.IGNORECASE), "i would"),
+)
 
 
 _VALID_TWO_LETTER_ACRONYMS: frozenset[str] = frozenset(
@@ -94,6 +153,120 @@ def strip_unmatched_parens(text: str) -> str:
     return text
 
 
+def _capitalize_sentence_start(text: str) -> str:
+    """Capitalize first letter after stripping a prefix without breaking camelCase like `iOS`."""
+    if not text:
+        return text
+    if text[0].islower() and (len(text) == 1 or not text[1].isupper()):
+        return text[0].upper() + text[1:]
+    return text
+
+
+def strip_slide_label_prefix(text: str) -> str:
+    """Strip presentation/slide label prefixes (`New feature:`, `Update:`, `Key point:`, etc.)."""
+    cleaned = text.strip()
+    while cleaned:
+        updated = _SLIDE_LABEL_PREFIX_RE.sub("", cleaned).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    if cleaned and cleaned != text.strip():
+        cleaned = _capitalize_sentence_start(cleaned)
+    return cleaned
+
+
+def _expand_contractions_norm(text: str) -> list[str]:
+    low = text.lower()
+    for pat, repl in _CONTRACTIONS_MAP:
+        low = pat.sub(repl, low)
+    return re.findall(r"[a-z0-9]+", low)
+
+
+def strip_echoed_opener(text: str, spoken_prefix: str) -> str:
+    """Strip redundant opener echoing the user's immediate spoken clause.
+
+    Examples:
+    - User: `"Okay. Now I will introduce to you a"`
+      Candidate: `"Now I'll show you Fluencieer's hybrid local Side Panel..."`
+      -> `"Fluencieer's hybrid local Side Panel..."`
+    - User: `"So now we will talk about"`
+      Candidate: `"So now we will talk about how Fluencieer keeps docs local."`
+      -> `"Fluencieer keeps docs local."`
+
+    Preserves meaning strictly: never strips if the remainder would be `< 3` words or
+    begin with a dangling bare preposition/interrogative.
+    """
+    if not text or not spoken_prefix:
+        return text
+    cand = text.strip()
+    # Extract the user's latest active clause (after the last sentence-ending punctuation)
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", spoken_prefix.strip()) if p.strip()]
+    active_user = parts[-1] if parts else spoken_prefix.strip()
+    if not active_user:
+        return cand
+
+    # 1. Semantic presentation/transition opener echo (e.g. "Now I will introduce" -> "Now I'll show you")
+    if _USER_OPENER_LEAD_RE.search(active_user):
+        m_cand = _CANDIDATE_OPENER_LEAD_RE.match(cand)
+        if m_cand:
+            rem = cand[m_cand.end() :].lstrip(",;:- ").strip()
+            rem_words = rem.split()
+            if (
+                len(rem_words) >= 4
+                and rem_words[0].strip(".,!?\"'").lower() not in _BAD_STRIPPED_STARTERS
+            ):
+                return _capitalize_sentence_start(rem)
+
+    # 2. Literal full-opener echo: candidate literally repeats the user's entire active opener
+    # clause (>= 3 normalized words, ending in a transition/preposition or starting with a
+    # discourse cue), e.g. "So now we will talk about" -> "So now we will talk about how ..."
+    # Never strips partial subject+verb overlaps like "We fixed the bug" vs "We fixed the checkout...".
+    user_toks = _expand_contractions_norm(active_user)
+    cand_toks = _expand_contractions_norm(cand)
+    if len(user_toks) >= 3 and len(cand_toks) >= 6:
+        skip_fillers = {"okay", "ok", "so", "well", "alright", "sure"}
+        u_start = 0
+        while u_start < len(user_toks) - 3 and user_toks[u_start] in skip_fillers:
+            u_start += 1
+        u_cmp = user_toks[u_start:]
+        c_start = 0
+        while c_start < len(cand_toks) - 4 and cand_toks[c_start] in skip_fillers:
+            c_start += 1
+        c_cmp = cand_toks[c_start:]
+        match_len = 0
+        for ut, ct in zip(u_cmp, c_cmp):
+            if ut == ct:
+                match_len += 1
+            else:
+                break
+        discourse_openers = {"now", "next", "first", "today", "let"}
+        trailing_connectors = {"about", "on", "of", "with", "into", "for", "how", "that", "to"}
+        is_full_opener_repeat = (
+            len(u_cmp) >= 3
+            and match_len == len(u_cmp)
+            and (u_cmp[0] in discourse_openers or u_cmp[-1] in trailing_connectors)
+        )
+        if is_full_opener_repeat:
+            target_norm_count = c_start + match_len
+            consumed = 0
+            cut_pos = 0
+            for m_tok in re.finditer(r"\S+", cand):
+                consumed += len(_expand_contractions_norm(m_tok.group(0)))
+                cut_pos = m_tok.end()
+                if consumed >= target_norm_count:
+                    break
+            rem = cand[cut_pos:].lstrip(",;:- ").strip()
+            rem = re.sub(r"^(?:how|about|that)\s+", "", rem, flags=re.IGNORECASE).strip()
+            rem_words = rem.split()
+            if (
+                len(rem_words) >= 4
+                and rem_words[0].strip(".,!?\"'").lower() not in _BAD_STRIPPED_STARTERS
+            ):
+                return _capitalize_sentence_start(rem)
+
+    return cand
+
+
 def clean_cut_branch(raw_text: str, hit_length_limit: bool, *, max_words: int = 8) -> str:
     """Anti-Dangling Clean-Cut (< 1ms):
 
@@ -120,6 +293,7 @@ def clean_cut_branch(raw_text: str, hit_length_limit: bool, *, max_words: int = 
     # Strip raw Markdown backticks / bold markers and normalize em/en-dashes for spoken teleprompter
     text = text.replace("`", "").replace("**", "")
     text = re.sub(r"\s*[—–]\s*", ", ", text).lstrip(",;:- ").strip()
+    text = strip_slide_label_prefix(text)
     if not text or contains_cjk(text):
         return ""
 
@@ -186,8 +360,15 @@ def clean_complete_sentence(
     *,
     max_words: int = 18,
     max_sentences: int = 1,
+    spoken_prefix: str = "",
 ) -> str:
-    """Clean standalone complete spoken cue sentence(s) (clean punctuation, no leaks)."""
+    """Clean standalone complete spoken cue sentence(s) (clean punctuation, no leaks).
+
+    Strips speaker labels, slide/label prefixes (`New feature:`, `Update:`, `Key point:`,
+    `Summary:`, `Note:`, `Overview:`), and immediate echoed user openers when `spoken_prefix`
+    is provided. Treats `max_words` strictly as a final safety ceiling after complete
+    sentence/clause boundaries so intended meaning is never distorted.
+    """
     text = raw_text.strip()
     if not text:
         return ""
@@ -205,6 +386,10 @@ def clean_complete_sentence(
         return ""
     text = text.replace("`", "").replace("**", "")
     text = re.sub(r"\s*[—–]\s*", ", ", text).strip().strip('"').strip("'").lstrip(",;:- ").strip()
+    text = strip_slide_label_prefix(text)
+    text = strip_chatbot_ack_prefix(text)
+    if spoken_prefix:
+        text = strip_echoed_opener(text, spoken_prefix)
     if not text or contains_cjk(text):
         return ""
     text = strip_unmatched_parens(text)
@@ -257,7 +442,16 @@ def clean_complete_sentence(
     if hit_length_limit and not has_punct and len(words) > 4:
         words.pop()
     if len(words) > max_words:
-        words = words[:max_words]
+        # Final safety ceiling only: prefer cutting at a natural clause boundary near max_words
+        # before falling back to a hard word cap so meaning is preserved whenever possible.
+        capped = words[:max_words]
+        clause_cut: int | None = None
+        min_clause_idx = max(4, max_words - 7)
+        for idx in range(len(capped) - 1, min_clause_idx - 1, -1):
+            if capped[idx].endswith((",", ";")):
+                clause_cut = idx + 1
+                break
+        words = capped[:clause_cut] if clause_cut is not None else capped
         has_punct = False
         punct = ""
 

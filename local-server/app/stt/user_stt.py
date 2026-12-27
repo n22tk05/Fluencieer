@@ -727,4 +727,5 @@ def create_user_stt(
         diagnostics,
         on_transcript=on_transcript,
         on_degraded_change=on_degraded_change,
+        event_bus=event_bus,
     )

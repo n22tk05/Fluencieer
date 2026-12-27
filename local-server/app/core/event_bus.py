@@ -204,7 +204,12 @@ def redact_secrets(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
         for raw_k, raw_v in value.items():
             k = str(raw_k)
             if _is_sensitive_key(k):
-                result[k] = REDACTED if raw_v not in (None, "") else ""
+                # Preserve numeric metrics/scores (e.g., hotword scores["TOKEN"] = 7.85)
+                # while still redacting all string/bytes/object secret values.
+                if not isinstance(raw_v, bool) and isinstance(raw_v, (int, float)):
+                    result[k] = raw_v if math.isfinite(raw_v) else None
+                else:
+                    result[k] = REDACTED if raw_v not in (None, "") else ""
             elif k.lower() in {"url", "endpoint", "ws_url", "request_url"} and isinstance(raw_v, str):
                 result[k] = sanitize_url(redact_string(raw_v, extra_secrets))
             else:
@@ -222,11 +227,12 @@ def redact_secrets(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
     return redact_string(str(value), extra_secrets)
 
 
-def _new_turn_record(turn_id: int, ts_ms: int) -> dict[str, Any]:
+def _new_turn_record(turn_id: int, ts_ms: int, stage: str = "present") -> dict[str, Any]:
     return {
         "turn_id": turn_id,
         "started_ts_ms": ts_ms,
         "updated_ts_ms": ts_ms,
+        "stage": stage,
         "partner_final": None,
         "translation": None,
         "user_interims": [],
@@ -242,6 +248,9 @@ def _new_turn_record(turn_id: int, ts_ms: int) -> dict[str, Any]:
         "latest_branches": None,
         "branch_locked": None,
         "adoption": None,
+        "silence_gate": None,
+        "change_transitions": [],
+        "graph_deltas": [],
         "bookmarked": False,
         "bookmark_note": "",
         "raw_events": [],
@@ -478,6 +487,11 @@ class SessionEventBus:
         self._latest_health: dict[str, Any] | None = None
         self._window_stats: dict[str, Any] | None = None
         self._turn_state: str = "IDLE"
+        self._current_stage: str = "present"
+        self._stage_history: list[dict[str, Any]] = []
+        self._graph_deltas: list[dict[str, Any]] = []
+        self._change_transitions: list[dict[str, Any]] = []
+        self._silence_gates: list[dict[str, Any]] = []
 
     @property
     def enabled(self) -> bool:
@@ -653,6 +667,11 @@ class SessionEventBus:
         self._latest_health = None
         self._window_stats = None
         self._turn_state = "IDLE"
+        self._current_stage = "present"
+        self._stage_history.clear()
+        self._graph_deltas.clear()
+        self._change_transitions.clear()
+        self._silence_gates.clear()
 
     def emit(
         self,
@@ -916,7 +935,7 @@ class SessionEventBus:
     def _get_or_create_turn_locked(self, turn_id: int, ts_ms: int) -> dict[str, Any]:
         rec = self._turns.get(turn_id)
         if rec is None:
-            rec = _new_turn_record(turn_id, ts_ms)
+            rec = _new_turn_record(turn_id, ts_ms, stage=self._current_stage)
             # Apply pre-existing bookmark if any
             bm = self._bookmarks.get(str(turn_id))
             if bm is not None:
@@ -1115,6 +1134,74 @@ class SessionEventBus:
                 if existing_turn is not None:
                     existing_turn["bookmarked"] = is_bm
                     existing_turn["bookmark_note"] = note_str
+        elif etype == "stage.changed":
+            new_stage = str(payload.get("stage", "")).strip()
+            if new_stage:
+                self._current_stage = new_stage
+            entry = {**payload, "seq": seq, "ts_ms": ts_ms, "turn_id": turn_id}
+            self._stage_history.append(entry)
+            if len(self._stage_history) > _MAX_DIGEST_HISTORY:
+                del self._stage_history[0]
+            if turn_rec is not None and new_stage:
+                turn_rec["stage"] = new_stage
+        elif etype == "graph.delta_applied":
+            entry = {
+                **{k: v for k, v in payload.items() if k != "graph"},
+                "seq": seq,
+                "ts_ms": ts_ms,
+                "turn_id": turn_id,
+            }
+            self._graph_deltas.append(entry)
+            if len(self._graph_deltas) > _MAX_DIGEST_HISTORY:
+                del self._graph_deltas[0]
+            if turn_rec is not None:
+                turn_rec["graph_deltas"].append(entry)
+            # Keep RAM graph snapshot synchronized for mid-session WebSocket hydration
+            updated_graph = payload.get("graph")
+            if isinstance(updated_graph, dict):
+                nodes = updated_graph.get("nodes")
+                edges = updated_graph.get("edges")
+                if self._graph is None:
+                    self._graph = {
+                        "builder": updated_graph.get("builder", "live_delta"),
+                        "fallback_reason": None,
+                        "build_ms": 0.0,
+                        "embed_ms": 0.0,
+                        "embed_backend": "bm25_only",
+                        "nodes": copy.deepcopy(nodes) if isinstance(nodes, list) else [],
+                        "edges": copy.deepcopy(edges) if isinstance(edges, list) else [],
+                    }
+                else:
+                    if isinstance(nodes, list):
+                        self._graph["nodes"] = copy.deepcopy(nodes)
+                    if isinstance(edges, list):
+                        self._graph["edges"] = copy.deepcopy(edges)
+        elif etype == "change.transition":
+            entry = {**payload, "seq": seq, "ts_ms": ts_ms, "turn_id": turn_id}
+            self._change_transitions.append(entry)
+            if len(self._change_transitions) > _MAX_DIGEST_HISTORY:
+                del self._change_transitions[0]
+            if turn_rec is not None:
+                turn_rec["change_transitions"].append(entry)
+            if self._graph is not None:
+                target_nid = payload.get("node_id")
+                to_change = payload.get("to_change")
+                if target_nid and isinstance(to_change, str):
+                    for node in self._graph.get("nodes", []):
+                        if isinstance(node, dict) and node.get("id") == target_nid:
+                            node["change"] = to_change
+                            if payload.get("doc_value"):
+                                node["doc_value"] = payload["doc_value"]
+                            if payload.get("live_value"):
+                                node["live_value"] = payload["live_value"]
+                            break
+        elif etype == "silence.gate":
+            entry = {**payload, "seq": seq, "ts_ms": ts_ms, "turn_id": turn_id}
+            self._silence_gates.append(entry)
+            if len(self._silence_gates) > _MAX_DIGEST_HISTORY:
+                del self._silence_gates[0]
+            if turn_rec is not None:
+                turn_rec["silence_gate"] = entry
 
     def get_snapshot(self) -> dict[str, Any]:
         """Return a deep JSON-serializable snapshot of accumulated session state for WS hydration."""
@@ -1144,6 +1231,11 @@ class SessionEventBus:
                 "bookmarks": copy.deepcopy(self._bookmarks),
                 "latest_health": copy.deepcopy(self._latest_health),
                 "window_stats": copy.deepcopy(self._window_stats),
+                "current_stage": self._current_stage,
+                "stage_history": copy.deepcopy(self._stage_history),
+                "graph_deltas": copy.deepcopy(self._graph_deltas),
+                "change_transitions": copy.deepcopy(self._change_transitions),
+                "silence_gates": copy.deepcopy(self._silence_gates),
             }
 
     def subscribe(self, maxsize: int = 256) -> asyncio.Queue[dict[str, Any]]:

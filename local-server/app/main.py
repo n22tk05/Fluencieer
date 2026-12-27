@@ -37,13 +37,19 @@ from app.llm.sidecar import LlamaSidecarManager
 from app.llm.translator_gemini import GeminiFlashTranslator, TranslationResult
 from app.memory.context_manager import ContextManager
 from app.memory.running_digest import RunningDigestBuilder
-from app.stt.gemini_stt import SttTranscriptEvent, resolve_gemini_api_key
+from app.stt.alignment import TranscriptAligner
+from app.stt.gemini_stt import (
+    GeminiLiveSttProxy,
+    SttTranscriptEvent,
+    resolve_gemini_api_key,
+)
 from app.stt.opponent_stt import (
     GeminiOpponentStt,
     LocalOpponentStt,
     OPPONENT_PCM_CHANNEL_BYTE,
     OpponentTranscriptEvent,
 )
+from app.stt.stage_router import StageDecision, StageRouter
 from app.stt.turn_classifier import (
     TurnClassifier,
     TurnDecision,
@@ -112,6 +118,7 @@ class FluencieerLocalServer:
         )
         self.digest_builder = RunningDigestBuilder(event_bus=self.event_bus)
         self.turn_classifier = TurnClassifier(event_bus=self.event_bus)
+        self.stage_router = StageRouter()
         self.gloss_trie = (
             GlossTrie.from_json_file(self.config.gloss_dict_path)
             if self.config.gloss_dict_path.is_file()
@@ -158,6 +165,7 @@ class FluencieerLocalServer:
             self.diagnostics, event_bus=self.event_bus
         )
         self.recorder = SessionRecorder()
+        self.aligner = TranscriptAligner()
         self._stt_started_for_session = False
         self._in_live_session = False
         self._kv_dirty = False
@@ -177,6 +185,8 @@ class FluencieerLocalServer:
         )
         self._stop_event = asyncio.Event()
         self._pause_task: asyncio.Task[None] | None = None
+        self._branch_translate_task: asyncio.Task[None] | None = None
+        self._deferred_pause_req: tuple[str, int | None] | None = None
         self._pause_gen_seq: int = 0
         self._session_epoch: int = 0
         self._turn_epoch: int = 0
@@ -233,6 +243,51 @@ class FluencieerLocalServer:
     def _ensure_inspector_session(self) -> None:
         if self.event_bus.enabled:
             self.event_bus.ensure_session(self._session_meta())
+
+    def _update_stage(
+        self,
+        *,
+        partner_text: str = "",
+        user_text: str = "",
+        node_type: str | None = None,
+        turn_id: int | None = None,
+    ) -> StageDecision:
+        """Advance the <1ms CPU 4-stage router and emit `stage.changed` when the stage transitions."""
+        tid = turn_id if turn_id is not None else self._current_turn_id
+        resolved_node_type = node_type
+        if resolved_node_type is None and self.context.last_subgraph is not None:
+            resolved_node_type = self.context.last_subgraph.seed_node_type
+        decision = self.stage_router.update(
+            node_type=resolved_node_type,
+            has_active_gap=self.context.has_active_gap(),
+            has_settled_final=self.context.has_settled_final(),
+            partner_text=partner_text,
+            user_text=user_text,
+            now_ms=self._now_ms(),
+        )
+        if decision.changed:
+            log_event(
+                "STAGE/ROUTER",
+                "meeting stage changed",
+                prev=decision.prev_stage,
+                stage=decision.stage,
+                reason=decision.reason,
+                dwell=decision.dwell_count,
+            )
+            if self.event_bus.enabled:
+                self.event_bus.emit(
+                    "stage.changed",
+                    {
+                        "turn_id": tid,
+                        "stage": decision.stage,
+                        "prev_stage": decision.prev_stage,
+                        "reason": decision.reason,
+                        "dwell_count": decision.dwell_count,
+                        "signals": decision.signals,
+                    },
+                    turn_id=tid,
+                )
+        return decision
 
     def _reset_inspector_turn_tracking(self) -> None:
         self._user_turn_start_mono = None
@@ -477,6 +532,59 @@ class FluencieerLocalServer:
             self._turn_ticker_loop(), name="turn-classifier-ticker"
         )
 
+    async def _cancel_branch_translate_task(self) -> None:
+        task = self._branch_translate_task
+        self._branch_translate_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    def _schedule_branch_translations(
+        self,
+        *,
+        request_id: str,
+        branches: list[tuple[int, str]],
+        chained: bool,
+        turn_id: int | None,
+    ) -> None:
+        """Fire a single non-blocking Gemini Flash-Lite batch call to subtitle 1-3 branches in VI."""
+        if not branches or not self.translator.enabled:
+            return
+        if self._branch_translate_task is not None and not self._branch_translate_task.done():
+            self._branch_translate_task.cancel()
+        gen_seq = self._pause_gen_seq
+
+        async def _runner() -> None:
+            try:
+                translations = await self.translator.translate_branches(
+                    branches, turn_id=turn_id
+                )
+                if not translations:
+                    return
+                if gen_seq != self._pause_gen_seq and not chained:
+                    return
+                await self.ws_server.send_json(
+                    {
+                        "type": "branch.translations",
+                        "payload": {
+                            "request_id": request_id,
+                            "chained": chained,
+                            "translations": {str(bid): vi for bid, vi in translations.items()},
+                        },
+                    }
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log_event("STREAM/TRANS", "branch.translations failed", err=type(exc).__name__)
+
+        self._branch_translate_task = asyncio.create_task(
+            _runner(), name=f"branch-trans-{request_id}"
+        )
+
     async def _turn_ticker_loop(self) -> None:
         try:
             while self.turn_classifier.state != TurnState.TURN_END:
@@ -489,6 +597,31 @@ class FluencieerLocalServer:
                 if decision.should_trigger_suggestions:
                     self._stats_pause_count += 1
                     self._stats_total_silence_ms += decision.silence_ms
+                    if self._deferred_pause_req is not None:
+                        req_id, req_seq = self._deferred_pause_req
+                        self._deferred_pause_req = None
+                        spoken_now = strip_fillers(
+                            decision.signals.clean_text or self.context.active_user_utterance
+                        )
+                        tid = self._current_turn_id
+                        await self._cancel_pause_task()
+                        self._kv_dirty = True
+                        shared_head, _ = self.context.build_shared_head(
+                            spoken_now, turn_id=tid, emit_retrieval=False
+                        )
+                        gen_seq = self._pause_gen_seq
+                        self._pause_task = asyncio.create_task(
+                            self._run_pause_task(
+                                gen_seq=gen_seq,
+                                seq=req_seq,
+                                request_id=req_id,
+                                prompt=shared_head,
+                                spoken=spoken_now,
+                                turn_id=tid,
+                                silence_wait_ms=decision.silence_ms,
+                            ),
+                            name=f"ws-pause-deferred-{req_id}",
+                        )
                 if decision.should_commit_turn:
                     self._handle_classifier_turn_commit(decision)
                     break
@@ -510,7 +643,18 @@ class FluencieerLocalServer:
             self._last_classifier_committed_text = committed_text.strip().lower()
         else:
             self.context.apply_pending_digest_if_ready(turn_id=tid)
-        self._turn_epoch += 1
+            self.context.apply_pending_graph_delta(turn_id=tid, applied_at_turn_end=True)
+            self.context.unfreeze_subgraph()
+        self._update_stage(
+            partner_text=self.context.latest_opponent_turn(),
+            user_text=committed_text,
+            turn_id=tid,
+        )
+        # CRITICAL: flush Gemini Live turn + reset STT buffer + aligner so Turn N+1 never concatenates Turn N!
+        asyncio.create_task(self.stt.flush_turn_end(), name=f"stt-flush-turn-{tid}")
+        self.stt.reset_turn_snapshot(suppress_until_audio=True)
+        self._turn_epoch = self.aligner.reset_turn()
+        self._deferred_pause_req = None
         self._current_turn_id += 1
         self._reset_inspector_turn_tracking()
         self._maybe_schedule_digest()
@@ -549,11 +693,25 @@ class FluencieerLocalServer:
         tid = self._current_turn_id
         try:
             self.digest_builder.set_turn_id(tid)
-            res = await self.digest_builder.compress(
-                prev_digest,
-                batch_turns,
-                compressed_until_idx=end_idx,
+            is_native_compress = (
+                getattr(self.digest_builder.compress, "__func__", None)
+                is RunningDigestBuilder.compress
             )
+            if is_native_compress and self.context.has_knowledge_graph:
+                graph_summary = self.context.get_graph_summary_for_delta(max_chars=1600)
+                res = await self.digest_builder.compress(
+                    prev_digest,
+                    batch_turns,
+                    compressed_until_idx=end_idx,
+                    graph_summary=graph_summary,
+                    extract_graph_delta=True,
+                )
+            else:
+                res = await self.digest_builder.compress(
+                    prev_digest,
+                    batch_turns,
+                    compressed_until_idx=end_idx,
+                )
             if res is None:
                 return
             if epoch != self.context.session_epoch:
@@ -568,6 +726,20 @@ class FluencieerLocalServer:
                 rate_limited_backoff_s=self.digest_builder.last_rate_limited_backoff_s,
                 turn_id=tid,
             )
+            graph_delta = getattr(res, "graph_delta", None)
+            if graph_delta:
+                queued_delta = self.context.queue_pending_graph_delta(
+                    graph_delta, expected_epoch=epoch
+                )
+                if queued_delta:
+                    log_event(
+                        "GRAPH/DELTA",
+                        "queued Phase-2 live graph delta for TURN_END",
+                        epoch=epoch,
+                        ops=len(graph_delta.get("operations") or [])
+                        if isinstance(graph_delta, dict)
+                        else 0,
+                    )
             if staged:
                 log_event(
                     "DIGEST",
@@ -600,6 +772,8 @@ class FluencieerLocalServer:
         self._session_epoch += 1
         self._turn_epoch += 1
         await self._cancel_pause_task()
+        await self._cancel_branch_translate_task()
+        self._deferred_pause_req = None
         await self._cancel_digest_task()
         await self._cancel_turn_ticker_task()
         await self._cancel_stt_start_task()
@@ -618,6 +792,8 @@ class FluencieerLocalServer:
         self._stt_keyterms.clear()
         self._last_classifier_committed_text = ""
         self.turn_classifier.reset()
+        self.stage_router.reset()
+        self._turn_epoch = self.aligner.reset_turn()
         self.branch_engine.reset_state()
         self.context.wipe()
         self.gloss_trie.clear_overlay()
@@ -634,9 +810,12 @@ class FluencieerLocalServer:
         tid = self._current_turn_id
         raw_text = ev.text.strip()
         stripped_fillers = extract_fillers(raw_text)
-        # Feed raw Deepgram transcript (with fillers intact) to TurnClassifier first
+        # Feed raw STT transcript (with fillers intact) to TurnClassifier first
         decision = self.turn_classifier.update(
-            now_ms=now_mono * 1000.0, transcript=raw_text, turn_id=tid
+            now_ms=now_mono * 1000.0,
+            transcript=raw_text,
+            is_final=ev.is_final,
+            turn_id=tid,
         )
         if raw_text and self.turn_classifier.state != TurnState.TURN_END:
             self._ensure_turn_ticker()
@@ -712,7 +891,11 @@ class FluencieerLocalServer:
             self.context.mark_spoken_covered(clean_text, is_turn_end=False, turn_id=tid)
         self._schedule_prefill_if_sidecar_ready(clean_text)
 
-        epoch = self._turn_epoch
+        align_upd = self.aligner.process_stt_snapshot(clean_text, is_final=ev.is_final)
+        self._turn_epoch = align_upd.turn_epoch
+        epoch = align_upd.turn_epoch
+        display_text = align_upd.display_script or clean_text
+
         if ev.is_first_interim:
             last_opp = self.context.latest_opponent_turn()
             log_event(
@@ -735,15 +918,84 @@ class FluencieerLocalServer:
                 "type": "stt.delta",
                 "payload": {
                     "turn_epoch": epoch,
-                    "text": clean_text,
+                    "text": display_text,
                     "live_text": clean_text,
                     "is_final": ev.is_final,
                     "is_first_interim": ev.is_first_interim,
-                    "echo_consumed": False,
+                    "echo_consumed": align_upd.echo_consumed,
+                    "consumed_words": align_upd.consumed_words,
                     "turn_reopened": False,
                 },
             }
         )
+
+        if align_upd.voice_locked_branch_id is not None and align_upd.voice_locked_text:
+            self._last_locked_branch_id = align_upd.voice_locked_branch_id
+            self.recorder.record_lock(
+                branch_id=align_upd.voice_locked_branch_id,
+                text=align_upd.voice_locked_text,
+                source="voice.lock",
+            )
+            self.event_bus.emit(
+                "branch.locked",
+                {
+                    "turn_id": tid,
+                    "branch_id": align_upd.voice_locked_branch_id,
+                    "source": "voice.lock",
+                    "text": align_upd.voice_locked_text,
+                },
+                turn_id=tid,
+            )
+            self.context.mark_spoken_covered(
+                align_upd.voice_locked_text, is_turn_end=False, turn_id=tid
+            )
+            self.context.unfreeze_subgraph()
+            next_req_id = self._launch_chained_branch_gen(
+                combined_prefix=display_text,
+                turn_id=tid,
+            )
+            log_event(
+                "INFER/BRANCH",
+                "voice.lock matched spoken branch",
+                branch_id=align_upd.voice_locked_branch_id,
+                epoch=epoch,
+                next_req=next_req_id,
+            )
+            await self.ws_server.send_json(
+                {
+                    "type": "voice.lock",
+                    "payload": {
+                        "turn_epoch": epoch,
+                        "branch_id": align_upd.voice_locked_branch_id,
+                        "text": align_upd.voice_locked_text,
+                        "prefix": align_upd.committed_prefix,
+                        "display_script": display_text,
+                        "consumed_words": align_upd.consumed_words,
+                        "next_request_id": next_req_id,
+                        "turn_complete": False,
+                    },
+                }
+            )
+        elif align_upd.off_script:
+            await self.ws_server.send_json(
+                {
+                    "type": "off.script",
+                    "payload": {
+                        "turn_epoch": epoch,
+                        "text": display_text,
+                    },
+                }
+            )
+        elif align_upd.on_script_recovered:
+            await self.ws_server.send_json(
+                {
+                    "type": "on.script",
+                    "payload": {
+                        "turn_epoch": epoch,
+                        "text": display_text,
+                    },
+                }
+            )
 
     async def _on_stt_degraded(self, degraded: bool, reason_code: str) -> None:
         if not hasattr(self.stt, "get_engine_status"):
@@ -841,6 +1093,7 @@ class FluencieerLocalServer:
                 self._record_hotword_hits(ev.text, tid)
                 context_hints = self.context.retrieve_context_hints(ev.text, max_hints=2)
                 self.context.add_opponent_turn(ev.text)
+                self._update_stage(partner_text=ev.text, turn_id=tid)
                 self.recorder.record_opponent(ev.text)
                 self._maybe_schedule_digest()
                 if context_hints:
@@ -994,7 +1247,7 @@ class FluencieerLocalServer:
         gemini_project_summary = ""
         if graph is not None and graph.builder == "gemini":
             for node in graph.nodes:
-                if node.node_type == "project" and node.summary.strip():
+                if node.node_type in {"subject", "project"} and node.summary.strip():
                     gemini_project_summary = node.summary.strip()
                     break
 
@@ -1036,7 +1289,19 @@ class FluencieerLocalServer:
             else:
                 kept_vocab = self.context.vocab_terms
             stt_keyterms = graph.select_stt_keyterms(25)
-            stt_vocab = stt_keyterms if stt_keyterms else kept_vocab
+            if isinstance(self.stt, GeminiLiveSttProxy):
+                # Gemini Live supports up to 1,000 custom_vocabulary terms — prioritize top keyterms first
+                merged_gemini_vocab = list(stt_keyterms)
+                seen_g = {t.lower() for t in merged_gemini_vocab}
+                for term in graph.all_terms:
+                    if term.lower() not in seen_g:
+                        merged_gemini_vocab.append(term)
+                        seen_g.add(term.lower())
+                    if len(merged_gemini_vocab) >= 1000:
+                        break
+                stt_vocab = merged_gemini_vocab if merged_gemini_vocab else kept_vocab
+            else:
+                stt_vocab = stt_keyterms if stt_keyterms else kept_vocab
         else:
             fallback_vocab = extracted.vocab if extracted is not None else None
             kept_vocab = (
@@ -1226,7 +1491,7 @@ class FluencieerLocalServer:
         await self._cancel_pause_task()
         await self.stt.flush_turn_end()
         self.turn_classifier.reset()
-        self._turn_epoch += 1
+        self._turn_epoch = self.aligner.reset_turn()
         self._last_classifier_committed_text = ""
         self.stt.reset_turn_snapshot(suppress_until_audio=True)
         self.context.set_active_user_utterance("")
@@ -1247,6 +1512,8 @@ class FluencieerLocalServer:
             )
             self._record_hotword_hits(text, tid)
         self.context.add_opponent_turn(text)
+        if text:
+            self._update_stage(partner_text=text, turn_id=self._current_turn_id)
         self._maybe_schedule_digest()
         log_event(
             "STREAM/CC",
@@ -1286,7 +1553,7 @@ class FluencieerLocalServer:
         await self.stt.flush_turn_end()
         self.stt.reset_turn_snapshot(suppress_until_audio=True)
         self.turn_classifier.reset()
-        self._turn_epoch += 1
+        self._turn_epoch = self.aligner.reset_turn()
 
         final_text = envelope.payload.get("final_text")
         committed_text = (
@@ -1310,6 +1577,11 @@ class FluencieerLocalServer:
                 self._emit_branch_adoption(committed_text, tid)
             evicted = self.context.commit_user_turn(
                 str(final_text) if final_text is not None else None,
+                turn_id=tid,
+            )
+            self._update_stage(
+                partner_text=self.context.latest_opponent_turn(),
+                user_text=committed_text,
                 turn_id=tid,
             )
             self._current_turn_id += 1
@@ -1371,6 +1643,7 @@ class FluencieerLocalServer:
             and (time.monotonic() - self._user_mic_last_ts) < _ACTIVE_SPEECH_GATE_SEC
         )
         if actively_speaking_now:
+            self._deferred_pause_req = (request_id, envelope.seq)
             self.event_bus.emit(
                 "gate.decision",
                 {
@@ -1388,6 +1661,8 @@ class FluencieerLocalServer:
                 prefix_chars=len(clean_spoken),
             )
             return
+
+        self._deferred_pause_req = None
 
         self.event_bus.emit(
             "gate.decision",
@@ -1434,8 +1709,24 @@ class FluencieerLocalServer:
         abort_ms = await self._cancel_pause_task()
         locked_text = str(payload.get("text") or "").strip()
         branch_id_raw = payload.get("branch_id")
+        next_req_id: str | None = None
         if isinstance(branch_id_raw, int) and locked_text:
+            base_prefix = self.context.active_user_utterance.strip()
+            self._turn_epoch = self.aligner.lock_branch_manual(
+                branch_id_raw,
+                locked_text,
+                base_prefix,
+            )
             self._last_locked_branch_id = branch_id_raw
+            self.context.mark_spoken_covered(
+                locked_text, is_turn_end=False, turn_id=self._current_turn_id
+            )
+            self.context.unfreeze_subgraph()
+            combined = f"{base_prefix} {locked_text}".strip() if base_prefix else locked_text
+            next_req_id = self._launch_chained_branch_gen(
+                combined_prefix=combined,
+                turn_id=self._current_turn_id,
+            )
             self.recorder.record_lock(
                 branch_id=branch_id_raw,
                 text=locked_text,
@@ -1457,6 +1748,7 @@ class FluencieerLocalServer:
             branch_id=branch_id_raw,
             epoch=self._turn_epoch,
             abort_ms=abort_ms,
+            next_req=next_req_id,
         )
         await self.ws_server.send_json(
             {
@@ -1466,7 +1758,7 @@ class FluencieerLocalServer:
                     "branch_id": branch_id_raw,
                     "turn_epoch": self._turn_epoch,
                     "abort_ms": abort_ms,
-                    "next_request_id": None,
+                    "next_request_id": next_req_id,
                     "turn_complete": False,
                 },
             }
@@ -1496,6 +1788,8 @@ class FluencieerLocalServer:
         self._session_epoch += 1
         self._turn_epoch += 1
         await self._cancel_pause_task()
+        await self._cancel_branch_translate_task()
+        self._deferred_pause_req = None
         await self._cancel_digest_task()
         await self._cancel_turn_ticker_task()
         await self.stt.flush_turn_end()
@@ -1505,6 +1799,8 @@ class FluencieerLocalServer:
         self.recorder.reset()
         self._last_classifier_committed_text = ""
         self.turn_classifier.reset()
+        self.stage_router.reset()
+        self._turn_epoch = self.aligner.reset_turn()
         self.context.clear_dialogue()
         self._current_turn_id = 1
         self._reset_inspector_turn_tracking()
@@ -1574,6 +1870,45 @@ class FluencieerLocalServer:
         )
         return request_id
 
+    def _launch_chained_branch_gen(
+        self,
+        *,
+        combined_prefix: str,
+        turn_id: int | None = None,
+    ) -> str | None:
+        """Silently pre-generate follow-up branches right after a manual or voice branch lock."""
+        if self.sidecar.pid is None or not combined_prefix.strip():
+            return None
+        tid = turn_id if turn_id is not None else self._current_turn_id
+        self._kv_dirty = True
+        self._pause_gen_seq += 1
+        gen_seq = self._pause_gen_seq
+        request_id = f"chain-{int(time.time() * 1000)}-{gen_seq}"
+        shared_head, _ = self.context.build_shared_head(
+            combined_prefix, turn_id=tid, emit_retrieval=False
+        )
+        log_event(
+            "INFER/BRANCH",
+            "chained follow-up branches scheduled after lock",
+            req=request_id,
+            prefix_chars=len(combined_prefix),
+        )
+        self._pause_task = asyncio.create_task(
+            self._run_pause_task(
+                gen_seq=gen_seq,
+                seq=None,
+                request_id=request_id,
+                prompt=shared_head,
+                spoken=combined_prefix,
+                proactive=False,
+                chained=True,
+                turn_id=tid,
+                silence_wait_ms=0.0,
+            ),
+            name=f"ws-chain-{request_id}",
+        )
+        return request_id
+
     async def _run_pause_task(
         self,
         *,
@@ -1583,6 +1918,7 @@ class FluencieerLocalServer:
         prompt: str,
         spoken: str,
         proactive: bool = False,
+        chained: bool = False,
         turn_id: int | None = None,
         silence_wait_ms: float = 0.0,
     ) -> None:
@@ -1619,7 +1955,28 @@ class FluencieerLocalServer:
                 spoken,
                 num_slots=self.config.llama_parallel_slots,
                 turn_id=tid,
+                stage=self.stage_router.stage,
             )
+            stage_dec = self._update_stage(
+                partner_text=self.context.latest_opponent_turn(),
+                user_text=spoken,
+                node_type=(
+                    self.context.last_subgraph.seed_node_type
+                    if self.context.last_subgraph is not None
+                    else None
+                ),
+                turn_id=tid,
+            )
+            if slot_prompts and stage_dec.changed:
+                # Rebuild compact slot tails with the newly entered stage (shared_head stays frozen)
+                slot_prompts = self.context.build_intent_branch_prompts(
+                    spoken,
+                    num_slots=self.config.llama_parallel_slots,
+                    turn_id=tid,
+                    stage=self.stage_router.stage,
+                    emit_silence_event=False,
+                    emit_retrieval=False,
+                )
             result = await self.branch_engine.generate_branches(
                 request_id=request_id,
                 prompt=prompt,
@@ -1637,6 +1994,11 @@ class FluencieerLocalServer:
             if not result.cancelled and gen_seq == self._pause_gen_seq:
                 if result.branches:
                     self._last_turn_branches = [b.to_dict() for b in result.branches]
+                    self.aligner.set_offered_branches(
+                        [(b.id, b.en) for b in result.branches],
+                        spoken,
+                        preserve_lock=chained,
+                    )
                     self.recorder.record_branches(
                         mode=result.mode,
                         total_ms=result.total_ms,
@@ -1645,12 +2007,21 @@ class FluencieerLocalServer:
                             for b in result.branches
                         ],
                         proactive=proactive,
-                        chained=False,
+                        chained=chained,
                         spoken_prefix=spoken,
                     )
+                elif getattr(result, "abstained", False):
+                    self._last_turn_branches.clear()
+                    log_event(
+                        "INFER/BRANCH",
+                        "abstained via Pure Silence Gate (0 branches)",
+                        req=request_id,
+                        stage=self.stage_router.stage,
+                    )
                 payload_dict = result.to_dict()
-                payload_dict["chained"] = False
+                payload_dict["chained"] = chained
                 payload_dict["proactive"] = proactive
+                payload_dict["stage"] = self.stage_router.stage
                 await self.ws_server.send_json(
                     {
                         "type": "branch.result",
@@ -1658,6 +2029,13 @@ class FluencieerLocalServer:
                         "payload": payload_dict,
                     }
                 )
+                if result.branches:
+                    self._schedule_branch_translations(
+                        request_id=request_id,
+                        branches=[(b.id, b.en) for b in result.branches],
+                        chained=chained,
+                        turn_id=tid,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1677,6 +2055,8 @@ class FluencieerLocalServer:
     async def stop(self) -> None:
         self._session_epoch += 1
         await self._cancel_pause_task()
+        await self._cancel_branch_translate_task()
+        self._deferred_pause_req = None
         await self._cancel_digest_task()
         await self._cancel_turn_ticker_task()
         await self._cancel_stt_start_task()
@@ -1687,6 +2067,8 @@ class FluencieerLocalServer:
         await self.graph_builder.aclose()
         await self.digest_builder.aclose()
         self.turn_classifier.reset()
+        self.stage_router.reset()
+        self._turn_epoch = self.aligner.reset_turn()
         self.branch_engine.reset_state()
         self.context.wipe()
         await self.ws_server.stop()

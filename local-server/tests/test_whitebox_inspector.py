@@ -87,6 +87,18 @@ async def test_event_bus_sequencing_redaction_dedup_audio_live_only_and_wipe() -
             assert env_secret is not None
             assert env_secret["seq"] == 2  # seq 1 was session.start
 
+            # Verify numeric hotword scores under sensitive-named keys (e.g. "TOKEN") are preserved
+            bus.emit(
+                "hotwords.resolved",
+                {
+                    "all_terms": ["Fluencieer", "TOKEN"],
+                    "deepgram_keyterms": ["Fluencieer", "TOKEN"],
+                    "pinned_terms": ["Fluencieer"],
+                    "filtered_out": [],
+                    "scores": {"Fluencieer": 9.5, "TOKEN": 7.85, "api_key": "must_redact_string_secret"},
+                },
+            )
+
             # shared_head deduplication via register_prompt_head
             head_text = "<|im_start|>system\nPinned prompt head<|im_end|>\n<|im_start|>user\nHello"
             h1 = bus.register_prompt_head(head_text, turn_id=1, approx_tokens=42)
@@ -136,6 +148,9 @@ async def test_event_bus_sequencing_redaction_dedup_audio_live_only_and_wipe() -
             assert snap["bookmarks"]["1"]["bookmarked"] is True
             assert snap["bookmarks"]["1"]["note"] == "Check KV hit"
             assert snap["gemini_calls"][0]["usage_metadata"]["promptTokenCount"] == 512
+            assert snap["hotwords"]["scores"]["TOKEN"] == 7.85
+            assert snap["hotwords"]["scores"]["api_key"] == REDACTED
+            assert "must_redact_string_secret" not in snap_blob
 
             # Flush & inspect JSONL on disk
             assert bus.flush(timeout=2.0) is True

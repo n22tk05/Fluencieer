@@ -206,10 +206,12 @@ class GeminiLiveSttProxy:
         rotation_interval_s: float = 525.0,  # 8m45s Make-Before-Break (< 10m server cap)
         vocab_debounce_s: float = 6.0,
         vocab_min_swap_interval_s: float = 30.0,
+        event_bus: Any | None = None,
     ) -> None:
         self._diagnostics = diagnostics
         self._on_transcript = on_transcript
         self._on_degraded_change = on_degraded_change
+        self._event_bus = event_bus
         self._model = model or os.environ.get("FLUENCIEER_GEMINI_STT_MODEL", DEFAULT_GEMINI_STT_MODEL)
         self._get_api_key = api_key_provider
         self._connect_ws = ws_connector
@@ -253,6 +255,19 @@ class GeminiLiveSttProxy:
     @property
     def rotations_count(self) -> int:
         return self._rotations_count
+
+    def get_engine_status(self) -> dict[str, Any]:
+        return {
+            "role": "user",
+            "engine": "gemini",
+            "model": self._model,
+            "connected": self.is_connected,
+            "reconnect_count": self._rotations_count,
+            "mttr_ms": 0.0,
+            "degraded_reason": "degraded" if self._degraded else "",
+            "keyterms_count": len(self._vocabulary),
+            "keyterms": list(self._vocabulary[:25]),
+        }
 
     async def start(self, vocabulary: list[str] | None = None) -> bool:
         """Open primary Gemini Live WSS socket and arm the 8:45 rotation timer."""

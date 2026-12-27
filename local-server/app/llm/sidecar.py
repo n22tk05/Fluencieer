@@ -4,6 +4,9 @@ Implements:
 - Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for 0 zombie processes on crash/kill
 - `CREATE_NO_WINDOW` subprocess launch with ephemeral 256-bit `--api-key`
 - Persistent `httpx.AsyncClient` keep-alive pool
+- Unified GPU KV cache with `--no-cache-idle-slots` so all 3 parallel slots stay
+  GPU-resident across background prefills and generations (prevents `llama-server b12754`
+  from evicting idle unified-KV slots to RAM on every new task)
 - Startup self-test probing `GET /health`, `POST /slots/0?action=erase` (auto-engaging
   1-token dummy overwrite fallback across slots 0..2 if unsupported on llama.cpp b12754),
   and Host RAM / GPU VRAM telemetry
@@ -290,6 +293,7 @@ class LlamaSidecarManager:
             "-np",
             str(self._config.llama_parallel_slots),
             "--kv-unified",
+            "--no-cache-idle-slots",
             "-ctk",
             "q8_0",
             "-ctv",

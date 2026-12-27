@@ -7,7 +7,7 @@ Built strictly on `websockets>=14` + Python stdlib (zero new dependencies):
 - `GET /api/sessions/{session_id}.jsonl`: Streams a recorded `.jsonl` session (path-traversal safe).
 - `GET /api/snapshot`: Returns the current in-memory session snapshot as JSON.
 - `POST /api/bookmarks`: Persists `{session_id?, turn_id, bookmarked, note}` via `SessionEventBus`.
-- `GET /` & static assets: Serves `inspector-web/dist/` when built, else a clean dark-mode fallback
+- `GET /` & static assets: Serves `web/dist/` when built, else a clean dark-mode fallback
   HTML page linking to the Vite dev server (`http://127.0.0.1:5173`).
 - Loopback-only CORS (`http://localhost:5173`, `http://127.0.0.1:5173`, `http://127.0.0.1:8766`)
   and `OPTIONS` preflight support.
@@ -43,7 +43,7 @@ from app.core.event_bus import SessionEventBus, is_valid_session_id
 from app.core.runtime_log import log_event
 
 MAX_HTTP_BODY_BYTES = 128 * 1024  # 128 KiB cap for POST /api/bookmarks
-DEFAULT_STATIC_DIR = Path(__file__).resolve().parents[3] / "inspector-web" / "dist"
+DEFAULT_STATIC_DIR = Path(__file__).resolve().parents[3] / "web" / "dist"
 
 _LOOPBACK_ORIGIN_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$")
 
@@ -206,7 +206,7 @@ def _render_fallback_html(port: int) -> str:
 <body>
   <div class="card">
     <h1>Fluencieer White-Box Inspector Server đang chạy</h1>
-    <p>Backend Inspector đang lắng nghe trên <code>127.0.0.1:{port}</code>, nhưng chưa tìm thấy bản build tĩnh tại <code>inspector-web/dist/</code>.</p>
+    <p>Backend Inspector đang lắng nghe trên <code>127.0.0.1:{port}</code>, nhưng chưa tìm thấy bản build tĩnh tại <code>web/dist/</code>.</p>
     <p>Trong chế độ phát triển, mở giao diện React qua Vite dev server:</p>
     <a class="btn" href="http://127.0.0.1:5173">Mở Inspector UI (http://127.0.0.1:5173)</a>
     <div class="meta">

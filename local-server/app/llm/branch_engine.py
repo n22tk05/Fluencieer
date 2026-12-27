@@ -5,10 +5,13 @@ Architecture:
    the unified `shared_head` so all 3 KV slots stay warm before pause-trigger fires.
 2. Persistent `httpx.AsyncClient` keep-alive pool (`max_keepalive_connections=6`).
 3. Parallel 3-branch continuity generation (`_run_intent_generation`) targeting 1 complete
-   human spoken thought (1-2 short natural sentences, ~12-22 words, `n_predict=40`) with
-   distinct slot temperatures `(0.20, 0.38, 0.50)` and zero serial `n_probs` probing.
-4. Streaming SSE with early partial relay, CJK guard, spoken-prefix anti-repetition guard
-   (novelty ratio > 0.65 rejection), inter-branch deduplication, and instant `aclose()` on cancel.
+   human spoken thought (1-2 short natural sentences, `n_predict=40`) with distinct slot
+   temperatures `(0.20, 0.28, 0.30)`, zero serial `n_probs` probing, and Pure Silence Gate
+   support (`slot_prompts=[]` -> `abstained=True`, zero GPU work).
+4. Streaming SSE with early partial relay, 1-token EOS grace check (prevents premature TCP
+   abort from throwing away llama-server `timings.cache_n` and dirtying slot KV), CJK guard,
+   spoken-prefix anti-repetition guard (novelty ratio > 0.65 rejection), inter-branch
+   deduplication, and instant `aclose()` on cancel.
 """
 
 from __future__ import annotations
@@ -41,10 +44,10 @@ from app.core.diagnostics import DiagnosticsBuffer
 from app.llm.gloss_trie import GlossTrie
 from app.core.runtime_log import log_event
 
-DEFAULT_N_PREDICT = 40
-MAX_SPOKEN_WORDS = 26
-MAX_SPOKEN_SENTENCES = 2
-SLOT_TEMPERATURES: tuple[float, ...] = (0.20, 0.38, 0.50)
+DEFAULT_N_PREDICT = 32
+MAX_SPOKEN_WORDS = 18
+MAX_SPOKEN_SENTENCES = 1
+SLOT_TEMPERATURES: tuple[float, ...] = (0.20, 0.24, 0.28)
 SPOKEN_OVERLAP_REJECT_THRESHOLD = 0.65
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
 
@@ -117,6 +120,7 @@ class BranchGenerationResult:
     max_overlap: float
     cancelled: bool = False
     turn_complete: bool = False
+    abstained: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +133,7 @@ class BranchGenerationResult:
             "max_overlap": self.max_overlap,
             "cancelled": self.cancelled,
             "turn_complete": self.turn_complete,
+            "abstained": self.abstained,
         }
 
 
@@ -160,6 +165,8 @@ class BranchEngine:
         self._active_gen_task: asyncio.Task[Any] | None = None
         self._active_request_id: str | None = None
         self._prefill_task: asyncio.Task[None] | None = None
+        self._prefill_http_active: bool = False
+        self._queued_prefill: tuple[str, int | None] | None = None
         # Store only SHA-256 digest (never plaintext transcript) for FR-15 zero-retention
         self._last_prefilled_hash: bytes | None = None
         self._last_prefilled_head_hash_hex: str = ""
@@ -175,6 +182,8 @@ class BranchEngine:
         self._last_prefilled_head_hash_hex = ""
         self._last_prefill_ms = 0.0
         self._current_turn_id = None
+        self._queued_prefill = None
+        self._prefill_http_active = False
 
     def schedule_background_prefill(self, prompt: str, *, turn_id: int | None = None) -> None:
         """Debounced 3-slot parallel `n_predict=0` background prefill to keep KV warm."""
@@ -186,21 +195,49 @@ class BranchEngine:
         digest = hashlib.sha256(prompt.encode("utf-8")).digest()
         if digest == self._last_prefilled_hash:
             return
+        effective_tid = turn_id if turn_id is not None else self._current_turn_id
+        # If HTTP prefill is already executing on GPU, queue the latest prompt instead of
+        # aborting the in-flight TCP sockets mid-prefill (which dirties llama-server slots).
+        if self._prefill_http_active and self._prefill_task is not None and not self._prefill_task.done():
+            self._queued_prefill = (prompt, effective_tid)
+            return
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
-        effective_tid = turn_id if turn_id is not None else self._current_turn_id
+        self._queued_prefill = None
         self._prefill_task = asyncio.create_task(
             self._debounced_prefill(prompt, turn_id=effective_tid), name="branch-bg-prefill"
         )
 
     async def _debounced_prefill(self, prompt: str, *, turn_id: int | None = None) -> None:
+        cur_prompt = prompt
+        cur_tid = turn_id
         try:
-            if self._prefill_debounce_s > 0:
-                await asyncio.sleep(self._prefill_debounce_s)
-            await self.prefill_all_slots(prompt, turn_id=turn_id)
+            while cur_prompt:
+                if self._prefill_debounce_s > 0:
+                    await asyncio.sleep(self._prefill_debounce_s)
+                if self._active_gen_task is not None and not self._active_gen_task.done():
+                    return
+                self._prefill_http_active = True
+                try:
+                    await self.prefill_all_slots(cur_prompt, turn_id=cur_tid)
+                finally:
+                    self._prefill_http_active = False
+                queued = self._queued_prefill
+                self._queued_prefill = None
+                if queued is None:
+                    break
+                next_prompt, next_tid = queued
+                next_digest = hashlib.sha256(next_prompt.encode("utf-8")).digest()
+                if next_digest == self._last_prefilled_hash:
+                    break
+                cur_prompt, cur_tid = next_prompt, next_tid
         except asyncio.CancelledError:
+            self._prefill_http_active = False
+            self._queued_prefill = None
             return
         except Exception:
+            self._prefill_http_active = False
+            self._queued_prefill = None
             self._diagnostics.record("BG_PREFILL_FAILED", error_code="PREFILL_ERROR")
 
     async def prefill_all_slots(self, prompt: str, *, turn_id: int | None = None) -> float:
@@ -208,7 +245,7 @@ class BranchEngine:
         t0 = time.perf_counter()
         client = self._get_client()
 
-        async def _warm_slot(slot_id: int) -> tuple[int, int]:
+        async def _warm_slot(slot_id: int) -> tuple[int, int, int]:
             resp = await client.post(
                 "/completion",
                 json={
@@ -227,10 +264,10 @@ class BranchEngine:
                     timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
                     cache_n = int(timings.get("cache_n", body.get("tokens_cached", 0)) or 0)
                     prompt_n = int(timings.get("prompt_n", body.get("tokens_evaluated", 0)) or 0)
-                    return cache_n, prompt_n
+                    return slot_id, cache_n, prompt_n
             except Exception:
                 pass
-            return 0, 0
+            return slot_id, 0, 0
 
         slot_stats = await asyncio.gather(*(_warm_slot(sid) for sid in range(self._num_slots)))
         digest = hashlib.sha256(prompt.encode("utf-8"))
@@ -240,12 +277,21 @@ class BranchEngine:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         self._last_prefill_ms = elapsed_ms
         self._diagnostics.record("BG_PREFILL_OK", ttft_ms=elapsed_ms)
-        log_event("INFER/PREFILL", "warmed KV cache", slots=self._num_slots, prefill_ms=elapsed_ms)
+        min_cache_n = min((c for _, c, _ in slot_stats), default=0)
+        max_prompt_n = max((p for _, _, p in slot_stats), default=0)
+        log_event(
+            "INFER/PREFILL",
+            "warmed KV cache",
+            slots=self._num_slots,
+            min_cache_n=min_cache_n,
+            max_prompt_n=max_prompt_n,
+            prefill_ms=elapsed_ms,
+        )
 
         if self._event_bus is not None:
             registered_hash = self._event_bus.register_prompt_head(prompt, turn_id=turn_id)
-            cache_n = max((c for c, _ in slot_stats), default=0)
-            prompt_n = max((p for _, p in slot_stats), default=0)
+            cache_n = max((c for _, c, _ in slot_stats), default=0)
+            prompt_n = max_prompt_n
             self._event_bus.emit(
                 "prefill.done",
                 {
@@ -253,7 +299,12 @@ class BranchEngine:
                     "shared_head_hash": registered_hash,
                     "prefill_ms": elapsed_ms,
                     "cache_n": cache_n,
+                    "min_cache_n": min_cache_n,
                     "prompt_n": prompt_n,
+                    "per_slot": [
+                        {"slot_id": sid, "cache_n": c, "prompt_n": p}
+                        for sid, c, p in slot_stats
+                    ],
                 },
                 turn_id=turn_id,
             )
@@ -263,6 +314,7 @@ class BranchEngine:
         """Cancel any in-flight generation and background prefill immediately."""
         t0 = time.perf_counter()
         cancelled_any = False
+        self._queued_prefill = None
 
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
@@ -271,6 +323,7 @@ class BranchEngine:
             except (asyncio.CancelledError, Exception):
                 pass
             self._prefill_task = None
+            self._prefill_http_active = False
 
         if self._active_gen_task is not None and not self._active_gen_task.done():
             cancelled_any = True
@@ -358,13 +411,71 @@ class BranchEngine:
         kind: str = "pause",
         waterfall_prefix: dict[str, float] | None = None,
     ) -> BranchGenerationResult:
-        """Run parallel 3-branch continuity generation over shared KV-cache slots."""
+        """Run parallel 3-branch continuity generation over shared KV-cache slots.
+
+        Pure Silence Gate: when `slot_prompts` is explicitly an empty list (`[]`), abstain
+        cleanly with `abstained=True` and zero LLM/GPU requests.
+        """
         _ = chained  # Retained for backward-compatible signature; standalone cue cards do not chain
         await self.cancel_active()
 
-        effective_slots = slot_prompts or [
-            SlotPrompt(prompt=prompt, intent_label="Tiếp ý", from_rag=False, shared_head=prompt)
-        ]
+        # Pure Silence Gate: explicit empty list means abstention (do NOT fabricate fallback branches)
+        if slot_prompts is not None and len(slot_prompts) == 0:
+            log_event(
+                "INFER/BRANCH",
+                "pure silence gate abstained (0 slot prompts)",
+                req=request_id,
+                kind=kind,
+            )
+            if self._event_bus is not None:
+                wp = waterfall_prefix or {}
+                silence_wait_ms = round(float(wp.get("silence_wait_ms", 0.0)), 2)
+                retrieval_ms = round(float(wp.get("retrieval_ms", 0.0)), 2)
+                prefill_ms = round(float(wp.get("prefill_ms", self._last_prefill_ms)), 2)
+                self._event_bus.emit(
+                    "branches.generated",
+                    {
+                        "turn_id": turn_id,
+                        "request_id": request_id,
+                        "kind": kind,
+                        "mode": "SILENCE",
+                        "abstained": True,
+                        "spoken_prefix": spoken_prefix,
+                        "shared_head_hash": "",
+                        "kv_head_matched_prefill": False,
+                        "total_ms": 0.0,
+                        "max_overlap": 0.0,
+                        "slots": [],
+                        "branches": [],
+                        "waterfall": {
+                            "silence_wait_ms": silence_wait_ms,
+                            "retrieval_ms": retrieval_ms,
+                            "prefill_ms": prefill_ms,
+                            "decode_ms": 0.0,
+                            "gloss_ms": 0.0,
+                            "total_e2e_ms": round(silence_wait_ms + retrieval_ms, 2),
+                        },
+                    },
+                    turn_id=turn_id,
+                )
+            return BranchGenerationResult(
+                request_id=request_id,
+                mode="SILENCE",
+                branches=[],
+                topk_ms=0.0,
+                decode_ms=0.0,
+                total_ms=0.0,
+                max_overlap=0.0,
+                cancelled=False,
+                turn_complete=False,
+                abstained=True,
+            )
+
+        effective_slots = (
+            slot_prompts
+            if slot_prompts is not None
+            else [SlotPrompt(prompt=prompt, intent_label="Tiếp ý", from_rag=False, shared_head=prompt)]
+        )
         task = asyncio.create_task(
             self._run_intent_generation(
                 request_id=request_id,
@@ -412,10 +523,10 @@ class BranchEngine:
         kind: str = "pause",
         waterfall_prefix: dict[str, float] | None = None,
     ) -> BranchGenerationResult:
-        """3-Branch Continuity over a single shared 1-hop Subgraph (`Tiếp ý` / `Mở rộng` / `Bước tiếp`).
+        """3-Branch Continuity over a single shared 1-hop Subgraph.
 
         Zero serial 1-token top-k probe; shares 95%+ KV-cache across slots with distinct slot
-        temperatures `(0.20, 0.38, 0.50)` and anti-repetition filtering against `spoken_prefix`
+        temperatures `(0.20, 0.28, 0.30)` and anti-repetition filtering against `spoken_prefix`
         and `last_user_turn`.
         """
         t0 = time.perf_counter()
@@ -469,6 +580,7 @@ class BranchEngine:
                 hit_limit,
                 max_words=MAX_SPOKEN_WORDS,
                 max_sentences=MAX_SPOKEN_SENTENCES,
+                spoken_prefix=spoken_prefix,
             )
             raw_first_line = raw_text.strip().split("\n", 1)[0].strip()
             raw_sent_ends = list(_COMPLETED_SENTENCE_BREAK_RE.finditer(raw_first_line))
@@ -611,6 +723,7 @@ class BranchEngine:
                     "request_id": request_id,
                     "kind": kind,
                     "mode": mode_tag,
+                    "abstained": False,
                     "spoken_prefix": spoken_prefix,
                     "shared_head_hash": shared_head_hash,
                     "kv_head_matched_prefill": kv_head_matched_prefill,
@@ -671,6 +784,7 @@ class BranchEngine:
         early_stopped = False
         stopped_eos = False
         ended_sentence = False
+        pending_sentence_stop = False
         last_partial_words = 0
         t_req = time.perf_counter()
         t_first_tok: float | None = None
@@ -707,6 +821,14 @@ class BranchEngine:
                         early_stopped = True
                         t_abort_start = time.perf_counter()
                         break
+                    # 1-token EOS grace check: if the previous token completed our target sentence(s),
+                    # let natural `<|im_end|>` / `stop: true` arrive (~20ms) so llama-server returns
+                    # exact `timings.cache_n` and commits the slot KV cleanly. Abort immediately only
+                    # if the model starts emitting a new unwanted sentence beyond our target.
+                    if pending_sentence_stop and piece.strip():
+                        early_stopped = True
+                        t_abort_start = time.perf_counter()
+                        break
                     tokens.append(piece)
                     acc = strip_unmatched_parens((prefix_text + "".join(tokens)).strip())
                     words = acc.split()
@@ -714,20 +836,15 @@ class BranchEngine:
                         last_partial_words = len(words)
                         await on_partial(request_id, branch_idx + 1, acc)
 
-                    # Allow 1-2 short natural sentences (~12-22 words) before early-stopping:
-                    # stop on sentence #2 completion, or once sentence #1 reaches >= 12 words,
-                    # while avoiding early stop on trailing decimal dots like "around 1.".
+                    # Allow 1-2 short natural sentences before arming the 1-token EOS grace check
+                    # (avoiding premature stop on decimals like "around 1.").
                     if re.search(r"(?<!\d)\.\s*$|[?!]\s*$", acc):
                         completed_sents = len(_COMPLETED_SENTENCE_BREAK_RE.findall(acc))
                         if completed_sents >= MAX_SPOKEN_SENTENCES or len(words) >= 12:
-                            early_stopped = True
                             ended_sentence = True
-                            t_abort_start = time.perf_counter()
-                            break
+                            pending_sentence_stop = True
                     elif len(words) >= 12 and re.search(r";\s*$", acc):
-                        early_stopped = True
-                        t_abort_start = time.perf_counter()
-                        break
+                        pending_sentence_stop = True
 
                     if stop_on_clause_words and len(words) >= 5:
                         last_w = words[-1].strip(".,!?").lower()
@@ -753,6 +870,7 @@ class BranchEngine:
         if not early_stopped and not stopped_eos and len(tokens) >= max(1, self._n_predict - 1):
             hit_limit = True
 
+        has_server_timings = bool(raw_timings) or tokens_cached_fallback > 0
         cache_n = int(raw_timings.get("cache_n", tokens_cached_fallback) or 0)
         prompt_n = int(raw_timings.get("prompt_n", tokens_evaluated_fallback) or 0)
         total_prompt_tok = cache_n + prompt_n
@@ -782,5 +900,7 @@ class BranchEngine:
                 "decode_ms": decode_ms,
                 "tok_per_s": round(float(tok_per_s), 1),
                 "abort_ms": abort_ms,
+                "early_aborted": early_stopped,
+                "timings_incomplete": early_stopped and not has_server_timings,
             },
         }
