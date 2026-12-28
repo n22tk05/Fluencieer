@@ -436,8 +436,10 @@ export interface WaterfallTimings {
 }
 
 export interface BranchesGeneratedRecord {
+  ts_ms?: number;
   turn_id?: number | null;
-  kind?: 'pause' | 'proactive' | string;
+  request_id?: string;
+  kind?: 'pause' | 'proactive' | 'chained' | string;
   mode?: string;
   abstained?: boolean;
   spoken_prefix?: string;
@@ -477,9 +479,17 @@ export interface BookmarkRecord {
   ts_ms?: number;
 }
 
+export interface LockedBranchRecord {
+  ts_ms?: number;
+  branch_id: number;
+  source?: string;
+  text?: string;
+}
+
 export interface TurnAggregate {
   turn_id: number;
   started_ts_ms?: number;
+  ended_ts_ms?: number;
   partner_speaker?: string;
   partner_text_en?: string;
   partner_text_vi?: string;
@@ -516,11 +526,9 @@ export interface TurnAggregate {
     per_slot?: Array<{ slot_id: number; cache_n?: number; prompt_n?: number }>;
   };
   branches?: BranchesGeneratedRecord;
-  locked_branch?: {
-    branch_id: number;
-    source?: string;
-    text?: string;
-  };
+  branches_runs?: BranchesGeneratedRecord[];
+  locked_branch?: LockedBranchRecord;
+  locked_branches?: LockedBranchRecord[];
   adoption?: BranchAdoptionRecord;
   bookmarked?: boolean;
   bookmark_note?: string;

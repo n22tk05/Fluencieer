@@ -178,14 +178,25 @@ function getOrCreateTurn(
       change_transitions: existing.change_transitions || [],
       graph_deltas: existing.graph_deltas || [],
       facts_covered: existing.facts_covered,
+      branches_runs: existing.branches_runs || [],
+      locked_branches: existing.locked_branches || [],
       raw_events: existing.raw_events,
     };
+    if (typeof tsMs === 'number' && tsMs > 0) {
+      if (!copy.started_ts_ms || tsMs < copy.started_ts_ms) {
+        copy.started_ts_ms = tsMs;
+      }
+      if (!copy.ended_ts_ms || tsMs > copy.ended_ts_ms) {
+        copy.ended_ts_ms = tsMs;
+      }
+    }
     turnsById[turnId] = copy;
     return copy;
   }
   const created: TurnAggregate = {
     turn_id: turnId,
     started_ts_ms: tsMs,
+    ended_ts_ms: tsMs,
     stage: currentStage || 'present',
     transitions: [],
     gate_decisions: [],
@@ -193,6 +204,8 @@ function getOrCreateTurn(
     change_transitions: [],
     graph_deltas: [],
     facts_covered: [],
+    branches_runs: [],
+    locked_branches: [],
     raw_events: [],
   };
   turnsById[turnId] = created;
@@ -652,14 +665,24 @@ export function applyEventMutable(state: DerivedInspectorData, evt: InspectorEve
     }
 
     case 'branches.generated': {
+      const reqId = typeof payload.request_id === 'string' ? payload.request_id : undefined;
+      const rawKind = typeof payload.kind === 'string' ? payload.kind : undefined;
+      const resolvedKind =
+        rawKind === 'chained' || (reqId && reqId.startsWith('chain-'))
+          ? 'chained'
+          : rawKind;
       const rec: BranchesGeneratedRecord = {
         ...(payload as unknown as BranchesGeneratedRecord),
+        ts_ms: evt.ts_ms,
         turn_id: turnId,
+        request_id: reqId,
+        kind: resolvedKind,
         slots: Array.isArray(payload.slots) ? (payload.slots as BranchesGeneratedRecord['slots']) : [],
       };
       if (turnId !== null) {
         const t = state.turnsById[turnId];
         t.branches = rec;
+        t.branches_runs = [...(t.branches_runs || []), rec];
       }
       break;
     }
@@ -667,11 +690,14 @@ export function applyEventMutable(state: DerivedInspectorData, evt: InspectorEve
     case 'branch.locked': {
       if (turnId !== null) {
         const t = state.turnsById[turnId];
-        t.locked_branch = {
+        const lockRec = {
+          ts_ms: evt.ts_ms,
           branch_id: Number(payload.branch_id ?? 0),
           source: payload.source as string | undefined,
           text: payload.text as string | undefined,
         };
+        t.locked_branch = lockRec;
+        t.locked_branches = [...(t.locked_branches || []), lockRec];
       }
       break;
     }
@@ -964,9 +990,32 @@ export function hydrateFromSnapshot(snapshot: InspectorSnapshotPayload): Derived
           ? rawTurn.retrievals[rawTurn.retrievals.length - 1]
           : undefined);
 
+      const rawEvents = rawTurn.raw_events || [];
+      const lastRawEventTs =
+        rawEvents.length > 0 ? rawEvents[rawEvents.length - 1]?.ts_ms : undefined;
+      const normalizedBranchesRuns = Array.isArray(rawTurn.branches_runs)
+        ? rawTurn.branches_runs.map((b) => ({
+            ...b,
+            kind:
+              b.kind === 'chained' || (b.request_id && b.request_id.startsWith('chain-'))
+                ? 'chained'
+                : b.kind,
+          }))
+        : branches
+          ? [branches]
+          : [];
+      const singleLock = rawTurn.branch_locked ?? rawTurn.locked_branch ?? undefined;
+      const normalizedLocks =
+        Array.isArray(rawTurn.locked_branches) && rawTurn.locked_branches.length > 0
+          ? rawTurn.locked_branches
+          : singleLock
+            ? [singleLock]
+            : [];
+
       const normalizedTurn: TurnAggregate = {
         turn_id: rawTurn.turn_id,
         started_ts_ms: rawTurn.started_ts_ms,
+        ended_ts_ms: rawTurn.ended_ts_ms ?? rawTurn.updated_ts_ms ?? lastRawEventTs ?? rawTurn.started_ts_ms,
         partner_speaker: rawTurn.partner_final?.speaker ?? rawTurn.partner_speaker,
         partner_text_en:
           rawTurn.partner_final?.text_en ?? rawTurn.translation?.text_en ?? rawTurn.partner_text_en,
@@ -1008,12 +1057,17 @@ export function hydrateFromSnapshot(snapshot: InspectorSnapshotPayload): Derived
         facts_covered: rawTurn.facts_covered || [],
         memory_snapshot: rawTurn.memory_snapshot ?? undefined,
         prefill: lastPrefill ?? undefined,
-        branches: branches ?? undefined,
-        locked_branch: rawTurn.branch_locked ?? rawTurn.locked_branch ?? undefined,
+        branches:
+          normalizedBranchesRuns.length > 0
+            ? normalizedBranchesRuns[normalizedBranchesRuns.length - 1]
+            : branches ?? undefined,
+        branches_runs: normalizedBranchesRuns,
+        locked_branch: singleLock,
+        locked_branches: normalizedLocks,
         adoption: rawTurn.adoption ?? undefined,
         bookmarked: rawTurn.bookmarked,
         bookmark_note: rawTurn.bookmark_note,
-        raw_events: rawTurn.raw_events || [],
+        raw_events: rawEvents,
       };
 
       base.turnsById[normalizedTurn.turn_id] = normalizedTurn;

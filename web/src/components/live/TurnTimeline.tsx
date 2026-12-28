@@ -5,6 +5,7 @@ import { formatMs, formatScore, formatTime, stageShortLabel } from '../../utils/
 import { buildTurnCardSnapshotText } from '../../utils/snapshotExport';
 import { SectionHeader } from '../common/SectionHeader';
 import { TermHint } from '../common/TermHint';
+import { buildTurnMilestones } from './SegmentTimelineStrip';
 
 type TimelineFilter = 'all' | 'miss' | 'silence' | 'bookmarked' | 'dropped';
 
@@ -139,6 +140,11 @@ export const TurnTimeline: React.FC = () => {
               turn.stage_changes && turn.stage_changes.length > 0
                 ? turn.stage_changes[turn.stage_changes.length - 1]
                 : null;
+            const milestones = buildTurnMilestones(turn);
+            const turnDurationMs =
+              turn.ended_ts_ms && turn.started_ts_ms && turn.ended_ts_ms > turn.started_ts_ms
+                ? turn.ended_ts_ms - turn.started_ts_ms
+                : undefined;
 
             return (
               <article
@@ -162,6 +168,7 @@ export const TurnTimeline: React.FC = () => {
                     </strong>
                     <span className="text-muted mono" style={{ fontSize: 11 }}>
                       {formatTime(turn.started_ts_ms)}
+                      {turnDurationMs !== undefined ? ` · ${formatMs(turnDurationMs)}` : ''}
                     </span>
                     {turn.adoption && (
                       <span
@@ -237,6 +244,24 @@ export const TurnTimeline: React.FC = () => {
                     </button>
                   </div>
                 </div>
+
+                {/* Intra-turn Segment Milestone Timeline Row */}
+                {milestones.length > 0 && (
+                  <div className="turn-milestone-strip" aria-label="Các mốc thời gian trong lượt">
+                    {milestones.map((m, idx) => (
+                      <React.Fragment key={m.key}>
+                        {idx > 0 && <span className="turn-milestone-sep">→</span>}
+                        <span className={`turn-milestone-chip tone-${m.tone}`}>
+                          {m.deltaMs !== undefined && m.deltaMs > 0 && (
+                            <span className="mono turn-milestone-delta">+{formatMs(m.deltaMs)}</span>
+                          )}
+                          <span>{m.label}</span>
+                          {m.detail && <span className="mono turn-milestone-detail">({m.detail})</span>}
+                        </span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
 
                 {/* Partner Speech + Translation (clean flat indentation, no inner card box) */}
                 {turn.partner_text_en && (
@@ -319,7 +344,16 @@ export const TurnTimeline: React.FC = () => {
                       }}
                     >
                       <span>
-                        3 nhánh gợi ý ({turn.branches.kind === 'proactive' ? 'chủ động' : 'ngập ngừng'})
+                        3 nhánh gợi ý (
+                        {turn.branches.kind === 'proactive'
+                          ? 'chủ động'
+                          : turn.branches.kind === 'chained' || turn.branches.request_id?.startsWith('chain-')
+                            ? 'nối tiếp sau Lock'
+                            : 'ngập ngừng'}
+                        {turn.branches_runs && turn.branches_runs.length > 1
+                          ? ` · lần ${turn.branches_runs.length}`
+                          : ''}
+                        )
                       </span>
                       <span className="mono">
                         E2E {formatMs(turn.branches.waterfall?.total_e2e_ms ?? turn.branches.total_ms)}

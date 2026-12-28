@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { useInspectorStore } from '../../store/useInspectorStore';
 import { formatMs } from '../../utils/format';
 import { TermHint } from '../common/TermHint';
+import { SegmentTimelineStrip } from './SegmentTimelineStrip';
 import { TurnTimeline } from './TurnTimeline';
 import { TurnDeepDive } from './TurnDeepDive';
 
@@ -70,6 +71,9 @@ export const LiveXRayView: React.FC = () => {
           Sự kiện đã nhận: {data.totalEventsCount}
         </div>
       </div>
+
+      {/* Horizontal Segment Timeline Row across all segments/turns */}
+      <SegmentTimelineStrip />
 
       {/* Primary Hierarchy-First 2-Column Bento (42% Timeline / 58% Deep-Dive) */}
       <div className="live-xray-grid">

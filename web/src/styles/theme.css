@@ -654,6 +654,210 @@ body,
   color: var(--text-primary);
 }
 
+/* Horizontal Session Segment Timeline Row & Intra-Turn Milestone Strip */
+.segment-timeline-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 11px;
+  margin-bottom: 9px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.segment-timeline-bar.empty {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.segment-timeline-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.segment-axis-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.segment-axis-track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.segment-axis-block {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 0.12s ease, box-shadow 0.12s ease;
+}
+
+.segment-axis-block:hover,
+.segment-axis-block.selected {
+  opacity: 1;
+  z-index: 2;
+  box-shadow: 0 0 0 1px var(--text-primary);
+}
+
+.segment-axis-block.tone-blue { background: var(--blue); }
+.segment-axis-block.tone-green { background: var(--green); }
+.segment-axis-block.tone-amber { background: var(--amber); }
+.segment-axis-block.tone-red { background: var(--red); }
+.segment-axis-block.tone-muted { background: #6b6b78; }
+
+.segment-pills-scroll {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.segment-gap-badge {
+  align-self: center;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--amber-border);
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+
+.segment-pill {
+  flex: 0 0 auto;
+  width: 214px;
+  text-align: left;
+  padding: 5px 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-left-width: 2px;
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.segment-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.segment-pill.tone-blue { border-left-color: var(--blue); }
+.segment-pill.tone-green { border-left-color: var(--green); }
+.segment-pill.tone-amber { border-left-color: var(--amber); }
+.segment-pill.tone-red { border-left-color: var(--red); }
+.segment-pill.tone-muted { border-left-color: #6b6b78; }
+
+.segment-pill.selected {
+  background: var(--bg-hover);
+  border-color: var(--blue-border);
+  border-left-color: var(--blue);
+}
+
+.segment-pill-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.segment-role {
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.segment-dur {
+  color: var(--text-secondary);
+}
+
+.segment-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.segment-tag.tag-blue {
+  color: var(--blue);
+  background: var(--blue-bg);
+}
+
+.segment-tag.tag-red {
+  color: var(--red);
+  background: var(--red-bg);
+}
+
+.segment-pill-snippet {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.turn-milestone-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 4px 7px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+
+.turn-milestone-sep {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.turn-milestone-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+}
+
+.turn-milestone-chip.tone-blue { color: var(--blue); font-weight: 500; }
+.turn-milestone-chip.tone-green { color: var(--green); }
+.turn-milestone-chip.tone-amber { color: var(--amber); }
+.turn-milestone-chip.tone-red { color: var(--red); font-weight: 500; }
+
+.turn-milestone-delta {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.turn-milestone-detail {
+  opacity: 0.85;
+  font-size: 10.5px;
+}
+
 /* Live X-Ray Bento Layout (Hierarchy-first: 42% / 58%) */
 .live-xray-layout {
   display: flex;
