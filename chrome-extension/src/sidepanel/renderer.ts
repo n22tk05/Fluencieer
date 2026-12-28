@@ -193,21 +193,21 @@ export class SidePanelRenderer {
     const displayPrefix = state.scriptPrefix.trim();
     const displayLocked = state.lockedText.trim();
     const hasPrefix = displayPrefix.length > 0;
-    const lockedInRail =
-      state.livePhase === "branch_locked" &&
-      state.lockedBranchId !== null &&
-      state.branches.some((b) => b.id === state.lockedBranchId);
-    // Zero-Jump rule: never pop #locked-cue-box above #branch-rail when the locked row is already
-    // visible in the rail (showing a new bar above it shifts the sentence the user is reading!).
-    const showFallbackLockedBox = displayLocked.length > 0 && !lockedInRail;
+    // Always pin the locked branch cleanly right underneath the reader's script (#locked-cue-box)
+    // so newly generated follow-up branches can stream/render directly below it in #branch-rail!
+    const showLockedBox = displayLocked.length > 0;
     this.scriptPrefix.textContent = hasPrefix
       ? displayPrefix
       : state.proactiveReady
         ? "Gợi ý mở lời cho câu hỏi trên:"
         : "Đang nghe giọng nói...";
-    this.lockedCueBox.classList.toggle("hidden", !showFallbackLockedBox);
-    if (showFallbackLockedBox) {
-      this.scriptLocked.textContent = displayLocked;
+    this.lockedCueBox.classList.toggle("hidden", !showLockedBox);
+    if (showLockedBox) {
+      this.renderBranchTextWithProgress(
+        this.scriptLocked,
+        displayLocked,
+        state.lockedConsumedWords
+      );
     }
     const scriptBox = this.scriptPrefix.parentElement;
     if (scriptBox) {
@@ -227,13 +227,11 @@ export class SidePanelRenderer {
         continue;
       }
 
-      // In branch_locked state, keep unselected rows visible but dimmed while emphasizing the locked row
-      const isUnselectedLocked =
-        state.livePhase === "branch_locked" && state.lockedBranchId !== branch.id;
-
       rowEls.row.classList.remove("hidden");
-      rowEls.row.dataset["locked"] = String(state.lockedBranchId === branch.id);
-      rowEls.row.dataset["dimmed"] = String(isUnselectedLocked);
+      // When locked branch is pinned in #locked-cue-box, #branch-rail holds the NEW follow-up branches
+      // so none of them should be dimmed or marked as the old locked row!
+      rowEls.row.dataset["locked"] = "false";
+      rowEls.row.dataset["dimmed"] = "false";
       const isEnding = Boolean(branch.is_ending);
       rowEls.row.dataset["ending"] = String(isEnding);
       const intentTag = (branch.intent_label ?? "").trim();
@@ -241,12 +239,7 @@ export class SidePanelRenderer {
       rowEls.tagBadge.textContent = intentTag;
       rowEls.tagBadge.title = (branch.source_snippet ?? "").trim();
       rowEls.endBadge.classList.toggle("hidden", !isEnding);
-      const isThisLocked = state.livePhase === "branch_locked" && state.lockedBranchId === branch.id;
-      this.renderBranchTextWithProgress(
-        rowEls.en,
-        branch.en,
-        isThisLocked ? state.lockedConsumedWords : 0
-      );
+      this.renderBranchTextWithProgress(rowEls.en, branch.en, 0);
       const subViText = state.showViTranslation ? (branch.sub_vi ?? "").trim() : "";
       rowEls.subVi.classList.toggle("hidden", subViText.length === 0);
       rowEls.subVi.textContent = subViText;

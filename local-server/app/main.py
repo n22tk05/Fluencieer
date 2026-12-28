@@ -185,6 +185,7 @@ class FluencieerLocalServer:
         )
         self._stop_event = asyncio.Event()
         self._pause_task: asyncio.Task[None] | None = None
+        self._pause_task_is_chained: bool = False
         self._branch_translate_task: asyncio.Task[None] | None = None
         self._deferred_pause_req: tuple[str, int | None] | None = None
         self._pause_gen_seq: int = 0
@@ -484,6 +485,7 @@ class FluencieerLocalServer:
     async def _cancel_pause_task(self) -> float:
         """Cancel any background WS pause-trigger task + active branch engine work."""
         self._pause_gen_seq += 1
+        self._pause_task_is_chained = False
         task = self._pause_task
         self._pause_task = None
         if task is not None and not task.done():
@@ -650,10 +652,12 @@ class FluencieerLocalServer:
             user_text=committed_text,
             turn_id=tid,
         )
-        # CRITICAL: flush Gemini Live turn + reset STT buffer + aligner so Turn N+1 never concatenates Turn N!
+        # CRITICAL: flush Gemini Live turn + reset STT buffer so Turn N+1 never concatenates Turn N,
+        # while preserving any offered/chained branches on the aligner (offset reset to 0) so voice.lock
+        # still fires immediately from word #1 even after pausing >1.5s to read the options!
         asyncio.create_task(self.stt.flush_turn_end(), name=f"stt-flush-turn-{tid}")
         self.stt.reset_turn_snapshot(suppress_until_audio=True)
-        self._turn_epoch = self.aligner.reset_turn()
+        self._turn_epoch = self.aligner.on_stt_turn_reset()
         self._deferred_pause_req = None
         self._current_turn_id += 1
         self._reset_inspector_turn_tracking()
@@ -924,6 +928,7 @@ class FluencieerLocalServer:
                     "is_first_interim": ev.is_first_interim,
                     "echo_consumed": align_upd.echo_consumed,
                     "consumed_words": align_upd.consumed_words,
+                    "lock_released": align_upd.lock_released,
                     "turn_reopened": False,
                 },
             }
@@ -1524,8 +1529,16 @@ class FluencieerLocalServer:
         self._schedule_prefill_if_sidecar_ready("")
 
     async def _ws_turn_user_delta(self, envelope: ClientEnvelope) -> None:
-        # Barge-in: cancel any in-flight pause-trigger generation immediately
-        await self._cancel_pause_task()
+        # Barge-in: cancel in-flight pause-trigger generation, EXCEPT when we are actively
+        # pre-generating chained follow-up branches while the user reads their locked branch!
+        keep_chained = (
+            self._pause_task_is_chained
+            and self._pause_task is not None
+            and not self._pause_task.done()
+            and self.aligner.locked_branch_id is not None
+        )
+        if not keep_chained:
+            await self._cancel_pause_task()
         raw_spoken = str(envelope.payload.get("spoken_prefix") or "")
         clean_spoken = strip_fillers(raw_spoken)
         if raw_spoken.strip():
@@ -1855,6 +1868,7 @@ class FluencieerLocalServer:
             req=request_id,
             opponent=opponent_text[:90],
         )
+        self._pause_task_is_chained = False
         self._pause_task = asyncio.create_task(
             self._run_pause_task(
                 gen_seq=gen_seq,
@@ -1893,6 +1907,7 @@ class FluencieerLocalServer:
             req=request_id,
             prefix_chars=len(combined_prefix),
         )
+        self._pause_task_is_chained = True
         self._pause_task = asyncio.create_task(
             self._run_pause_task(
                 gen_seq=gen_seq,
@@ -1985,7 +2000,7 @@ class FluencieerLocalServer:
                 slot_prompts=slot_prompts,
                 on_partial=_relay_partial,
                 turn_id=tid,
-                kind="proactive" if proactive else "pause",
+                kind="proactive" if proactive else ("chained" if chained else "pause"),
                 waterfall_prefix={
                     "silence_wait_ms": silence_wait_ms,
                     "retrieval_ms": self.context.last_retrieval_ms,

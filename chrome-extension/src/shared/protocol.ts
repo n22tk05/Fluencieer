@@ -284,6 +284,7 @@ export type WsServerMsg =
         is_first_interim: boolean;
         echo_consumed: boolean;
         consumed_words?: number;
+        lock_released?: boolean;
         turn_reopened?: boolean;
       };
     }

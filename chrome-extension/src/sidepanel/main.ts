@@ -15,8 +15,9 @@ import { PrepControls } from "./prep-controls";
 import { SidePanelRenderer } from "./renderer";
 import {
   combineScriptNoDup,
-  isEndingBranchText,
+  hasReadFullBranch,
   isProgressiveRevision,
+  normWords,
 } from "./script-utils";
 import { StateStore } from "./state-store";
 import { LocalWsClient } from "./ws-client";
@@ -33,6 +34,8 @@ let bufferedMode = "";
 let lastTriggeredPrefix: string | null = null;
 let emptyPrefixTriggeredForTurn = false;
 let lockedBranchConsumed = false;
+let chainedBranchesReady = false;
+let maxLockedExpectedWords = 0;
 let offScriptDimTimer: number | null = null;
 let branchHoldTimer: number | null = null;
 let sttPauseFallbackTimer: number | null = null;
@@ -112,6 +115,26 @@ function armSttPauseFallbackTimer(snapshotText: string): void {
   }, STT_PAUSE_FALLBACK_MS);
 }
 
+function hasSpokenBeyondLockedBranch(liveScript: string, lockedBranch: string): boolean {
+  const liveCount = normWords(liveScript).length;
+  if (liveCount === 0) return false;
+  // 1. User continued speaking in the same STT turn past the expected end of the locked branch (+2 words)
+  if (maxLockedExpectedWords > 0 && liveCount >= maxLockedExpectedWords + 2) {
+    return true;
+  }
+  // 2. STT started a fresh turn (short liveCount) AFTER user already finished reading the locked branch,
+  // and the new words aren't just a tail echo of the locked branch itself!
+  if (lockedBranchConsumed && lockedBranch.trim().length > 0) {
+    const lockedSet = new Set(normWords(lockedBranch));
+    const liveWords = normWords(liveScript);
+    const nonLockedWords = liveWords.filter((w) => w.length >= 3 && !lockedSet.has(w));
+    if (nonLockedWords.length >= 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function finalizeTurnToListening(): void {
   clearOffScriptTimer();
   clearBranchHoldTimer();
@@ -127,6 +150,8 @@ function finalizeTurnToListening(): void {
   lockedCanonicalScript = "";
   endingLockScript = "";
   lockedBranchConsumed = false;
+  chainedBranchesReady = false;
+  maxLockedExpectedWords = 0;
   if (finalText) {
     historyTracker.appendTurn("user", "Bạn", finalText);
   }
@@ -273,23 +298,25 @@ const audioPipeline = new AudioPipeline({
     if (historyTracker.isOpponentDirty && s.opponentEn && s.opponentEn !== DEFAULT_OPPONENT_PLACEHOLDER) {
       historyTracker.appendTurn("opponent", s.opponentSpeaker, s.opponentEn);
     }
+    if (s.livePhase === "branch_locked") {
+      // Keep in-flight or ready chained follow-up branches intact while user reads the locked branch
+      return;
+    }
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";
     if (s.livePhase === "listening") {
       store.patch({ livePhase: "speaking_active" });
-    } else if (s.branchesVisible && s.livePhase !== "branch_locked") {
+    } else if (s.branchesVisible) {
       store.patch({ branchesDimmed: true });
     }
   },
   onSpeechResume() {
     clearBranchHoldTimer();
-    tier2Revealed = false;
-    bufferedBranches = [];
-    bufferedMode = "";
     const s = store.snapshot;
     const spoken = s.scriptPrefix.trim();
     if (s.livePhase === "branch_locked" || s.lockedText.length > 0) {
+      // Do NOT clear bufferedBranches or activeRequestId while chained follow-up branches are streaming/ready
       wsClient.sendJson({
         type: "turn.user_delta",
         payload: { spoken_prefix: spoken },
@@ -297,6 +324,9 @@ const audioPipeline = new AudioPipeline({
       return;
     }
 
+    tier2Revealed = false;
+    bufferedBranches = [];
+    bufferedMode = "";
     store.patch({
       activeRequestId: null,
       branchesDimmed: s.branchesVisible,
@@ -310,10 +340,51 @@ const audioPipeline = new AudioPipeline({
     if (!wsClient.isConnected || store.snapshot.view !== "live") return;
     // If the user already selected an ending branch (kết câu), never generate more branches for this turn
     if (store.snapshot.turnComplete) return;
-    // If look-ahead follow-up branches are already ready after finishing the locked branch, promote them instantly!
-    if (store.snapshot.livePhase === "branch_locked" && store.snapshot.nextBranches.length > 0) {
-      promoteNextBranchesIfReady();
-      return;
+    const snap = store.snapshot;
+    if (snap.livePhase === "branch_locked") {
+      const spokePastLock = hasSpokenBeyondLockedBranch(snap.scriptPrefix, snap.lockedText);
+      // Case 1: User finished reading the locked branch and paused (without speaking a brand-new clause) ->
+      // release #locked-cue-box and keep the already-displayed chained branches steady (0ms wait!)
+      if (!spokePastLock && chainedBranchesReady && snap.branches.length > 0) {
+        const isFactLocked = snap.branchMode.startsWith("FACT-LOCKED");
+        chainedBranchesReady = false;
+        lockedBranchConsumed = false;
+        maxLockedExpectedWords = 0;
+        store.patch({
+          livePhase: isFactLocked ? "speaking_pause_fact_locked" : "speaking_pause_divergent",
+          lockedText: "",
+          lockedBranchId: null,
+          lockedConsumedWords: 0,
+          branchesVisible: true,
+          branchesDimmed: false,
+        });
+        armBranchHoldTimer();
+        return;
+      }
+      // If user already spoke new words beyond the locked branch (without matching a chained branch),
+      // release the stale lock and fall through to dispatchPauseTrigger(spoken) so UI never stalls!
+      if (spokePastLock) {
+        chainedBranchesReady = false;
+        lockedBranchConsumed = false;
+        maxLockedExpectedWords = 0;
+        store.patch({
+          livePhase: snap.branchesVisible ? "speaking_pause_divergent" : "speaking_active",
+          lockedText: "",
+          lockedBranchId: null,
+          lockedConsumedWords: 0,
+        });
+      } else {
+        // Case 2: Look-ahead nextBranches fallback
+        if (snap.nextBranches.length > 0) {
+          promoteNextBranchesIfReady();
+          return;
+        }
+        // Case 3: Chained generation is still in-flight -> let it finish and display immediately!
+        if (snap.activeRequestId !== null) {
+          tier2Revealed = true;
+          return;
+        }
+      }
     }
     const spoken = foldLockedIntoPrefix();
     // Never overwrite fresh/in-flight chained branches for the exact same spoken prefix
@@ -337,9 +408,33 @@ const audioPipeline = new AudioPipeline({
   },
   onRevealPause() {
     tier2Revealed = true;
-    if (store.snapshot.livePhase === "branch_locked" && store.snapshot.nextBranches.length > 0) {
-      promoteNextBranchesIfReady();
-      return;
+    const snap = store.snapshot;
+    if (snap.livePhase === "branch_locked") {
+      const spokePastLock = hasSpokenBeyondLockedBranch(snap.scriptPrefix, snap.lockedText);
+      if (!spokePastLock && chainedBranchesReady && snap.branches.length > 0) {
+        const isFactLocked = snap.branchMode.startsWith("FACT-LOCKED");
+        chainedBranchesReady = false;
+        lockedBranchConsumed = false;
+        maxLockedExpectedWords = 0;
+        store.patch({
+          livePhase: isFactLocked ? "speaking_pause_fact_locked" : "speaking_pause_divergent",
+          lockedText: "",
+          lockedBranchId: null,
+          lockedConsumedWords: 0,
+          branchesVisible: true,
+          branchesDimmed: false,
+        });
+        armBranchHoldTimer();
+        return;
+      }
+      if (!spokePastLock && snap.nextBranches.length > 0) {
+        promoteNextBranchesIfReady();
+        return;
+      }
+      if (!spokePastLock) {
+        // Chained generation still streaming -> keep #locked-cue-box intact while #branch-rail populates
+        return;
+      }
     }
     revealBufferedBranches();
   },
@@ -404,10 +499,49 @@ function handleServerMessage(msg: WsServerMsg): void {
     const cleanDelta = (msg.payload.live_text ?? msg.payload.text).trim();
     const incomingConsumed =
       typeof msg.payload.consumed_words === "number" ? msg.payload.consumed_words : 0;
-    const nextConsumed =
-      store.snapshot.livePhase === "branch_locked"
-        ? Math.max(store.snapshot.lockedConsumedWords, incomingConsumed)
-        : 0;
+    const isLocked = store.snapshot.livePhase === "branch_locked";
+    // Server explicitly notified that the user finished reading the locked branch AND kept speaking
+    // extra words (not yet matching a chained branch) -> release #locked-cue-box immediately while
+    // keeping chained branches visible in #branch-rail so back-to-back voice.lock or pause.trigger never stalls!
+    if (isLocked && msg.payload.lock_released) {
+      const hasChainedInRail = store.snapshot.branches.length > 0;
+      const isFactLocked = store.snapshot.branchMode.startsWith("FACT-LOCKED");
+      lockedBranchConsumed = false;
+      chainedBranchesReady = false;
+      maxLockedExpectedWords = 0;
+      store.patch({
+        turnEpoch: msg.payload.turn_epoch,
+        livePhase: hasChainedInRail
+          ? isFactLocked
+            ? "speaking_pause_fact_locked"
+            : "speaking_pause_divergent"
+          : "speaking_active",
+        scriptPrefix: cleanDelta,
+        lockedText: "",
+        lockedBranchId: null,
+        lockedConsumedWords: 0,
+        branchesVisible: hasChainedInRail,
+        proactiveReady: false,
+        turnComplete: false,
+      });
+      if (cleanDelta && cleanDelta !== lastSttDeltaText) {
+        lastSttDeltaText = cleanDelta;
+        armSttPauseFallbackTimer(cleanDelta);
+      }
+      return;
+    }
+    const nextConsumed = isLocked
+      ? Math.max(store.snapshot.lockedConsumedWords, incomingConsumed)
+      : 0;
+    if (
+      isLocked &&
+      store.snapshot.lockedText.length > 0 &&
+      !lockedBranchConsumed &&
+      (hasReadFullBranch(cleanDelta, store.snapshot.lockedText) ||
+        nextConsumed >= store.snapshot.lockedText.trim().split(/\s+/).length)
+    ) {
+      lockedBranchConsumed = true;
+    }
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
       scriptPrefix: cleanDelta,
@@ -430,10 +564,12 @@ function handleServerMessage(msg: WsServerMsg): void {
     clearOffScriptTimer();
     clearSttPauseFallbackTimer();
     lockedBranchConsumed = false;
-    const isEnding = Boolean(msg.payload.turn_complete) || isEndingBranchText(msg.payload.text);
+    chainedBranchesReady = false;
+    // Never treat normal sentence-ending punctuation (".") as turn_complete — only explicit server flag!
+    const isEnding = Boolean(msg.payload.turn_complete);
     const nextReqId = isEnding ? null : (msg.payload.next_request_id ?? null);
-    // Pre-fetch chained branches silently in background; keep locked branch steady while reading!
-    tier2Revealed = false;
+    // Stream and reveal chained follow-up branches immediately below the pinned locked branch!
+    tier2Revealed = !isEnding;
     bufferedBranches = [];
     bufferedMode = "";
     lastTriggeredPrefix = null;
@@ -446,12 +582,18 @@ function handleServerMessage(msg: WsServerMsg): void {
       typeof msg.payload.display_script === "string" && msg.payload.display_script.trim().length > 0
         ? msg.payload.display_script
         : combineScriptNoDup(basePrefix, msg.payload.text);
+    const liveWordsNow = normWords(store.snapshot.scriptPrefix).length;
+    const lockedWordsCount = normWords(msg.payload.text).length;
+    const alreadyConsumed = Math.max(0, msg.payload.consumed_words ?? 0);
+    maxLockedExpectedWords =
+      liveWordsNow + Math.max(0, lockedWordsCount - alreadyConsumed);
     endingLockScript = isEnding ? lockedCanonicalScript.trim() : "";
     store.patch({
       turnEpoch: msg.payload.turn_epoch,
       livePhase: "branch_locked",
       activeRequestId: nextReqId,
       nextRequestId: nextReqId,
+      branches: [],
       nextBranches: [],
       nextBranchMode: "",
       branchesVisible: false,
@@ -477,6 +619,7 @@ function handleServerMessage(msg: WsServerMsg): void {
       tier2Revealed = false;
       bufferedBranches = [];
       bufferedMode = "";
+      chainedBranchesReady = false;
       store.patch({
         turnEpoch: serverEpoch,
         activeRequestId: null,
@@ -485,9 +628,10 @@ function handleServerMessage(msg: WsServerMsg): void {
         turnComplete: true,
       });
     } else if (nextReqId) {
-      tier2Revealed = false;
+      tier2Revealed = true;
       bufferedBranches = [];
       bufferedMode = "";
+      chainedBranchesReady = false;
       store.patch({
         turnEpoch: serverEpoch,
         activeRequestId: nextReqId,
@@ -525,6 +669,8 @@ function handleServerMessage(msg: WsServerMsg): void {
         offScriptDimTimer = null;
         if (store.snapshot.turnEpoch !== targetEpoch) return;
         const snap = store.snapshot;
+        chainedBranchesReady = false;
+        lockedBranchConsumed = false;
         if (snap.livePhase === "branch_locked" && !snap.branchesVisible) {
           // Diverged while locked without visible follow-up branches -> switch to live speaking card cleanly
           store.patch({
@@ -611,6 +757,16 @@ function handleServerMessage(msg: WsServerMsg): void {
     next.sort((a, b) => a.id - b.id);
     bufferedBranches = next;
 
+    if (store.snapshot.livePhase === "branch_locked") {
+      // Stream newly generated follow-up branches directly into #branch-rail below #locked-cue-box!
+      store.patch({
+        branches: bufferedBranches,
+        branchesVisible: true,
+        branchesDimmed: false,
+      });
+      return;
+    }
+
     if (tier2Revealed) {
       revealBufferedBranches();
     }
@@ -689,12 +845,18 @@ function handleServerMessage(msg: WsServerMsg): void {
       lastTriggeredPrefix =
         lockedCanonicalScript ||
         combineScriptNoDup(store.snapshot.scriptPrefix, store.snapshot.lockedText);
-      // Show the next 3 follow-up branches in the look-ahead preview drawer while user finishes reading!
+      chainedBranchesReady = true;
+      // Display the new follow-up branches immediately in #branch-rail right underneath the pinned
+      // locked branch (#locked-cue-box) so the user has 0ms wait during or right after reading!
       if (store.snapshot.livePhase === "branch_locked" && store.snapshot.lockedText.length > 0) {
         store.patch({
-          nextBranchMode: msg.payload.mode,
-          nextBranches: msg.payload.branches,
-          nextRequestId: msg.payload.request_id,
+          branchMode: msg.payload.mode,
+          branches: msg.payload.branches,
+          branchesVisible: true,
+          branchesDimmed: false,
+          nextBranchMode: "",
+          nextBranches: [],
+          nextRequestId: null,
         });
         armBranchHoldTimer();
         return;
@@ -765,17 +927,21 @@ function handleServerMessage(msg: WsServerMsg): void {
 
 function lockBranch(branchIndex: 1 | 2 | 3): void {
   const s = store.snapshot;
-  if (s.view !== "live" || !s.branchesVisible || s.livePhase === "branch_locked") return;
+  if (s.view !== "live" || !s.branchesVisible || s.branches.length === 0) return;
   const chosen = s.branches.find((b) => b.id === branchIndex) ?? s.branches[branchIndex - 1];
   if (!chosen) return;
 
-  // Visual cue highlight only: never mutate scriptPrefix or lock out future pauses
+  // Pin chosen branch in #locked-cue-box below script and immediately generate chained follow-ups
   clearOffScriptTimer();
   clearSttPauseFallbackTimer();
-  tier2Revealed = false;
+  tier2Revealed = true;
   bufferedBranches = [];
   bufferedMode = "";
   lastTriggeredPrefix = null;
+  lockedBranchConsumed = false;
+  chainedBranchesReady = false;
+  lockedCanonicalScript = combineScriptNoDup(s.scriptPrefix, chosen.en);
+  maxLockedExpectedWords = normWords(s.scriptPrefix).length + normWords(chosen.en).length;
 
   wsClient.sendJson({
     type: "branch.lock",
@@ -792,6 +958,7 @@ function lockBranch(branchIndex: 1 | 2 | 3): void {
     livePhase: "branch_locked",
     activeRequestId: null,
     nextRequestId: null,
+    branches: [],
     nextBranches: [],
     nextBranchMode: "",
     branchesVisible: false,
@@ -851,6 +1018,8 @@ function resetConversationView(notifyServer: boolean): void {
   emptyPrefixTriggeredForTurn = false;
   historyTracker.reset();
   lockedBranchConsumed = false;
+  chainedBranchesReady = false;
+  maxLockedExpectedWords = 0;
   store.patch({
     opponentSpeaker: "Đối phương",
     opponentEn: DEFAULT_OPPONENT_PLACEHOLDER,
