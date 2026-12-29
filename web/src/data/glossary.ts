@@ -55,9 +55,19 @@ export const GLOSSARY: Record<string, GlossaryEntry> = {
       'Cơ chế thu trực tiếp âm thanh phát ra loa Windows (giọng đối phương trong cuộc họp) không cần cáp ảo. Khi loa im lặng hoàn toàn, Fluencieer bơm khung im lặng (Silence Injection) để giữ kết nối ổn định.',
   },
   Ducking: {
-    title: 'Ducking (Nhường tiếng đối phương)',
+    title: 'Ducking (Đè loa đối phương khi bạn nói)',
     description:
-      'Cơ chế tạm chặn kích hoạt gợi ý khi loa đối phương (WASAPI Partner RMS) đang phát tiếng lớn, tránh nhiễu âm thanh loa dội ngược vào micro gây nhận nhầm lượt nói.',
+      'Khi micro của bạn phát hiện tiếng nói, hệ thống tạm đè (mute) luồng thu loa đối phương (WASAPI Loopback) trong cửa sổ duck_window_s (mặc định 1.25s) để tránh giọng bạn hoặc âm thanh dội bị nhận nhầm thành lời đối phương.',
+  },
+  Prefix: {
+    title: 'Spoken Prefix (Tiền tố câu đang nói)',
+    description:
+      'Đoạn câu nói hiện tại (và các nhánh bạn vừa voice.lock trong cùng lượt nối tiếp) được truyền trực tiếp vào prompt & truy vấn RAG để AI sinh câu tiếp theo nối mượt vào đúng chỗ bạn đang dừng.',
+  },
+  'Voice Lock': {
+    title: 'Voice Lock (Chốt nhánh bằng giọng nói)',
+    description:
+      'Khi bạn bắt đầu đọc theo một trong 3 nhánh gợi ý, hệ thống tự động khóa (lock) nhánh đó và lập tức nối nó vào prefix để sinh bộ nhánh kế tiếp (chaining) mà không cần bấm tay.',
   },
   Backchannel: {
     title: 'Backchannel (Tiếng đệm phản hồi ngắn)',

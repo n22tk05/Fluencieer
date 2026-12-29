@@ -331,6 +331,52 @@ export const TurnTimeline: React.FC = () => {
                   </div>
                 )}
 
+                {/* Locked Branches Summary (all locks in this turn) */}
+                {(() => {
+                  const locks =
+                    turn.locked_branches && turn.locked_branches.length > 0
+                      ? turn.locked_branches
+                      : turn.locked_branch
+                        ? [turn.locked_branch]
+                        : [];
+                  if (locks.length === 0) return null;
+                  return (
+                    <div className="lock-event-row" style={{ marginTop: 4, marginBottom: 6 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 8,
+                          fontSize: 11,
+                          color: 'var(--blue)',
+                          fontWeight: 600,
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <span>Đã chọn nhánh ({locks.length} lần)</span>
+                          <TermHint term="Voice Lock" />
+                        </span>
+                        <span className="mono" style={{ fontWeight: 400 }}>
+                          {locks.map((l) => `#${l.branch_id}`).join(' → ')}
+                        </span>
+                      </div>
+                      {locks.map((l, idx) => (
+                        <div
+                          key={`${l.ts_ms ?? idx}-${idx}`}
+                          style={{ fontSize: 11.5, color: 'var(--text-primary)', lineHeight: 1.4 }}
+                        >
+                          <span className="mono text-blue" style={{ marginRight: 5 }}>
+                            #{l.branch_id}
+                            {l.source ? ` (${l.source})` : ''}:
+                          </span>
+                          <span>{l.text || '—'}</span>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+
                 {/* 3 Generated Branches Summary */}
                 {turn.branches && turn.branches.slots.length > 0 && (
                   <div style={{ marginTop: 6 }}>
@@ -344,14 +390,14 @@ export const TurnTimeline: React.FC = () => {
                       }}
                     >
                       <span>
-                        3 nhánh gợi ý (
+                        Nhánh gợi ý (
                         {turn.branches.kind === 'proactive'
                           ? 'chủ động'
                           : turn.branches.kind === 'chained' || turn.branches.request_id?.startsWith('chain-')
                             ? 'nối tiếp sau Lock'
                             : 'ngập ngừng'}
                         {turn.branches_runs && turn.branches_runs.length > 1
-                          ? ` · lần ${turn.branches_runs.length}`
+                          ? ` · lần ${turn.branches_runs.length}/${turn.branches_runs.length}`
                           : ''}
                         )
                       </span>
@@ -359,6 +405,27 @@ export const TurnTimeline: React.FC = () => {
                         E2E {formatMs(turn.branches.waterfall?.total_e2e_ms ?? turn.branches.total_ms)}
                       </span>
                     </div>
+                    {turn.branches.spoken_prefix !== undefined && (
+                      <div className="prefix-box" style={{ marginTop: 2, marginBottom: 6 }}>
+                        <div className="prefix-box-label">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <TermHint term="Prefix" label="Prefix gửi vào AI" />
+                          </span>
+                          <span className="mono">
+                            {turn.branches.spoken_prefix.trim()
+                              ? `${turn.branches.spoken_prefix.trim().split(/\s+/).length} từ`
+                              : '0 từ'}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11.5 }}>
+                          {turn.branches.spoken_prefix.trim() ? (
+                            `"${turn.branches.spoken_prefix}"`
+                          ) : (
+                            <span className="text-muted">(rỗng — mở lời mới)</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     {turn.branches.slots.map((slot) => {
                       const effectiveBranchId =
                         slot.branch_id !== undefined ? slot.branch_id : slot.slot_id + 1;

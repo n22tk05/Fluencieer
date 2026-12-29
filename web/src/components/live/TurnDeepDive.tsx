@@ -1,13 +1,18 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Lock, Unlock } from 'lucide-react';
 import { useInspectorStore } from '../../store/useInspectorStore';
+import type { BranchesGeneratedRecord, LockedBranchRecord } from '../../types/inspector';
 import {
+  branchKindLabel,
   changeTagLabel,
   changeTagTone,
+  explainGateDecision,
+  explainTurnTransition,
   formatFixed,
   formatMs,
   formatPct,
   formatScore,
+  formatTime,
   gateDecisionTone,
   stageLabel,
   stageTone,
@@ -28,11 +33,43 @@ export const TurnDeepDive: React.FC = () => {
   const mode = useInspectorStore((s) => s.mode);
 
   const [tab, setTab] = useState<DeepDiveTab>('pipeline');
+  const [onlyKeyDsp, setOnlyKeyDsp] = useState<boolean>(false);
+  const [showRawDsp, setShowRawDsp] = useState<boolean>(true);
 
   const turn = selectedTurnId !== null ? data.turnsById[selectedTurnId] : undefined;
 
   const headHash = turn?.branches?.shared_head_hash || turn?.prefill?.shared_head_hash;
   const headText = headHash ? data.promptHeads[headHash] : undefined;
+
+  const chainTimeline = useMemo(() => {
+    if (!turn) return [];
+    const runs: BranchesGeneratedRecord[] =
+      turn.branches_runs && turn.branches_runs.length > 0
+        ? turn.branches_runs
+        : turn.branches
+          ? [turn.branches]
+          : [];
+    const locks: LockedBranchRecord[] =
+      turn.locked_branches && turn.locked_branches.length > 0
+        ? turn.locked_branches
+        : turn.locked_branch
+          ? [turn.locked_branch]
+          : [];
+
+    type ChainStep =
+      | { kind: 'run'; ts: number; order: number; runIndex: number; run: BranchesGeneratedRecord }
+      | { kind: 'lock'; ts: number; order: number; lockIndex: number; lock: LockedBranchRecord };
+
+    const steps: ChainStep[] = [];
+    runs.forEach((run, idx) => {
+      steps.push({ kind: 'run', ts: run.ts_ms ?? idx * 2, order: idx * 2, runIndex: idx, run });
+    });
+    locks.forEach((lock, idx) => {
+      steps.push({ kind: 'lock', ts: lock.ts_ms ?? idx * 2 + 1, order: idx * 2 + 1, lockIndex: idx, lock });
+    });
+    steps.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
+    return steps;
+  }, [turn]);
 
   return (
     <section className="bento-card" aria-label="Phân tích chuyên sâu lượt nói">
@@ -208,11 +245,170 @@ export const TurnDeepDive: React.FC = () => {
               <LatencyWaterfall waterfall={turn.branches?.waterfall} />
             </div>
 
+            {/* 1.5. Chuỗi Prefix, Nhánh gợi ý & Chọn nhánh (Chaining Flow) */}
+            <div className="flat-section">
+              <div className="flat-section-title">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span>1. Chuỗi Prefix, Nhánh gợi ý & Chọn nhánh</span>
+                  <TermHint term="Prefix" label="Prefix" />
+                  <TermHint term="Voice Lock" label="Voice Lock" />
+                </span>
+                <span className="mono text-secondary" style={{ fontWeight: 400, fontSize: 11.5 }}>
+                  {chainTimeline.filter((s) => s.kind === 'run').length} lần sinh nhánh ·{' '}
+                  {chainTimeline.filter((s) => s.kind === 'lock').length} lần chọn nhánh
+                </span>
+              </div>
+
+              {chainTimeline.length === 0 ? (
+                <div className="text-muted">Chưa có lần sinh nhánh hoặc chọn nhánh nào trong lượt này.</div>
+              ) : (
+                <div>
+                  {chainTimeline.map((step, stepIdx) => {
+                    if (step.kind === 'lock') {
+                      const lk = step.lock;
+                      return (
+                        <div key={`lk-${step.lockIndex}-${stepIdx}`} className="lock-event-row">
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                              fontSize: 11.5,
+                            }}
+                          >
+                            <strong className="text-blue">
+                              Chọn nhánh #{lk.branch_id}
+                              {lk.source ? ` (${lk.source})` : ''}
+                            </strong>
+                            {lk.ts_ms && (
+                              <span className="mono text-muted" style={{ fontSize: 11 }}>
+                                {formatTime(lk.ts_ms)}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ color: 'var(--text-primary)' }}>
+                            {lk.text || '—'}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const run = step.run;
+                    const nextStep = chainTimeline[stepIdx + 1];
+                    const matchedLock = nextStep && nextStep.kind === 'lock' ? nextStep.lock : undefined;
+                    const activeCount = run.slots.filter((s) => !s.anti_repeat?.dropped).length;
+                    const prefixText = run.spoken_prefix ?? '';
+                    const prefixWords = prefixText.trim() ? prefixText.trim().split(/\s+/).length : 0;
+
+                    return (
+                      <div key={`run-${step.runIndex}-${stepIdx}`} className="chain-run-card">
+                        <div className="chain-run-header">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <strong className="mono text-primary">Lần #{step.runIndex + 1}</strong>
+                            <span className={`dsp-badge ${run.kind === 'chained' ? 'tone-blue' : run.kind === 'proactive' ? 'tone-green' : 'tone-amber'}`}>
+                              {branchKindLabel(run.kind, run.request_id)}
+                            </span>
+                            <span className="mono text-muted">
+                              {run.abstained || run.mode === 'SILENCE'
+                                ? 'SILENCE (0)'
+                                : `INTENT-RAG(${activeCount}/${run.slots.length})`}
+                            </span>
+                          </span>
+                          <span className="mono text-secondary" style={{ fontSize: 11 }}>
+                            {run.ts_ms ? `${formatTime(run.ts_ms)} · ` : ''}
+                            E2E {formatMs(run.waterfall?.total_e2e_ms ?? run.total_ms)}
+                          </span>
+                        </div>
+
+                        {/* Spoken Prefix used for this generation */}
+                        <div className="prefix-box">
+                          <div className="prefix-box-label">
+                            <span>Prefix gửi vào AI (đầu vào sinh nhánh & truy vấn RAG)</span>
+                            <span className="mono">{prefixWords} từ</span>
+                          </div>
+                          <div>
+                            {prefixText.trim() ? (
+                              `"${prefixText}"`
+                            ) : (
+                              <span className="text-muted">(rỗng — mở lời mới)</span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Slots produced in this run */}
+                        {run.slots.length > 0 ? (
+                          <div style={{ marginTop: 4 }}>
+                            {run.slots.map((slot) => {
+                              const effectiveBranchId =
+                                slot.branch_id !== undefined ? slot.branch_id : slot.slot_id + 1;
+                              const isLockedHere =
+                                matchedLock !== undefined &&
+                                effectiveBranchId !== null &&
+                                matchedLock.branch_id === effectiveBranchId;
+                              const isDropped = Boolean(slot.anti_repeat?.dropped);
+
+                              return (
+                                <div
+                                  key={slot.slot_id}
+                                  className={`branch-line ${
+                                    isDropped
+                                      ? 'branch-dropped'
+                                      : isLockedHere
+                                        ? 'branch-locked'
+                                        : ''
+                                  }`}
+                                >
+                                  <div style={{ minWidth: 0 }}>
+                                    <span className="text-secondary" style={{ fontWeight: 500, marginRight: 6 }}>
+                                      #{effectiveBranchId ?? slot.slot_id + 1} [{slot.intent_label || `Slot ${slot.slot_id}`}]:
+                                    </span>
+                                    <span style={{ color: 'var(--text-primary)' }}>
+                                      {slot.clean_text || slot.raw_llm_output || '—'}
+                                    </span>
+                                    {slot.gloss?.text_vi && (
+                                      <div className="text-muted" style={{ fontSize: 11, marginTop: 1 }}>
+                                        VI: {slot.gloss.text_vi}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <span
+                                    className={`mono ${
+                                      isDropped
+                                        ? 'text-amber'
+                                        : isLockedHere
+                                          ? 'text-blue'
+                                          : 'text-muted'
+                                    }`}
+                                    style={{ fontSize: 11, flexShrink: 0 }}
+                                  >
+                                    {isDropped
+                                      ? 'Bị loại lặp ý'
+                                      : isLockedHere
+                                        ? `Đã chọn (${matchedLock.source || 'lock'})`
+                                        : formatMs(slot.llama_timings?.ttft_ms)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="text-muted" style={{ fontSize: 11.5 }}>
+                            Không có nhánh nào được sinh trong lần này.
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* 2. STT Raw vs Clean */}
             <div className="flat-section">
               <div className="flat-section-title">
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span>1. Nhận dạng giọng nói</span>
+                  <span>2. Nhận dạng giọng nói</span>
                   <TermHint term="STT" label="(STT Raw ↔ Clean)" />
                 </span>
                 <span className="mono text-secondary" style={{ fontWeight: 400, fontSize: 11.5 }}>
@@ -246,61 +442,183 @@ export const TurnDeepDive: React.FC = () => {
             <div className="flat-section">
               <div className="flat-section-title">
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span>2. TurnClassifier DSP & Cổng quyết định</span>
+                  <span>3. TurnClassifier DSP & Cổng quyết định</span>
                   <TermHint term="Hybrid Gate" />
                 </span>
+                {(turn.transitions.length > 0 || turn.gate_decisions.length > 0) && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${onlyKeyDsp ? 'btn-active' : ''}`}
+                      onClick={() => setOnlyKeyDsp((v) => !v)}
+                      title="Ẩn các chuyển trạng thái dao động ngắn, chỉ giữ mốc kích hoạt gợi ý & chốt lượt"
+                    >
+                      {onlyKeyDsp ? 'Đang lọc mốc chính' : 'Chỉ xem mốc chính'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${showRawDsp ? 'btn-active' : ''}`}
+                      onClick={() => setShowRawDsp((v) => !v)}
+                      title="Bật/tắt dòng thông số âm thanh thô (RMS, Nhiễu nền, SNR, HPF)"
+                    >
+                      {showRawDsp ? 'Ẩn số DSP thô' : 'Hiện số DSP thô'}
+                    </button>
+                  </div>
+                )}
               </div>
               {turn.transitions.length === 0 && turn.gate_decisions.length === 0 ? (
                 <div className="text-muted">Chưa ghi nhận chuyển trạng thái DSP cho lượt này.</div>
               ) : (
-                <div>
-                  {turn.transitions.map((tr, idx) => (
-                    <div key={idx} className="flat-row" style={{ fontSize: 12 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                (() => {
+                  const triggerCount = turn.transitions.filter(
+                    (t) => t.trigger_reason === 'thinking_pause_trigger',
+                  ).length;
+                  const holdCount = turn.transitions.filter(
+                    (t) => t.trigger_reason === 'thinking_pause_hold',
+                  ).length;
+                  const endCount = turn.transitions.filter((t) => t.to_state === 'TURN_END').length;
+                  const duckCount = turn.gate_decisions.filter(
+                    (g) =>
+                      g.gate_type === 'ducking' ||
+                      g.decision === 'DUCKING_ON' ||
+                      g.decision === 'DUCKING_OFF',
+                  ).length;
+
+                  const explainedTransitions = turn.transitions.map((tr) => ({
+                    tr,
+                    exp: explainTurnTransition(tr),
+                  }));
+                  const visibleTransitions = onlyKeyDsp
+                    ? explainedTransitions.filter((x) => x.exp.isKeyEvent)
+                    : explainedTransitions;
+
+                  return (
+                    <div>
+                      <div
+                        className="text-secondary"
+                        style={{
+                          fontSize: 11.5,
+                          marginBottom: 8,
+                          display: 'flex',
+                          gap: 12,
+                          flexWrap: 'wrap',
+                        }}
+                      >
                         <span>
-                          <strong>{turnStateLabel(tr.from_state)}</strong> →{' '}
-                          <strong className="text-blue">{turnStateLabel(tr.to_state)}</strong>
-                          {tr.trigger_reason && <span className="text-secondary"> · {tr.trigger_reason}</span>}
+                          Kích hoạt gợi ý: <strong className="mono text-green">{triggerCount}</strong>
                         </span>
-                        <span className="mono text-secondary">Im lặng: {formatMs(tr.silence_ms)}</span>
+                        <span>
+                          Giữ yên (bỏ qua): <strong className="mono text-amber">{holdCount}</strong>
+                        </span>
+                        <span>
+                          Chốt hết lượt: <strong className="mono text-primary">{endCount}</strong>
+                        </span>
+                        <span>
+                          Cổng Ducking: <strong className="mono text-blue">{duckCount}</strong>
+                        </span>
+                        {onlyKeyDsp && visibleTransitions.length < explainedTransitions.length && (
+                          <span className="text-muted">
+                            (đang ẩn {explainedTransitions.length - visibleTransitions.length} dao động ngắn)
+                          </span>
+                        )}
                       </div>
-                      <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                        <span>
-                          <TermHint term="RMS" label="RMS" /> <strong className="mono text-primary">{formatFixed(tr.rms, 4)}</strong>
-                        </span>
-                        <span>
-                          <TermHint term="Noise Floor" label="Nhiễu nền" />{' '}
-                          <strong className="mono text-primary">{formatFixed(tr.noise_floor, 4)}</strong>
-                        </span>
-                        <span>
-                          <TermHint term="SNR" label="SNR" /> <strong className="mono text-primary">{formatFixed(tr.snr_ratio, 2)}</strong>
-                        </span>
-                        <span>
-                          <TermHint term="HPF" label="HPF" /> <strong className="mono text-primary">{tr.hpf_hz ?? 100}Hz</strong>
-                        </span>
-                        <span>Đuôi từ đệm: {tr.has_filler_tail ? 'Có' : 'Không'}</span>
-                        <span>Đuôi từ nối: {tr.has_connector_tail ? 'Có' : 'Không'}</span>
-                        <span>Trọn mệnh đề: {tr.clause_complete ? 'Có' : 'Chưa'}</span>
-                      </div>
+
+                      {visibleTransitions.map(({ tr, exp }, idx) => (
+                        <div key={idx} className="flat-row" style={{ fontSize: 12 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                              <span className={`dsp-badge tone-${exp.tone}`}>{exp.badge}</span>
+                              <span>
+                                <strong>{turnStateLabel(tr.from_state)}</strong> →{' '}
+                                <strong className="text-blue">{turnStateLabel(tr.to_state)}</strong>
+                              </span>
+                              {tr.trigger_reason && (
+                                <span className="mono text-muted" style={{ fontSize: 11 }}>
+                                  ({tr.trigger_reason})
+                                </span>
+                              )}
+                            </span>
+                            <span className="mono text-secondary" style={{ fontSize: 11.5 }}>
+                              {tr.ts_ms ? `${formatTime(tr.ts_ms)} · ` : ''}
+                              Im lặng: {formatMs(tr.silence_ms)}
+                            </span>
+                          </div>
+
+                          <div className="dsp-why">
+                            <span className="text-muted" style={{ marginRight: 5 }}>
+                              Vì sao:
+                            </span>
+                            {exp.why}
+                          </div>
+
+                          {showRawDsp && (
+                            <div className="dsp-raw-metrics">
+                              <span>
+                                <TermHint term="RMS" label="RMS" />{' '}
+                                <strong className="mono text-secondary">{formatFixed(tr.rms, 4)}</strong>
+                              </span>
+                              <span>
+                                <TermHint term="Noise Floor" label="Nhiễu nền" />{' '}
+                                <strong className="mono text-secondary">{formatFixed(tr.noise_floor, 4)}</strong>
+                              </span>
+                              <span>
+                                <TermHint term="SNR" label="SNR" />{' '}
+                                <strong className="mono text-secondary">{formatFixed(tr.snr_ratio, 2)}</strong>
+                              </span>
+                              <span>
+                                <TermHint term="HPF" label="HPF" />{' '}
+                                <strong className="mono text-secondary">{tr.hpf_hz ?? 100}Hz</strong>
+                              </span>
+                              <span>Đuôi từ đệm: {tr.has_filler_tail ? 'Có' : 'Không'}</span>
+                              <span>Đuôi từ nối: {tr.has_connector_tail ? 'Có' : 'Không'}</span>
+                              <span>Trọn mệnh đề: {tr.clause_complete ? 'Có' : 'Chưa'}</span>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+
+                      {turn.gate_decisions.map((gd, idx) => {
+                        const explained = explainGateDecision(gd);
+                        return (
+                          <div key={`gd-${idx}`} className="flat-row" style={{ fontSize: 12 }}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 8,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                <StatusDot tone={gateDecisionTone(gd.decision)} label={explained.title} />
+                                {explained.glossaryTerm && <TermHint term={explained.glossaryTerm} />}
+                              </span>
+                              <span className="mono text-muted" style={{ fontSize: 11 }}>
+                                {gd.ts_ms ? `${formatTime(gd.ts_ms)} · ` : ''}
+                                {explained.rawDetail}
+                              </span>
+                            </div>
+                            <div className="dsp-why" style={{ marginBottom: 0 }}>
+                              <span className="text-muted" style={{ marginRight: 5 }}>
+                                Ý nghĩa:
+                              </span>
+                              {explained.explanation}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
-                  {turn.gate_decisions.map((gd, idx) => (
-                    <div
-                      key={`gd-${idx}`}
-                      className="flat-row"
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 12,
-                      }}
-                    >
-                      <StatusDot tone={gateDecisionTone(gd.decision)} label={`Cổng ${gd.gate_type}: ${gd.decision}`} />
-                      <span className="mono text-secondary">
-                        {typeof gd.detail === 'object' ? JSON.stringify(gd.detail) : String(gd.detail ?? '')}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                  );
+                })()
               )}
             </div>
 
@@ -308,7 +626,7 @@ export const TurnDeepDive: React.FC = () => {
             <div className="flat-section">
               <div className="flat-section-title">
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                  <span>3. Hậu xử lý nhánh & Độ bám thực tế</span>
+                  <span>4. Hậu xử lý nhánh (lần cuối) & Độ bám thực tế</span>
                   <TermHint term="Anti-Repeat" label="Anti-Repeat" />
                   <TermHint term="Clean-Cut" label="Clean-Cut" />
                   <TermHint term="GlossTrie" label="GlossTrie" />

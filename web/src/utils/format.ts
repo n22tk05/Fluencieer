@@ -75,6 +75,207 @@ export function turnStateTone(state?: string): 'blue' | 'amber' | 'green' | 'mut
   }
 }
 
+export function branchKindLabel(kind?: string, requestId?: string): string {
+  if (kind === 'proactive' || requestId?.startsWith('proactive-')) {
+    return 'Chủ động (mở lời)';
+  }
+  if (kind === 'chained' || requestId?.startsWith('chain-')) {
+    return 'Nối tiếp sau Lock (Chained)';
+  }
+  return 'Ngập ngừng (Pause)';
+}
+
+export interface ExplainedTurnTransition {
+  badge: string;
+  tone: 'blue' | 'green' | 'amber' | 'muted';
+  why: string;
+  isKeyEvent: boolean;
+}
+
+export function explainTurnTransition(tr: {
+  from_state?: string;
+  to_state?: string;
+  trigger_reason?: string;
+  silence_ms?: number;
+  rms?: number;
+  noise_floor?: number;
+  snr_ratio?: number;
+  has_filler_tail?: boolean;
+  has_connector_tail?: boolean;
+  has_repetition_tail?: boolean;
+  clause_complete?: boolean;
+}): ExplainedTurnTransition {
+  const reason = (tr.trigger_reason || '').trim();
+  const silenceTxt = formatMs(tr.silence_ms);
+  const snrTxt = formatFixed(tr.snr_ratio, 2);
+  const rmsTxt = formatFixed(tr.rms, 4);
+  const nfTxt = formatFixed(tr.noise_floor, 4);
+
+  switch (reason) {
+    case 'mic_speech_active':
+      return {
+        badge: 'Mic có tiếng',
+        tone: 'blue',
+        why: `Âm lượng mic vượt nhiễu nền (RMS ${rmsTxt} / nền ${nfTxt}, SNR ${snrTxt}) → ghi nhận bạn đang nói và reset im lặng về 0ms.`,
+        isKeyEvent: tr.from_state === 'IDLE',
+      };
+    case 'transcript_speech_active':
+      return {
+        badge: 'STT có chữ mới',
+        tone: 'blue',
+        why: `Dù tín hiệu mic yếu (SNR ${snrTxt}), STT vừa trả về thêm chữ mới → giữ trạng thái Đang nói để không cắt lượt sớm.`,
+        isKeyEvent: false,
+      };
+    case 'thinking_pause_trigger': {
+      const cues: string[] = [];
+      if (!tr.clause_complete) cues.push('câu chưa trọn mệnh đề');
+      if (tr.has_filler_tail) cues.push('còn đuôi từ đệm');
+      if (tr.has_connector_tail) cues.push('còn đuôi từ nối');
+      if (tr.has_repetition_tail) cues.push('có lặp từ ở cuối');
+      const cueText = cues.length > 0 ? cues.join(', ') : 'có nội dung mới chưa gợi ý';
+      return {
+        badge: 'Kích hoạt gợi ý',
+        tone: 'green',
+        why: `Im lặng ${silenceTxt} (≥ 900ms) và ${cueText} → kích hoạt sinh nhánh gợi ý câu tiếp theo.`,
+        isKeyEvent: true,
+      };
+    }
+    case 'thinking_pause_hold': {
+      const holdReason = tr.clause_complete
+        ? 'câu đã trọn mệnh đề (không cần nhắc tiếp)'
+        : 'đoạn câu này đã được gợi ý trước đó';
+      return {
+        badge: 'Giữ yên (không sinh lại)',
+        tone: 'amber',
+        why: `Im lặng ${silenceTxt} (≥ 900ms) nhưng ${holdReason} → tạm giữ trạng thái Ngập ngừng, chờ bạn nói tiếp hoặc chốt lượt.`,
+        isKeyEvent: false,
+      };
+    }
+    case 'clause_complete_silence':
+      return {
+        badge: 'Chốt lượt (trọn câu)',
+        tone: 'green',
+        why: `Câu đã trọn mệnh đề và im lặng đủ ngưỡng chốt (${silenceTxt}) → đóng lượt nói hiện tại.`,
+        isKeyEvent: true,
+      };
+    case 'max_pause_timeout':
+      return {
+        badge: 'Chốt lượt (hết giờ chờ)',
+        tone: 'green',
+        why: `Im lặng kéo dài ${silenceTxt} (vượt ngưỡng tối đa 3.5s) → tự động kết thúc lượt và lưu vào lịch sử.`,
+        isKeyEvent: true,
+      };
+    case 'partner_takeover_gap':
+      return {
+        badge: 'Đối phương tiếp lời',
+        tone: 'amber',
+        why: `Đối phương nói câu có nội dung thực (không phải tiếng đệm) → nhường lượt và đóng lượt nói của bạn.`,
+        isKeyEvent: true,
+      };
+    case 'idle':
+      return {
+        badge: 'Về trạng thái chờ',
+        tone: 'muted',
+        why: `Lượt đã chốt và không còn tín hiệu nói mới → hệ thống giữ trạng thái Chờ.`,
+        isKeyEvent: false,
+      };
+    default:
+      return {
+        badge: reason || 'Chuyển trạng thái',
+        tone: 'muted',
+        why: `Chuyển từ ${turnStateLabel(tr.from_state)} sang ${turnStateLabel(tr.to_state)} (im lặng ${silenceTxt}, SNR ${snrTxt}).`,
+        isKeyEvent: tr.to_state === 'TURN_END',
+      };
+  }
+}
+
+export interface ExplainedGateDecision {
+  title: string;
+  explanation: string;
+  rawDetail: string;
+  glossaryTerm?: string;
+}
+
+export function explainGateDecision(gd: {
+  gate_type?: string;
+  decision?: string;
+  detail?: string | number | Record<string, unknown>;
+}): ExplainedGateDecision {
+  const gateType = (gd.gate_type || '').toLowerCase();
+  const decision = (gd.decision || '').toUpperCase();
+  const rawDetail =
+    gd.detail === undefined || gd.detail === null
+      ? ''
+      : typeof gd.detail === 'object'
+        ? JSON.stringify(gd.detail)
+        : String(gd.detail);
+
+  const windowMatch = rawDetail.match(/duck_window_s=([\d.]+)/);
+  const duckWin = windowMatch ? `${windowMatch[1]}s` : '1.25s';
+
+  if (gateType === 'ducking' || decision === 'DUCKING_ON' || decision === 'DUCKING_OFF') {
+    if (decision === 'DUCKING_ON') {
+      return {
+        title: 'Cổng Ducking: BẬT (đè loa đối phương)',
+        explanation: `Micro bạn vừa có tiếng nói → tạm đè luồng loa đối phương (WASAPI) trong ${duckWin} để tránh giọng bạn hoặc âm dội bị nhận nhầm thành lời đối phương.`,
+        rawDetail,
+        glossaryTerm: 'Ducking',
+      };
+    }
+    return {
+      title: 'Cổng Ducking: TẮT (mở lại loa đối phương)',
+      explanation: `Bạn đã ngừng nói quá ${duckWin} → mở lại luồng thu loa đối phương (WASAPI) để nghe và dịch lời đối phương bình thường.`,
+      rawDetail,
+      glossaryTerm: 'Ducking',
+    };
+  }
+
+  switch (decision) {
+    case 'ACCEPTED':
+      return {
+        title: `Cổng ${gd.gate_type || 'Hybrid'}: CHẤP NHẬN (ACCEPTED)`,
+        explanation: 'Tín hiệu đủ điều kiện hợp lệ → cho phép đi tiếp vào bước sinh nhánh / xử lý.',
+        rawDetail,
+        glossaryTerm: 'Hybrid Gate',
+      };
+    case 'TAKEOVER':
+      return {
+        title: `Cổng ${gd.gate_type || 'Hybrid'}: ĐỐI PHƯƠNG TIẾP LỜI (TAKEOVER)`,
+        explanation: 'Đối phương nói câu có nội dung thực → chuyển lượt và kích hoạt gợi ý mở lời đáp lại.',
+        rawDetail,
+        glossaryTerm: 'Hybrid Gate',
+      };
+    case 'DEFERRED_STILL_SPEAKING':
+      return {
+        title: `Cổng ${gd.gate_type || 'Hybrid'}: TẠM HOÃN (đang nói tiếp)`,
+        explanation: 'Bạn vừa nói tiếp ngay lúc chuẩn bị sinh gợi ý → hoãn yêu cầu để tránh hiển thị nhánh lỗi thời.',
+        rawDetail,
+        glossaryTerm: 'Hybrid Gate',
+      };
+    case 'DEDUP_SAME_PREFIX':
+      return {
+        title: `Cổng ${gd.gate_type || 'Hybrid'}: BỎ QUA TRÙNG PREFIX`,
+        explanation: 'Tiền tố câu nói (prefix) giống hệt lần gọi ngay trước → chặn gọi lại GPU để tránh lặp và tiết kiệm tài nguyên.',
+        rawDetail,
+        glossaryTerm: 'Prefix',
+      };
+    case 'BACKCHANNEL_IGNORED':
+      return {
+        title: `Cổng ${gd.gate_type || 'Hybrid'}: BỎ QUA TIẾNG ĐỆM`,
+        explanation: 'Lời đối phương chỉ là tiếng đệm ngắn ("yeah", "uh-huh", "okay"...) → bỏ qua để không cướp lượt của bạn.',
+        rawDetail,
+        glossaryTerm: 'Backchannel',
+      };
+    default:
+      return {
+        title: `Cổng ${gd.gate_type || 'quyết định'}: ${gd.decision || '—'}`,
+        explanation: rawDetail ? `Chi tiết cổng quyết định: ${rawDetail}` : 'Quyết định kiểm soát luồng từ Hybrid Gate.',
+        rawDetail,
+        glossaryTerm: 'Hybrid Gate',
+      };
+  }
+}
+
 export function gateDecisionTone(decision?: string): 'green' | 'amber' | 'red' | 'blue' | 'muted' {
   switch (decision) {
     case 'ACCEPTED':
