@@ -1,267 +1,221 @@
 # Fluencieer
 
 > **Hybrid Local–Cloud Real-Time Teleprompter for Google Meet**  
-> Trợ lý nhắc câu nói thời gian thực gắn trên **Chrome MV3 Side Panel** cạnh Google Meet, kết hợp **Local GPU LLM (`Qwen2.5 3B Instruct Q4_K_M`)** sinh song song 1–3 câu gợi ý hoàn chỉnh theo ý định & ngữ cảnh **Hybrid RAG (`fastembed` ONNX + BM25)** cùng **User STT đa nguồn (`Deepgram Nova-3` | `faster-whisper` | `Gemini Live`)** — giữ toàn bộ tài liệu và ngữ cảnh cuộc họp trên `127.0.0.1`.
+> Trợ lý nhắc câu nói tiếng Anh thời gian thực gắn trên **Chrome MV3 Side Panel** cạnh Google Meet, kết hợp **Local GPU LLM (`Qwen2.5-3B-Instruct Q4_K_M`)**, **1-Hop Knowledge GraphRAG (`fastembed` ONNX + BM25)**, **5-Tier KV-Cache**, **Phonetic Voice-Lock Chaining** và **White-Box Web Inspector** — giữ toàn bộ tài liệu, bộ nhớ hội thoại và suy luận sinh nhánh cục bộ trên `127.0.0.1`.
 
 ---
 
-## Hướng dẫn cài đặt & khởi chạy chi tiết (Windows)
+## Mục lục nhanh theo thư mục
+
+| Thư mục | Vai trò | Tài liệu chi tiết |
+|---|---|---|
+| [`local-server/`](./local-server/) | Máy chủ Python 3.11+ AsyncIO (`llama-server` CUDA, GraphRAG, STT, TurnClassifier, EventBus) | [local-server/README.md](./local-server/README.md) |
+| [`chrome-extension/`](./chrome-extension/) | Tiện ích Chrome MV3 Side Panel (AudioWorklet 16 kHz, Zero-Jump UI, Voice-Lock) | [chrome-extension/README.md](./chrome-extension/README.md) |
+| [`web/`](./web/) | White-Box Web Inspector (React 19 + `@xyflow/react`) soi trực tiếp & phát lại JSONL | [web/README.md](./web/README.md) |
+| [`docs/`](./docs/) | Tài liệu cơ chế chi tiết, sơ đồ HTML/SVG tương tác và mẫu nội dung đề tài | [docs/README.md](./docs/README.md) |
+
+---
+
+## 1. Kiến trúc tổng thể (3 thành phần · Zero-Leak Boundary)
+
+Fluencieer vận hành theo mô hình **Voice-to-Visual Teleprompter**: **`Streaming STT + DSP Endpointing → 1-Hop GraphRAG + Local 3-Slot LLM → Visual Cue Cards`**. Toàn bộ tài liệu cuộc họp, đồ thị tri thức, bộ nhớ hội thoại và câu gợi ý ở lại 100% trên `127.0.0.1`.
+
+```mermaid
+flowchart TB
+    subgraph EXT["1. Chrome MV3 Extension (chrome-extension/)"]
+        MEET["Google Meet Tab (content-meet.ts)"]
+        SW["Service Worker (background.ts)"]
+        AUD["AudioWorklet 16 kHz PCM16 (audio-pipeline.ts)"]
+        UI["Side Panel Zero-Jump UI (renderer.ts)"]
+        WSC["Loopback WS Client (ws-client.ts)"]
+    end
+
+    subgraph LOCAL["2. Windows Local Server (local-server/ · 127.0.0.1)"]
+        WSS["WS Hub + Auth (:8765 · app/core/)"]
+        STT_MOD["User STT + WASAPI Loopback + TurnClassifier + StageRouter (app/stt/)"]
+        KG["Knowledge Graph + Fact Sub-Graph + 1-Hop GraphRAG (app/knowledge/)"]
+        MEM["5-Tier KV-Cache + Running Digest (app/memory/)"]
+        LLM["3-Slot BranchEngine + Clean-Cut + GlossTrie (app/llm/)"]
+        GPU["llama-server.exe · Qwen2.5-3B Q4_K_M (:8081)"]
+        BUS["EventBus + JSONL Logger + Inspector API (:8766)"]
+    end
+
+    subgraph WEB["3. White-Box Web Inspector (web/)"]
+        INS["React 19 + Zustand + @xyflow/react (:5173 → :8766)"]
+    end
+
+    subgraph CLOUD["External Egress Allowlist"]
+        CSTT["Gemini Live / Deepgram Nova-3 (User Audio Only)"]
+        CTR["Gemini Flash-Lite (Graph Extract & VI Subtitles)"]
+        GH["GitHub REST API (Pre-Meeting Prep)"]
+    end
+
+    MEET <-->|"MEET_STATE · KEY_RELAY"| SW
+    SW <-->|"SIDE_PANEL IPC"| UI
+    AUD -->|"PCM16 16 kHz"| WSC
+    UI <-->|"stt.delta · branch.result · voice.lock"| WSC
+    WSC <==>|"ws://127.0.0.1:8765"| WSS
+
+    WSS <--> STT_MOD
+    STT_MOD <--> KG
+    KG <--> MEM
+    MEM <--> LLM
+    LLM <-->|"HTTP Keep-Alive + SSE (:8081)"| GPU
+    WSS -.->|"9-Layer Telemetry"| BUS
+    BUS <==>|"HTTP / WS (:8766)"| INS
+
+    STT_MOD <-->|"Audio Only"| CSTT
+    KG -.->|"1x Pre-meeting"| CTR
+    LLM -.->|"Async VI Subtitles"| CTR
+    KG -.->|"Optional Repo Fetch"| GH
+```
+
+### Ranh giới dữ liệu & bảo mật (`FR-13`, `FR-15`)
+- **Loopback-only:** Tất cả cổng cục bộ (`:8765`, `:8081`, `:8766`) chỉ bind trên `127.0.0.1`, kiểm tra chặt `Origin` của Chrome Extension, `max_clients=1`, khóa `--api-key` 256-bit cho `llama-server`.
+- **Zero-Retention (`FR-15`):** Dữ liệu văn bản nhạy cảm lưu trong `bytearray`; khi kết thúc phiên, hệ thống ghi đè `0x00`, xóa ma trận embedding và ghi đè dummy lên 3 KV-slot GPU.
+- **OS Keychain:** API key BYOK (`GEMINI_API_KEY`) gửi từ Side Panel qua loopback được lưu trong **Windows Credential Manager** (`keyring`), không lưu secret vào `chrome.storage.local`.
+- **Win32 Job Object:** `llama-server.exe` gắn `KILL_ON_JOB_CLOSE`, đảm bảo 0 tiến trình zombie khi đóng server.
+
+---
+
+## 2. Tính năng & Cơ chế lõi hiện tại
+
+- **Thu âm 2 chiều, STT đa nguồn & Điều khiển lượt nói (`app/stt/`):**
+  - **User STT:** `Gemini Live` (mặc định, nạp tới `1.000` grounded hotwords), `Deepgram Nova-3` (tới `25` keyterms), hoặc `faster-whisper` (CPU INT8, 100% offline).
+  - **Partner STT:** Thu trực tiếp loa Google Meet qua **Windows WASAPI Loopback** (không cần cáp ảo), tự động bật **Echo Ducking (`1.25s`)** khi micro bạn có tiếng để tránh giọng bạn dội ngược thành lời đối phương.
+  - **Hybrid Heuristic TurnClassifier (0 MB VRAM, CPU-only):** Bộ lọc thông cao `100 Hz` bậc 2 + `noise_floor` thích nghi + phân tích đuôi câu (`clause_complete`, `filler`, `connector`, `repetition`) tách rõ `SPEAKING` → `THINKING_PAUSE (~900ms)` → `TURN_END (1.5s / 3.5s)` và bỏ qua `backchannel` ngắn của đối phương.
+  - **4-Stage Auto-Router (`< 1ms` CPU):** Tự động nhận diện 4 giai đoạn cuộc họp (`present`, `qa`, `negotiate`, `close`) và đổi bộ nhãn 3 nhánh gợi ý tương ứng mà không cần bấm tay.
+- **Đồ thị Tri thức 2 Chặng & 1-Hop GraphRAG (`app/knowledge/`):**
+  - Trích xuất 6 loại nút phổ quát (`subject`, `problem`, `mechanism`, `evidence`, `boundary`, `action`), 7 loại cạnh quan hệ và **Fact Sub-Graph** (`elaborates`, `proves`, `contrasts_with`, `leads_to`).
+  - Truy xuất **1-Hop GraphRAG** trong `5–8ms` CPU (`0.70 × ONNX BAAI/bge-small-en-v1.5 + 0.30 × BM25` + lần theo liên kết Fact vừa phủ).
+  - **Live Graph Delta:** Cập nhật biến động tri thức (`override`, `gap`, `final`) chạy nền và chỉ gộp tại `TURN_END` để không phá KV-cache giữa lượt.
+  - **Pure Silence Gate:** Chủ động giữ im lặng (`0 nhánh`) khi cuộc nói chuyện đi ra ngoài tài liệu đã nạp thay vì bịa thông tin.
+- **5-Tier KV-Cache & 3-Slot GPU Qwen2.5-3B (`app/memory/`, `app/llm/`):**
+  - `llama-server` chạy `Qwen2.5-3B-Instruct Q4_K_M` với `-c 6144 -np 3 --kv-unified --no-cache-idle-slots` trong trần **2.800 MB VRAM** (chạy mượt trên GPU 4 GB).
+  - 3 slot dùng chung 100% byte-identical `shared_head` (Tier 0–3), chỉ thay đổi Tier 4 (~45–75 token/slot) → đạt **80–96% KV-cache hit**, **TTFT 42–150ms**.
+  - Dịch phụ đề tiếng Việt cho cả 3 nhánh trong **1 lệnh Gemini Flash-Lite bất đồng bộ** (`0ms` trễ thêm lên nhánh tiếng Anh) + chú giải thuật ngữ cục bộ **GlossTrie (`< 1ms`)**.
+- **Zero-Jump Side Panel & Voice-Lock Chaining (`chrome-extension/`):**
+  - Khung script cố định 2 dòng không gây rung/nhảy thẻ gợi ý khi STT cập nhật interim.
+  - **Phonetic Voice-Lock** (chịu giọng Anh–Việt, ngưỡng `0.78`, margin `0.15`): tự động khóa nhánh bạn bắt đầu đọc, làm mờ từng từ đã đọc đơn điệu, và âm thầm sinh sẵn 3 nhánh nối tiếp (**chaining ~0.8–1.0s**) để đẩy lên trong `0ms` khi bạn đọc xong.
+- **White-Box Web Inspector (`web/`):**
+  - 4 màn hình soi trắng: **Live X-Ray** (Segment Timeline Strip, chuỗi `spoken_prefix` + `voice.lock` từng lượt, Waterfall độ trễ, giải thích tiếng Việt "Vì sao?" cho mọi chuyển trạng thái DSP & cổng Ducking, Prompt & 3-Slot KV-Cache), **Graph Studio** (đồ thị tương tác `@xyflow/react` + Gemini Raw vs Sanitized Diff), **Telemetry Lab** (Audio Meter, Hotwords, STT health), **Memory & Replay** (Token Budget 5 tầng, Running Digest Diff, phát lại tệp `.jsonl`).
+
+---
+
+## 3. Cài đặt & Khởi chạy nhanh (Windows)
 
 ### Yêu cầu hệ thống
-- **Hệ điều hành:** Windows 10 / 11 64-bit (hỗ trợ Windows WASAPI Loopback thu âm thanh đối phương trực tiếp, không cần popup chia sẻ tab).
-- **GPU:** NVIDIA hỗ trợ CUDA, tối thiểu **4 GB VRAM** (đã chạy thực tế `Qwen2.5 3B Q4_K_M` trên RTX 3050 4 GB).
-- **Phần mềm nền:** **Python 3.11+** (khuyên dùng [`uv`](https://docs.astral.sh/uv/)), **Node.js 20+**, **Google Chrome `>= 116`**.
-- **API Key (tùy theo backend STT chọn):**
-  - `DEEPGRAM_API_KEY`: dùng cho `Deepgram Nova-3` Streaming WSS (khuyên dùng cho giọng Anh-Việt & dấu câu chuẩn).
-  - `GEMINI_API_KEY`: dùng cho `Gemini Live STT` (nếu chọn `gemini`) và dịch tiếng Việt có ngữ cảnh (`Gemini Flash`).
-  - *(Tùy chọn)* `GITHUB_TOKEN`: khi cần tải repo GitHub private ở bước chuẩn bị trước cuộc họp.
+- **OS:** Windows 10 / 11 64-bit (cần cho Windows WASAPI Loopback).
+- **GPU:** NVIDIA CUDA tối thiểu **4 GB VRAM** (đã kiểm chứng trên RTX 3050 4 GB).
+- **Runtime:** **Python 3.11+**, **Node.js 20+**, **Google Chrome `>= 116`**.
+- **API Keys:** `GEMINI_API_KEY` (mặc định cho Gemini Live STT, trích xuất Graph, dịch VI) và/hoặc `DEEPGRAM_API_KEY` (nếu chọn `FLUENCIEER_USER_STT=deepgram`).
 
-### Bước 1 — Clone mã nguồn & cài đặt môi trường (1 lần duy nhất)
-
-Mở **Windows PowerShell**:
+### Bước 1 — Cài đặt 3 thành phần (1 lần duy nhất)
 
 ```powershell
 git clone https://github.com/n22tk05/Fluencieer.git
 cd Fluencieer
 
-# 1. Cài đặt Local Server (Python 3.11+)
+# 1. Local Server (Python 3.11+)
 cd local-server
 python -m venv .venv
 .venv\Scripts\pip.exe install -e ".[dev]"
 
-# 2. Build Chrome Extension (Node.js 20+)
+# 2. Chrome Extension
 cd ..\chrome-extension
 npm install
 npm run build
+
+# 3. White-Box Web Inspector (tùy chọn để soi trắng & replay)
+cd ..\web
+npm install
 ```
 
-> *(Nếu máy có sẵn `uv`, có thể thay 2 lệnh Python bằng `uv venv .venv --python 3.11` và `uv pip install --python .venv\Scripts\python.exe -e ".[dev]"` cho nhanh hơn.)*  
-> *(Nếu muốn kích hoạt `.venv` trực tiếp trên PowerShell mà bị chặn Execution Policy, dùng: `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& .\local-server\.venv\Scripts\Activate.ps1)`.)*
+### Bước 2 — Nạp Chrome Extension & Cấu hình `.env`
 
-### Bước 2 — Nạp Chrome Extension vào trình duyệt
+1. Mở `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục **`chrome-extension\dist`** → copy **Extension ID (32 ký tự)**.
+2. Copy [`local-server/.env.example`](./local-server/.env.example) thành `local-server/.env` và điền tối thiểu `FLUENCIEER_EXTENSION_ID` cùng API key (`GEMINI_API_KEY` và/hoặc `DEEPGRAM_API_KEY`). Xem bảng biến môi trường đầy đủ tại [local-server/README.md](./local-server/README.md).
 
-1. Mở Chrome → truy cập `chrome://extensions`.
-2. Bật công tắc **Developer mode** (góc trên bên phải).
-3. Bấm **Load unpacked** → chọn thư mục **`chrome-extension\dist`**.
-4. Copy chuỗi **ID (32 ký tự)** của tiện ích vừa nạp.
-
-### Bước 3 — Tạo file cấu hình `local-server/.env`
-
-Copy file mẫu [`local-server/.env.example`](local-server/.env.example) thành `local-server/.env` và điền:
-
-```env
-# Khuyên dùng: khóa chặt Origin chỉ cho phép đúng Extension ID này kết nối WS
-FLUENCIEER_EXTENSION_ID=<DAN_EXTENSION_ID_32_KY_TU>
-
-# User STT backend: deepgram | whisper | gemini (mặc định: gemini)
-FLUENCIEER_USER_STT=deepgram
-DEEPGRAM_API_KEY=<DAN_DEEPGRAM_API_KEY_CUA_BAN>
-# FLUENCIEER_DEEPGRAM_MODEL=nova-3
-
-# Dịch tiếng Việt đối phương & fallback Gemini Live STT
-GEMINI_API_KEY=<DAN_GEMINI_API_KEY_CUA_BAN>
-# FLUENCIEER_GEMINI_STT_MODEL=gemini-3.5-transcribe-live
-
-# Tùy chọn: dùng "whisper" để nhận diện giọng đối phương 100% offline trên CPU (mặc định: gemini)
-# FLUENCIEER_OPPONENT_STT=gemini
-
-# Tùy chọn: chuyển thư mục lưu model GGUF sang ổ đĩa khác nếu ổ C: ít dung lượng
-# FLUENCIEER_MODEL_DIR=D:\Fluencieer\models
-```
-
-### Bước 4 — Chạy Local Server & dùng ngay trên Google Meet
+### Bước 3 — Khởi chạy hệ thống
 
 ```powershell
+# Terminal 1 — Chạy Local Server (tự tải & xác thực SHA-256 llama-server + Qwen2.5-3B ở lần đầu)
 cd Fluencieer\local-server
 .venv\Scripts\python.exe -m app.main
+
+# Terminal 2 (tùy chọn) — Chạy White-Box Web Inspector tại http://127.0.0.1:5173
+cd Fluencieer\web
+npm run dev
 ```
 
-- **Lần chạy đầu tiên:** Server **tự động tải và xác thực SHA-256** toàn bộ tài nguyên cần thiết (`llama-server.exe`, DLL CUDA 12.4 và model `qwen2.5-3b-instruct-q4_k_m.gguf`, ~2.0 GB) vào `FLUENCIEER_MODEL_DIR` hoặc `%LOCALAPPDATA%\Fluencieer\` (hỗ trợ tải tiếp khi rớt mạng).
-- **Trên Google Meet:**
-  1. Mở một phòng **Google Meet** trên Chrome → bấm biểu tượng **Fluencieer** để mở **Side Panel** (tự động kết nối 0-click tới `127.0.0.1:8765`).
-  2. Bấm **Cấp quyền Micro** (1 lần). Ở màn hình chuẩn bị, bạn có thể dán **link GitHub Repo** (`https://github.com/owner/repo`), `/issues`, `/commits`, `/issues/<n>`, `/pull/<n>` hoặc dán/tải tài liệu `.txt / .md` → bấm **Vào chế độ Live**.
-  3. Giọng đối phương được thu qua **Windows WASAPI Loopback** (`Nghe: Bật/Tắt`, `Dịch VI: Bật/Tắt`).
-  4. Khung script luôn bám theo **đúng giọng nói thật của bạn từ STT**. Mỗi lần ngừng nói, Side Panel hiển thị 1–3 **câu nói hoàn chỉnh** kèm thẻ nguồn RAG (`README`, `Commits · today`, `#4 Phase 6`, `Chi tiết`, `Bước tiếp` — rê chuột vào thẻ để xem trích đoạn gốc). Nhấn phím **`1 / 2 / 3`** hoặc **click chuột** để tô sáng câu bạn đang đọc.
-
-### Xử lý sự cố thường gặp
-- **PowerShell báo lỗi không chạy được `Activate.ps1`:** Chạy kèm `(Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned) ; (& .\local-server\.venv\Scripts\Activate.ps1)`.
-- **Side Panel chưa nhận tab Meet sau khi reload Extension:** Bấm nút **Làm mới** ngay trên màn hình chuẩn bị (không cần F5 trang Meet).
-- **Muốn tải trước model mà chưa bật server:** Chạy `.venv\Scripts\python.exe -m app.main --download-assets`.
-- **Ổ C: hết dung lượng khi tải model:** Đặt `FLUENCIEER_MODEL_DIR=D:\Fluencieer\models` trong `local-server/.env`.
+Mở **Google Meet** trên Chrome → bấm biểu tượng **Fluencieer** mở Side Panel → cấp quyền Micro (1 lần) → nạp tài liệu đề tài (`.md`/`.txt`, dán ghi chú hoặc link GitHub repo) → bấm **Vào chế độ Live**.
 
 ---
 
-## 1. Tính năng hiện tại
-
-- **Gợi ý câu nói hoàn chỉnh theo Ý định & Hybrid RAG (`Qwen2.5 3B Instruct Q4_K_M`):**
-  - **Standalone Cue Cards (STT là nguồn sự thật duy nhất):** Khung script chỉ hiển thị đúng những gì bạn thực sự nói (không ghép đè, không lặp chữ, không tự lật nhánh sớm khi đang đọc).
-  - **3-Slot Parallel Intent Branching:** Cả 3 slot GPU trên `llama-server` dùng chung **100% KV-cache head** (`Pinned Prefix <= 512t` + `Conversation so far:`). Mỗi slot nhận 1 chunk RAG khác nhau (`min_rel_score = 0.65`) hoặc tự phân bổ theo 3 ý định (**`Ý chính`** / **`Chi tiết`** / **`Bước tiếp`**), xuất **1 câu tiếng Anh ngắn hoàn chỉnh (8–18 từ)** qua `clean_complete_sentence()`.
-  - **Minimal 2-Signal Hybrid RAG (`fastembed` ONNX `BAAI/bge-small-en-v1.5` + `BM25`):** Kết hợp `0.70 × ONNX cosine + 0.30 × BM25` + nhận diện mốc thời gian (`today`, `yesterday`, `last week`, `the last <noun>`) và số hiệu (`#4`, `phase-6`). Không hardcode luật theo lĩnh vực.
-  - **Thẻ nguồn RAG minh bạch & Gloss tiếng Việt:** Mỗi nhánh hiển thị pill nguồn (rê chuột xem `source_snippet`) và tra cứu chú thích từ khóa **GlossTrie** cục bộ (`< 1 ms`, **143** mục).
-  - **Hậu xử lý sạch:** Chặn rò rỉ CJK, meta-prompt, nhãn `Me:/Partner:`, dấu gạch ngang `—`, từ sở hữu cách/từ nối cụt, và khử trùng câu gần giống.
-- **User STT đa nguồn (`FLUENCIEER_USER_STT=deepgram|whisper|gemini`):**
-  - **`deepgram` (khuyên dùng):** `Deepgram Nova-3` Streaming WSS (`smart_format=true`, `punctuate=true`, `interim_results=true`, `endpointing=300`, boost tối đa 25 `keyterm` từ ngữ cảnh dự án, tự `KeepAlive` & reconnect).
-  - **`whisper`:** `faster-whisper` chạy CPU INT8 (`small.en` mặc định, `0 MB VRAM`, 100% offline).
-  - **`gemini`:** `GeminiLiveSttProxy` (`gemini-3.5-transcribe-live` Dual-Socket Make-Before-Break xoay vòng mỗi `8:45`).
-  - Mic tắt `noiseSuppression` gắt (giữ `echoCancellation: true` + `autoGainControl: true`) để không cắt mất phụ âm cuối `/t/, /d/, /s/, /k/`.
-- **Thu thập ngữ cảnh GitHub trước cuộc họp (`github_context.py`):**
-  - Dán trực tiếp link repo gốc `https://github.com/owner/repo` để tải song song **`README`** (tự lọc bỏ mục cài đặt/bản quyền), **10 commit gần nhất**, và **danh sách Issue** kèm mốc thời gian tương đối (`today`, `yesterday`, `X days ago`).
-  - Hỗ trợ cả link lẻ `/issues`, `/commits`, `/issues/<n>`, `/pull/<n>` và tự thay thế bản snapshot cũ cùng repo (`merge_github_notes()`).
-- **Nghe đối phương & Dịch tiếng Việt có ngữ cảnh:**
-  - Thu âm thanh tab Meet qua **Windows WASAPI Loopback** (`wasapi_loopback.py`), STT đối phương chọn qua `FLUENCIEER_OPPONENT_STT=gemini|whisper`, dịch tiếng Việt có ngữ cảnh qua `GeminiFlashTranslator` (`translator_gemini.py`).
-  - Hiển thị gợi ý ngữ cảnh nhỏ (`ContextHint`) cạnh câu nói của đối phương khi câu hỏi khớp với Issue/Commit/tài liệu.
-- **Bảo mật & vòng đời an toàn (`FR-13`, `FR-15`):**
-  - `llama-server.exe` gắn **Win32 Job Object** (`KILL_ON_JOB_CLOSE`, 0 tiến trình zombie), khóa `--api-key` ngẫu nhiên 256-bit, watchdog `/health` tự phục hồi.
-  - WebSocket chỉ mở trên `127.0.0.1`, kiểm tra chặt `Origin`, token phiên chỉ giữ trong RAM (`0` secret trong `chrome.storage.local`), `max_clients=1`.
-  - Xóa sạch bộ đệm RAM (`0x00`), embedding vectors và 3 KV slot GPU khi kết thúc phiên.
-
----
-
-## 2. Kiến trúc hệ thống (Hybrid Local–Cloud · Zero-Leak Boundary)
-
-Sơ đồ tương tác HTML tự chứa (Minimal Dark) nằm trong `docs/diagrams/`:
-- **Kiến trúc tổng thể:** [`docs/diagrams/fluencieer-architecture-overview.html`](docs/diagrams/fluencieer-architecture-overview.html)
-- **Chi tiết phân tích âm thanh & sinh nhánh:** [`docs/diagrams/fluencieer-audio-branching-pipeline.html`](docs/diagrams/fluencieer-audio-branching-pipeline.html)
-
-```mermaid
-flowchart TB
-    subgraph EXT["Chrome MV3 Extension (chrome-extension/)"]
-        MEET["Google Meet Tab (content-meet.ts)"]
-        SW["Stateless Service Worker (background.ts)"]
-        AUD["AudioWorklet + 2-Tier VAD (audio-pipeline.ts)"]
-        UI["Side Panel Surgical DOM (renderer.ts)"]
-        WSC["Loopback WS Client (ws-client.ts)"]
-    end
-
-    subgraph LOCAL["Windows Local Server (local-server/ · 127.0.0.1)"]
-        WSS["WS Server + Auth (ws_server.py · auth.py)"]
-        COORD["Coordinator + Live Logs (main.py · runtime_log.py)"]
-        USTT["User STT Router (user_stt.py)"]
-        OPP["WASAPI Loopback + Opp STT (wasapi_loopback.py · opponent_stt.py)"]
-        CTX["Pinned Prefix + 2-Signal Hybrid RAG (context_manager.py · doc_retriever.py)"]
-        GLOSS["EN-VI Collocation Trie (gloss_trie.py)"]
-        ENG["3-Slot Intent BranchEngine (branch_engine.py · clean_cut.py)"]
-        GPU["llama-server.exe · Qwen2.5 3B Q4_K_M"]
-    end
-
-    subgraph CLOUD["External Egress Allowlist"]
-        STT["Deepgram Nova-3 / Gemini Live (User PCM16 Only)"]
-        TR["Gemini Flash (Opponent VI Translation)"]
-        GH["GitHub REST API (1x Pre-Meeting Prep)"]
-    end
-
-    MEET <-->|"MEET_STATE · CAPTION · KEY_RELAY"| SW
-    SW <-->|"BRANCHES_VISIBLE · VAD_SPEECH"| UI
-    AUD -->|"16kHz PCM16 + Pause Trigger"| WSC
-    UI <-->|"stt.delta · branch.result"| WSC
-
-    WSC <==>|"ws://127.0.0.1:8765"| WSS
-    WSS <--> COORD
-    COORD <--> USTT
-    COORD <--> OPP
-    COORD <--> CTX
-    COORD <--> GLOSS
-    COORD <--> ENG
-    ENG <-->|"HTTP Keep-Alive + SSE"| GPU
-    USTT <-->|"User Audio Only"| STT
-    OPP -.->|"EN -> VI"| TR
-    COORD -.->|"README + Commits + Issues"| GH
-```
-
-> **Cam kết ranh giới dữ liệu (`0 byte` rò rỉ):** Tài liệu `.txt/.md`, ghi chú cuộc họp, nội dung GitHub đã tải, ngữ cảnh LLM và bộ sinh nhánh **không bao giờ rời `127.0.0.1`**.
-
----
-
-## 3. Cấu trúc thư mục
+## 4. Cấu trúc kho mã nguồn
 
 ```text
 .
-├── local-server/                 # Python 3.11+ asyncio Local Server
+├── local-server/                 # Python 3.11+ AsyncIO Server (:8765 WS, :8081 LLM, :8766 Inspector)
 │   ├── app/
-│   │   ├── main.py               # Điều phối WS, STT, Context, BranchEngine & CLI
-│   │   ├── config.py             # Giải quyết đường dẫn asset & tự đọc local-server/.env
-│   │   ├── auth.py               # Crockford Base32 6 ký tự, token 256-bit, Origin check
-│   │   ├── sidecar.py            # Win32 Job Object, llama-server.exe, watchdog /health
-│   │   ├── ws_server.py          # Loopback WS server (127.0.0.1, 1s auth, max_clients=1)
-│   │   ├── user_stt.py           # Router User STT (Deepgram Nova-3 | Whisper | Gemini)
-│   │   ├── gemini_stt.py         # Dual-Socket Make-Before-Break Gemini Live STT proxy
-│   │   ├── opponent_stt.py       # STT giọng đối phương (Gemini Live / faster-whisper CPU)
-│   │   ├── wasapi_loopback.py    # Thu âm thanh tab Meet qua Windows WASAPI Loopback
-│   │   ├── translator_gemini.py  # Dịch tiếng Việt đối phương có ngữ cảnh (Gemini Flash)
-│   │   ├── github_context.py     # Tải README + 10 commits + Issues (dedup & mốc thời gian)
-│   │   ├── doc_retriever.py      # 2-Signal Hybrid RAG (fastembed ONNX + BM25 + temporal)
-│   │   ├── semantic_embedder.py  # Singleton CPU ONNX embedder (BAAI/bge-small-en-v1.5)
-│   │   ├── context_manager.py    # Pinned Prefix (<=512) + per-slot Intent/RAG prompts
-│   │   ├── branch_engine.py      # 3-slot parallel intent decoding & SSE streaming
-│   │   ├── clean_cut.py          # Làm sạch câu hoàn chỉnh, chặn CJK/meta/trùng lặp
-│   │   ├── vocab_extractor.py    # Trích xuất từ vựng TF-IDF cục bộ
-│   │   ├── gloss_trie.py         # Trie collocation EN->VI (<1ms, 143 mục)
-│   │   ├── alignment.py          # Theo dõi turn_epoch & aligner
-│   │   ├── session_recorder.py   # Tự lưu transcript phiên (session-*.txt)
-│   │   ├── downloader.py         # Tải model HTTP Range resumable + SHA-256 + Zip-Slip guard
-│   │   ├── diagnostics.py        # Ring buffer chỉ lưu số liệu (không lưu text/audio)
-│   │   ├── runtime_log.py        # Log thời gian thực có timestamp & độ trễ ms
-│   │   ├── tray.py               # System Tray (pystray)
-│   │   └── cli.py                # CLI phụ trợ (--print-config, --check-assets, ...)
+│   │   ├── main.py               # Điều phối phiên live, audio, GraphRAG, chaining & CLI
+│   │   ├── cli.py / tray.py      # Lệnh kiểm tra cấu hình/asset & System Tray (pystray)
+│   │   ├── core/                 # auth, config, ws_server, event_bus, inspector_server, session_recorder, runtime_log, diagnostics
+│   │   ├── knowledge/            # knowledge_graph, graph_retriever, doc_retriever, semantic_embedder, github_context, vocab_extractor
+│   │   ├── llm/                  # branch_engine, clean_cut, sidecar, gloss_trie, translator_gemini, downloader
+│   │   ├── memory/               # context_manager (5-Tier KV-Cache), running_digest (Live Graph Delta)
+│   │   └── stt/                  # user_stt, gemini_stt, opponent_stt, wasapi_loopback, turn_classifier, alignment, stage_router
 │   ├── assets/                   # model_manifest.json, en_vi_gloss_core.json
-│   ├── scripts/                  # demo_voice_cut.py, soak_monitor.py, eval_translation_context.py
-│   ├── tests/                    # Bộ kiểm thử thuần Python (run_all.py + 6 file test lõi)
-│   ├── .env.example              # Mẫu biến môi trường (copy sang local-server/.env)
-│   └── pyproject.toml
-├── chrome-extension/             # Chrome MV3 Extension (Vanilla TypeScript + esbuild)
-│   ├── manifest.json
-│   ├── esbuild.config.mjs
+│   ├── scripts/                  # Soak test, demo voice-cut & benchmark dịch thuật
+│   ├── tests/                    # Bộ test thuần Python (run_all.py + 11 module test)
+│   └── README.md
+├── chrome-extension/             # Chrome MV3 Side Panel (Vanilla TypeScript + esbuild)
 │   ├── public/                   # sidepanel.html, permissions.html
-│   └── src/
-│       ├── shared/protocol.ts    # Hợp đồng IPC & WS dùng chung
-│       ├── background/           # Service Worker gắn tab Meet (chrome.storage.session)
-│       ├── content/              # Scoped ARIA observer Google Meet + relay phím 1/2/3
-│       ├── worklet/              # AudioWorklet resample 16 kHz PCM16 (20ms)
-│       ├── permissions/          # Trang cấp quyền Micro một lần
-│       └── sidepanel/            # audio-pipeline, history, main, prep-controls, renderer, script-utils, sidepanel.css, state-store, ws-client
-└── docs/diagrams/                # Sơ đồ kiến trúc HTML/SVG (diagram-design, Minimal Dark)
+│   ├── src/                      # background/, content/, worklet/, permissions/, shared/, sidepanel/
+│   └── README.md
+├── web/                          # White-Box Web Inspector (React 19 + Vite + Zustand + @xyflow/react)
+│   ├── src/                      # components/{live,graph,telemetry,memory,layout,common}, store/, types/, utils/, data/, styles/
+│   └── README.md
+└── docs/                         # Tài liệu kỹ thuật, sơ đồ HTML/SVG tương tác & mẫu nội dung đề tài
+    ├── FEATURES-AND-MECHANISMS.md
+    ├── fluencieer-architecture-diagram.html
+    ├── fluencieer-pipeline-detail-diagram.html
+    ├── topic-fluencieer-demo.md
+    └── README.md
 ```
 
 ---
 
-## 4. Kiểm thử, Benchmark & Soak Test
-
-Bộ test trong `local-server/tests/` được viết bằng **Python thuần** (in trực tiếp log thực thi):
+## 5. Kiểm thử & Xác minh
 
 ```powershell
+# Local Server — chạy toàn bộ 11 bộ test lõi
 cd local-server
-
-# Chạy toàn bộ 6 file test lõi
 .venv\Scripts\python.exe tests/run_all.py
 
-# Hoặc chạy từng nhóm cụ thể
-.venv\Scripts\python.exe tests/test_branch_engine.py
-.venv\Scripts\python.exe tests/test_semantic_retrieval.py
-.venv\Scripts\python.exe tests/test_user_stt.py
-.venv\Scripts\python.exe tests/test_github_context.py
-.venv\Scripts\python.exe tests/test_context_and_vocab.py
-.venv\Scripts\python.exe tests/test_gloss_and_clean_cut.py
-
-# Kiểm tra cấu hình & asset
+# Kiểm tra cấu hình & asset model
 .venv\Scripts\python.exe -m app.main --print-config
 .venv\Scripts\python.exe -m app.main --check-assets
+
+# Chrome Extension — kiểm tra kiểu TypeScript
+cd ..\chrome-extension
+npm run typecheck
+
+# White-Box Web Inspector — kiểm tra kiểu TypeScript
+cd ..\web
+npm run typecheck
 ```
 
 ---
 
-## 5. Lộ trình phát triển (Roadmap)
+## 6. Tài liệu & Sơ đồ chuyên sâu
 
-| Phase | Milestone | Nội dung chính | Trạng thái |
-|---|---|---|---|
-| **Phase 1** | M1 | Local Server Core, Win32 Job Object sidecar, Loopback WS Auth, Resumable SHA-256 Downloader | Hoàn thành |
-| **Phase 2** | M1 | 3-Slot Branch Engine, Sliding Window, Gloss Trie 143 từ | Hoàn thành |
-| **Phase 3** | M1 | Chrome MV3 Extension (Vanilla TS + esbuild), ARIA Meet Observer, AudioWorklet + Hybrid VAD | Hoàn thành |
-| **Phase 4** | M2 | WASAPI Loopback, User STT đa nguồn (`Deepgram Nova-3` / `Whisper` / `Gemini`), dịch VI có ngữ cảnh | Hoàn thành |
-| **Phase 5** | M2 | GitHub Prep Fetcher (README + 10 Commits + Issues), 2-Signal Hybrid RAG (`fastembed` ONNX + BM25), Standalone Cue Cards | Hoàn thành |
-| **Phase 6** | M2 | Nâng cấp `Qwen2.5 3B Q4_K_M`, System Tray, OS Keychain (`keyring`) & Soak Test 60 phút (`soak_monitor.py`) | Đang thực hiện |
+- **Toàn bộ tính năng & cơ chế mã nguồn:** [`docs/FEATURES-AND-MECHANISMS.md`](./docs/FEATURES-AND-MECHANISMS.md)
+- **Sơ đồ kiến trúc tổng thể (HTML tương tác):** [`docs/fluencieer-architecture-diagram.html`](./docs/fluencieer-architecture-diagram.html)
+- **Sơ đồ chi tiết Pipeline + 5-Tier KV-Cache (HTML tương tác):** [`docs/fluencieer-pipeline-detail-diagram.html`](./docs/fluencieer-pipeline-detail-diagram.html)
 
 ---
 
-## 6. Bản quyền
+## 7. Bản quyền
 
 Dự án được phát triển và phân phối nội bộ bởi nhóm **Fluencieer**.
