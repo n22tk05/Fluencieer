@@ -218,4 +218,4 @@ npm run typecheck
 
 ## 7. Bản quyền
 
-Dự án được phát triển và phân phối nội bộ bởi nhóm **Fluencieer**.
+Dự án được phát hành theo giấy phép **MIT License** — xem chi tiết tại [`LICENSE`](./LICENSE). Copyright © 2026 `n22tk05`.
