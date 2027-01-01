@@ -49,6 +49,7 @@ MAX_SPOKEN_WORDS = 18
 MAX_SPOKEN_SENTENCES = 1
 SLOT_TEMPERATURES: tuple[float, ...] = (0.20, 0.24, 0.28)
 SPOKEN_OVERLAP_REJECT_THRESHOLD = 0.65
+RECENT_OFFERED_OVERLAP_REJECT_THRESHOLD = 0.75
 STOP_SEQUENCES = ["\n", "<|im_end|>"]
 
 _NORM_CONTENT_RE = re.compile(r"[a-z0-9]+")
@@ -404,6 +405,7 @@ class BranchEngine:
         prompt: str,
         spoken_prefix: str = "",
         last_user_turn: str = "",
+        recently_offered_branches: list[str] | None = None,
         chained: bool = False,
         slot_prompts: list[SlotPrompt] | None = None,
         on_partial: PartialBranchCallback | None = None,
@@ -482,6 +484,7 @@ class BranchEngine:
                 slot_prompts=effective_slots,
                 spoken_prefix=spoken_prefix,
                 last_user_turn=last_user_turn,
+                recently_offered_branches=recently_offered_branches,
                 on_partial=on_partial,
                 shared_head_fallback=prompt,
                 turn_id=turn_id,
@@ -517,6 +520,7 @@ class BranchEngine:
         slot_prompts: list[SlotPrompt],
         spoken_prefix: str,
         last_user_turn: str = "",
+        recently_offered_branches: list[str] | None = None,
         on_partial: PartialBranchCallback | None,
         shared_head_fallback: str = "",
         turn_id: int | None = None,
@@ -598,6 +602,21 @@ class BranchEngine:
 
             ov_spoken = _spoken_overlap_ratio(sentence, spoken_prefix) if sentence else 0.0
             ov_last_user = _spoken_overlap_ratio(sentence, last_user_turn) if sentence else 0.0
+            ov_recent_offered = 0.0
+            if sentence and recently_offered_branches:
+                norm_cand = _norm_no_articles(sentence)
+                for prev_branch in recently_offered_branches:
+                    if not prev_branch:
+                        continue
+                    ov = _spoken_overlap_ratio(sentence, prev_branch)
+                    if ov > ov_recent_offered:
+                        ov_recent_offered = ov
+                    prev_norm = _norm_no_articles(prev_branch)
+                    if norm_cand and prev_norm and (
+                        norm_cand == prev_norm or _is_near_duplicate(norm_cand, prev_norm)
+                    ):
+                        ov_recent_offered = 1.0
+                        break
             if ov_spoken >= ov_last_user and spoken_prefix:
                 ref_source = "spoken_prefix"
                 overlap_ratio = ov_spoken
@@ -608,6 +627,10 @@ class BranchEngine:
                 ref_source = "none"
                 overlap_ratio = 0.0
             anti_repeat_dropped = overlap_ratio > SPOKEN_OVERLAP_REJECT_THRESHOLD
+            if not anti_repeat_dropped and ov_recent_offered > RECENT_OFFERED_OVERLAP_REJECT_THRESHOLD:
+                ref_source = "recently_offered"
+                overlap_ratio = ov_recent_offered
+                anti_repeat_dropped = True
 
             drop_reason: str | None = None
             assigned_branch_id: int | None = None

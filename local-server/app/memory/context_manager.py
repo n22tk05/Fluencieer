@@ -1086,6 +1086,7 @@ class ContextManager:
         turn_id: int | None = None,
         emit_retrieval: bool = True,
         freeze_tier3: bool = True,
+        stage: str | None = None,
     ) -> tuple[str, RetrievedSubgraph | None, list[RetrievedChunk], str]:
         """Assemble volatility-ordered 5-tier `shared_head` (byte-identical across all 3 slots):
 
@@ -1145,6 +1146,7 @@ class ContextManager:
                     max_tokens=MAX_SUBGRAPH_TOKENS,
                     turn_id=turn_id,
                     emit_event=emit_retrieval,
+                    stage=stage,
                 )
                 if (
                     freeze_tier3
@@ -1233,6 +1235,7 @@ class ContextManager:
         *,
         turn_id: int | None = None,
         emit_retrieval: bool = True,
+        stage: str | None = None,
     ) -> tuple[str, RetrievedSubgraph | None]:
         """Build the unified 5-tier `shared_head` prompt prefix + active 1-hop `RetrievedSubgraph`.
 
@@ -1241,7 +1244,7 @@ class ContextManager:
         `Me (speaking now)`. Used directly by background prefill and `build_intent_branch_prompts()`.
         """
         shared_head, subgraph, _, _ = self._build_shared_head_internal(
-            spoken_prefix, turn_id=turn_id, emit_retrieval=emit_retrieval
+            spoken_prefix, turn_id=turn_id, emit_retrieval=emit_retrieval, stage=stage
         )
         return shared_head, subgraph
 
@@ -1272,7 +1275,7 @@ class ContextManager:
         """
         slots = max(1, min(3, num_slots))
         shared_head, subgraph, fallback_chunks, graph_query = self._build_shared_head_internal(
-            spoken_prefix, turn_id=turn_id, emit_retrieval=emit_retrieval
+            spoken_prefix, turn_id=turn_id, emit_retrieval=emit_retrieval, stage=stage
         )
 
         # Pure Silence Gate: abstain (0 slot prompts) when graph is loaded and query is out-of-doc

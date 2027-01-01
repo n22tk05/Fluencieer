@@ -214,6 +214,7 @@ class FluencieerLocalServer:
         self._stats_revisions_total: int = 0
         self._stats_user_turns: int = 0
         self._last_turn_branches: list[dict[str, Any]] = []
+        self._turn_offered_branch_texts: list[str] = []
         self._last_locked_branch_id: int | None = None
         self._audio_frames_window = 0
         self._audio_bytes_window = 0
@@ -296,6 +297,7 @@ class FluencieerLocalServer:
         self._user_turn_revisions = 0
         self._user_turn_speech_ms = 0.0
         self._last_turn_branches.clear()
+        self._turn_offered_branch_texts.clear()
         self._last_locked_branch_id = None
 
     def _reset_inspector_session_stats(self) -> None:
@@ -435,6 +437,7 @@ class FluencieerLocalServer:
             turn_id=turn_id,
         )
         self._last_turn_branches.clear()
+        self._turn_offered_branch_texts.clear()
         self._last_locked_branch_id = None
 
     def _emit_audio_meter_sample(self, decision: TurnDecision, now_mono: float) -> None:
@@ -1899,7 +1902,10 @@ class FluencieerLocalServer:
         gen_seq = self._pause_gen_seq
         request_id = f"chain-{int(time.time() * 1000)}-{gen_seq}"
         shared_head, _ = self.context.build_shared_head(
-            combined_prefix, turn_id=tid, emit_retrieval=False
+            combined_prefix,
+            turn_id=tid,
+            emit_retrieval=False,
+            stage=self.stage_router.stage,
         )
         log_event(
             "INFER/BRANCH",
@@ -1997,6 +2003,7 @@ class FluencieerLocalServer:
                 prompt=prompt,
                 spoken_prefix=spoken,
                 last_user_turn=self.context.latest_user_turn(),
+                recently_offered_branches=list(self._turn_offered_branch_texts) if chained else None,
                 slot_prompts=slot_prompts,
                 on_partial=_relay_partial,
                 turn_id=tid,
@@ -2009,6 +2016,11 @@ class FluencieerLocalServer:
             if not result.cancelled and gen_seq == self._pause_gen_seq:
                 if result.branches:
                     self._last_turn_branches = [b.to_dict() for b in result.branches]
+                    for b in result.branches:
+                        if b.en:
+                            self._turn_offered_branch_texts.append(b.en)
+                    if len(self._turn_offered_branch_texts) > 12:
+                        self._turn_offered_branch_texts = self._turn_offered_branch_texts[-12:]
                     self.aligner.set_offered_branches(
                         [(b.id, b.en) for b in result.branches],
                         spoken,

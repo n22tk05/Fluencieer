@@ -79,6 +79,11 @@ CHANGE_OVERRIDE_NEW_WEIGHT: float = 1.35
 CHANGE_OVERRIDE_OLD_WEIGHT: float = 0.25
 CHANGE_FINAL_WEIGHT: float = 0.30
 
+# Narrative-level weighting: keep `boundary` caveats out of early `present` pitches
+# unless explicitly queried or carrying an active negotiation `gap`.
+PRESENT_BOUNDARY_SEED_WEIGHT: float = 0.65
+PRESENT_BOUNDARY_NEIGHBOR_WEIGHT: float = 0.55
+
 _NODE_TYPE_STARTER_RANK: dict[str, int] = {
     "subject": 0,
     "problem": 1,
@@ -883,10 +888,20 @@ class GraphRetriever:
             ratio = 1.0 if node.mention_count == 0 else 0.0
         return ratio / (1.0 + 0.5 * node.mention_count)
 
-    def _score_neighbor(self, edge: GraphEdge, nbr: GraphNode, relevance: float) -> float:
+    def _score_neighbor(
+        self,
+        edge: GraphEdge,
+        nbr: GraphNode,
+        relevance: float,
+        *,
+        demote_boundary: bool = False,
+    ) -> float:
         edge_prio = EDGE_PRIORITY.get(edge.rel, 0.55) * max(0.0, min(1.0, float(edge.weight)))
         base = (0.55 * relevance) + (0.20 * edge_prio) + (0.25 * self._novelty(nbr))
-        return max(0.0, base * _node_change_multiplier(nbr))
+        mult = _node_change_multiplier(nbr)
+        if demote_boundary and nbr.node_type == "boundary" and not nbr.has_active_gap():
+            mult *= PRESENT_BOUNDARY_NEIGHBOR_WEIGHT
+        return max(0.0, base * mult)
 
     def _select_seed_node_with_reason(
         self,
@@ -895,6 +910,7 @@ class GraphRetriever:
         q_content_count: int,
         prev_seed_id: str,
         graph_has_facts: bool,
+        demote_boundary: bool = False,
     ) -> tuple[GraphNode | None, str]:
         assert self._graph is not None
 
@@ -905,7 +921,7 @@ class GraphRetriever:
                 if self._has_unsaid(prev_node, graph_has_facts=graph_has_facts):
                     return prev_node, "topic_inertia"
                 promoted_prev = self._promote_unsaid_neighbor(
-                    prev_node, relevances, graph_has_facts=graph_has_facts
+                    prev_node, relevances, graph_has_facts=graph_has_facts, demote_boundary=demote_boundary
                 )
                 if promoted_prev is not None:
                     return promoted_prev, "seed_exhausted_promoted_neighbor"
@@ -913,10 +929,17 @@ class GraphRetriever:
         # 2. Hybrid relevance + Phase-2 change multiplicative weighting (gap=1.60x, override=1.35x, final=0.30x)
         max_rel = max(relevances) if relevances else 0.0
         if max_rel > 1e-6:
+            def _seed_score(i: int) -> float:
+                node = self._nodes[i]
+                mult = _node_change_multiplier(node)
+                if demote_boundary and node.node_type == "boundary" and not node.has_active_gap():
+                    mult *= PRESENT_BOUNDARY_SEED_WEIGHT
+                return round(relevances[i] * mult, 6)
+
             best_idx = max(
                 range(len(self._nodes)),
                 key=lambda i: (
-                    round(relevances[i] * _node_change_multiplier(self._nodes[i]), 6),
+                    _seed_score(i),
                     1 if self._has_unsaid(self._nodes[i], graph_has_facts=graph_has_facts) else 0,
                     -_NODE_TYPE_STARTER_RANK.get(self._nodes[i].node_type, 9),
                     -i,
@@ -946,7 +969,9 @@ class GraphRetriever:
 
         # 3. Seed promotion if chosen seed has 0 unsaid facts
         if not self._has_unsaid(seed, graph_has_facts=graph_has_facts):
-            promoted = self._promote_unsaid_neighbor(seed, relevances, graph_has_facts=graph_has_facts)
+            promoted = self._promote_unsaid_neighbor(
+                seed, relevances, graph_has_facts=graph_has_facts, demote_boundary=demote_boundary
+            )
             if promoted is not None:
                 return promoted, "seed_exhausted_promoted_neighbor"
             remaining = [
@@ -958,6 +983,7 @@ class GraphRetriever:
                 return None, "graph_exhausted"
             remaining.sort(
                 key=lambda item: (
+                    1 if (demote_boundary and item[1].node_type == "boundary" and not item[1].has_active_gap()) else 0,
                     -relevances[item[0]],
                     -self._novelty(item[1]),
                     _NODE_TYPE_STARTER_RANK.get(item[1].node_type, 9),
@@ -990,6 +1016,7 @@ class GraphRetriever:
         relevances: list[float],
         *,
         graph_has_facts: bool,
+        demote_boundary: bool = False,
     ) -> GraphNode | None:
         assert self._graph is not None
         candidates: list[tuple[float, float, int, GraphNode]] = []
@@ -998,7 +1025,7 @@ class GraphRetriever:
                 continue
             nbr_idx = self._node_idx_by_id.get(nbr.id, 0)
             rel = relevances[nbr_idx] if nbr_idx < len(relevances) else 0.0
-            score = self._score_neighbor(edge, nbr, rel)
+            score = self._score_neighbor(edge, nbr, rel, demote_boundary=demote_boundary)
             candidates.append((score, rel, nbr_idx, nbr))
         if not candidates:
             return None
@@ -1055,6 +1082,8 @@ class GraphRetriever:
         seed_lines: list[str],
         included_neighbors: list[tuple[GraphEdge, GraphNode]],
         active_gap_pairs: list[dict[str, str]],
+        *,
+        demote_boundary: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Select up to 3 distinct, concise grounded anchors for Slots 0/1/2.
 
@@ -1118,7 +1147,19 @@ class GraphRetriever:
             _push(seed_lines[0])
         if len(seed_lines) >= 2:
             _push(seed_lines[1])
-        for _edge, nbr in included_neighbors:
+        ordered_neighbors = (
+            sorted(
+                included_neighbors,
+                key=lambda item: (
+                    1 if (item[1].node_type == "boundary" and not item[1].has_active_gap()) else 0,
+                ),
+            )
+            if demote_boundary
+            else included_neighbors
+        )
+        for _edge, nbr in ordered_neighbors:
+            if demote_boundary and nbr.node_type == "boundary" and not nbr.has_active_gap() and len(anchors) >= 2:
+                continue
             if nbr.mention_count == 0 and nbr.summary.strip():
                 _push(f"{nbr.title}: {nbr.summary}")
                 continue
@@ -1143,6 +1184,7 @@ class GraphRetriever:
         max_tokens: int = DEFAULT_SUBGRAPH_MAX_TOKENS,
         turn_id: int | None = None,
         emit_event: bool = True,
+        stage: str | None = None,
     ) -> RetrievedSubgraph | None:
         """Retrieve a compact, natural 1-hop subgraph (`<= 150` tokens default) + silence-gate signal."""
         t0 = time.perf_counter()
@@ -1155,6 +1197,8 @@ class GraphRetriever:
 
         cleaned_query = strip_fillers(query or "").strip()
         q_content = _content_tokens(cleaned_query)
+        inferred_type = self._infer_query_node_type(cleaned_query)
+        demote_boundary = stage == "present" and inferred_type != "boundary"
         relevances, cosines, norm_bm25s, max_bm25_raw = self._compute_node_relevances_detailed(
             cleaned_query
         )
@@ -1166,6 +1210,7 @@ class GraphRetriever:
             q_content_count=len(q_content),
             prev_seed_id=prev_seed_id,
             graph_has_facts=graph_has_facts,
+            demote_boundary=demote_boundary,
         )
         if seed is None:
             return None
@@ -1199,7 +1244,7 @@ class GraphRetriever:
             rel = relevances[nbr_idx] if nbr_idx < len(relevances) else 0.0
             edge_score = EDGE_PRIORITY.get(edge.rel, 0.55) * max(0.0, min(1.0, float(edge.weight)))
             novelty = self._novelty(nbr)
-            total_score = self._score_neighbor(edge, nbr, rel)
+            total_score = self._score_neighbor(edge, nbr, rel, demote_boundary=demote_boundary)
             has_unsaid = self._has_unsaid(nbr, graph_has_facts=graph_has_facts)
             is_active_gap = nbr.has_active_gap()
 
@@ -1314,7 +1359,7 @@ class GraphRetriever:
         has_active_gap = bool(all_gaps)
         has_settled_final = self._graph.has_settled_final()
         slot_anchors, linked_anchor_ids = self._build_slot_anchors(
-            seed, seed_lines, included_neighbors, all_gaps
+            seed, seed_lines, included_neighbors, all_gaps, demote_boundary=demote_boundary
         )
 
         retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
