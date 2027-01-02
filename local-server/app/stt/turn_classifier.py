@@ -48,8 +48,16 @@ NOISE_FLOOR_ALPHA_UP = 0.02
 _FILLER_TOKENS: frozenset[str] = frozenset(
     {"um", "uh", "er", "ah", "hmm", "hm", "mm", "uhm", "erm", "umm", "uhh", "eh"}
 )
+_FILLER_TOKEN_RE = re.compile(
+    r"(?:um+|uh+|er+|ah+|hm+|mm+|uhm+|erm+|eh+)",
+    re.IGNORECASE,
+)
 _FILLER_PHRASES_RE = re.compile(
     r"\b(?:um+|uh+|er+|ah+|hm+|mm+|uhm+|erm+|eh+)\b[,.\s]*",
+    re.IGNORECASE,
+)
+_TRAILING_PUNCT_FILLER_RE = re.compile(
+    r"\s*[,;][,;\s]*(?:\b(?:um+|uh+|er+|ah+|hm+|mm+|uhm+|erm+|eh+)\b[,;.\s]*)+$",
     re.IGNORECASE,
 )
 _CONNECTOR_TAILS: frozenset[str] = frozenset(
@@ -108,6 +116,8 @@ _BACKCHANNEL_PHRASES: frozenset[str] = frozenset(
         "right",
         "ok",
         "okay",
+        "oke",
+        "okey",
         "sure",
         "uh huh",
         "uh-huh",
@@ -127,8 +137,21 @@ _BACKCHANNEL_PHRASES: frozenset[str] = frozenset(
         "nice",
         "great",
         "alright",
+        "understood",
+        "fair enough",
+        "all good",
+        "vâng",
+        "dạ",
+        "ừ",
+        "ờ",
+        "ok anh",
+        "ok em",
+        "ok chị",
+        "rồi",
+        "hiểu rồi",
     }
 )
+_BACKCHANNEL_MAX_WORDS: int = max(len(p.split()) for p in _BACKCHANNEL_PHRASES)
 _TERMINAL_PUNCT_RE = re.compile(r"[.!?]+[\"')\]]*$")
 _WORD_RE = re.compile(r"[a-zA-Z0-9']+")
 
@@ -179,7 +202,8 @@ def strip_fillers(text: str) -> str:
     """Remove hesitation fillers (`um`, `uh`, `er`, ...) before RAG / LLM prompts."""
     if not text:
         return ""
-    cleaned = _FILLER_PHRASES_RE.sub(" ", text)
+    cleaned = _TRAILING_PUNCT_FILLER_RE.sub("", text)
+    cleaned = _FILLER_PHRASES_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s+([,.!?;:])", r"\1", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
@@ -263,17 +287,60 @@ def analyze_linguistic_tail(text: str) -> LinguisticSignals:
     )
 
 
+def _normalize_backchannel_tokens(text: str) -> list[str]:
+    """Normalize text for backchannel matching while preserving Unicode letters and hyphens."""
+    normalized = re.sub(r"[^\w\s'-]+|_", " ", (text or "").lower())
+    tokens: list[str] = []
+    for raw_tok in normalized.split():
+        tok = raw_tok.strip("'-")
+        if tok:
+            tokens.append(tok)
+    return tokens
+
+
+def _is_compound_backchannel(tokens: list[str]) -> bool:
+    """Return True if every token span in `tokens` is a known backchannel or filler."""
+    n = len(tokens)
+    if n == 0:
+        return True
+    dp = [False] * (n + 1)
+    dp[0] = True
+    furthest = 0
+    for i in range(n):
+        if i > furthest:
+            break
+        if not dp[i]:
+            continue
+        max_span = min(_BACKCHANNEL_MAX_WORDS, n - i)
+        for span in range(1, max_span + 1):
+            chunk = " ".join(tokens[i : i + span])
+            if chunk in _BACKCHANNEL_PHRASES or (
+                span == 1 and (chunk in _FILLER_TOKENS or bool(_FILLER_TOKEN_RE.fullmatch(chunk)))
+            ):
+                dp[i + span] = True
+                if i + span > furthest:
+                    furthest = i + span
+    return dp[n]
+
+
 def is_partner_backchannel(text: str, duration_ms: float = 0.0) -> bool:
     """Return True for short partner acknowledgements that should not cancel cue cards."""
-    cleaned = strip_fillers(text or "").lower()
-    normalized = re.sub(r"[^a-z0-9\s'-]+", " ", cleaned)
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-    if not normalized:
+    raw = text or ""
+    # Match single or compound backchannels BEFORE strip_fillers() so hyphenated
+    # acknowledgements like "uh-huh" / "mm-hmm" are never corrupted into "-huh" / "-".
+    raw_tokens = _normalize_backchannel_tokens(raw)
+    if not raw_tokens:
         return True
-    if normalized in _BACKCHANNEL_PHRASES:
+    if " ".join(raw_tokens) in _BACKCHANNEL_PHRASES or _is_compound_backchannel(raw_tokens):
         return True
-    words = normalized.split()
-    if len(words) < PARTNER_TAKEOVER_MIN_WORDS and duration_ms < PARTNER_TAKEOVER_MIN_MS:
+
+    # Fallback for non-backchannel utterances: strip fillers before checking word count/duration.
+    cleaned_tokens = _normalize_backchannel_tokens(strip_fillers(raw))
+    if not cleaned_tokens:
+        return True
+    if " ".join(cleaned_tokens) in _BACKCHANNEL_PHRASES or _is_compound_backchannel(cleaned_tokens):
+        return True
+    if len(cleaned_tokens) < PARTNER_TAKEOVER_MIN_WORDS and duration_ms < PARTNER_TAKEOVER_MIN_MS:
         return True
     return False
 

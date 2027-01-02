@@ -776,7 +776,7 @@ class ContextManager:
         self._version += 1
         return list(kept)
 
-    def add_opponent_turn(self, text: str) -> None:
+    def add_opponent_turn(self, text: str, turn_id: int | None = None) -> None:
         cleaned = re.sub(r"\s+", " ", text).strip()
         if not cleaned:
             return
@@ -817,12 +817,12 @@ class ContextManager:
         self._version += 1
         # Safe KV-cache swap boundary when user is idle (listening to Partner)
         if not self._active_user_buf:
-            self.apply_pending_digest_if_ready()
-            self.apply_pending_graph_delta(applied_at_turn_end=False)
+            self.apply_pending_digest_if_ready(turn_id=turn_id)
+            self.apply_pending_graph_delta(turn_id=turn_id, applied_at_turn_end=False)
             self.unfreeze_subgraph()
         # Emergency hard-limit guard against long opponent monologues without turn.end
         if self.window_tokens > self._window_hard_limit:
-            self.evict_if_needed()
+            self.evict_if_needed(turn_id=turn_id)
 
     def _append_user_turn(self, text: str) -> None:
         cleaned = strip_fillers(text) or re.sub(r"\s+", " ", text).strip()
@@ -863,7 +863,9 @@ class ContextManager:
         )
         self._version += 1
 
-    def _promote_completed_sentences(self, sentences: list[str]) -> None:
+    def _promote_completed_sentences(
+        self, sentences: list[str], *, turn_id: int | None = None
+    ) -> None:
         """Promote finished earlier sentences from a continuous monologue into Sliding Window."""
         for sent in sentences:
             key = _sentence_key(sent)
@@ -872,7 +874,7 @@ class ContextManager:
             self._promoted_sentence_keys.add(key)
             self._append_user_turn(sent)
         if self.window_tokens > self._window_hard_limit:
-            self.evict_if_needed()
+            self.evict_if_needed(turn_id=turn_id)
 
     def set_active_user_utterance(self, spoken_prefix: str) -> None:
         cleaned = re.sub(r"\s+", " ", strip_fillers(spoken_prefix)).strip()
@@ -896,7 +898,7 @@ class ContextManager:
         if cleaned:
             completed, active_clause = split_completed_sentences(cleaned)
             if completed:
-                self._promote_completed_sentences(completed)
+                self._promote_completed_sentences(completed, turn_id=turn_id)
             tail_key = _sentence_key(active_clause)
             if active_clause and tail_key and tail_key not in self._promoted_sentence_keys:
                 self._append_user_turn(active_clause)
@@ -1126,7 +1128,9 @@ class ContextManager:
                 else:
                     graph_query = f"{opp_turn} {prev_user} {spoken_clean}".strip()
             else:
-                graph_query = f"{opp_turn} {prev_user}".strip()
+                # Proactive reply to partner's utterance: query ONLY `opp_turn` when present
+                # so prior-turn `prev_user` never contaminates out-of-doc Pure Silence checks.
+                graph_query = opp_turn if opp_turn else prev_user
 
             can_reuse_frozen = (
                 freeze_tier3

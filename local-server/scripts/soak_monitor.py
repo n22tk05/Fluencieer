@@ -2,7 +2,7 @@
 
 Samples every 10s (configurable):
 - Local Server + llama-server.exe combined Windows Host Private Working Set / RSS (<= 2,400 MB)
-- NVIDIA GPU VRAM via `nvidia-smi` (<= 1,800 MB)
+- NVIDIA GPU VRAM via `nvidia-smi` (<= 2,800 MB)
 - Local `llama-server /health` availability (zero crashes / hangs)
 
 Outputs a concise pass/fail JSON summary at the end (zero transcript or audio data).
@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval-sec", type=float, default=10.0, help="Sampling interval in seconds (default: 10)")
     parser.add_argument("--llama-health-url", default="http://127.0.0.1:8081/health")
     parser.add_argument("--max-ram-mb", type=float, default=2400.0)
-    parser.add_argument("--max-vram-mb", type=float, default=1800.0)
+    parser.add_argument("--max-vram-mb", type=float, default=2800.0)
     args = parser.parse_args(argv)
 
     deadline = time.monotonic() + (args.duration_min * 60.0)

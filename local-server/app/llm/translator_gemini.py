@@ -33,6 +33,7 @@ from app.stt.gemini_stt import resolve_gemini_api_key
 from app.core.runtime_log import log_event
 
 DEFAULT_TRANSLATOR_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_TRANSLATOR_MODELS: tuple[str, ...] = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
 GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 CACHE_MAX_ITEMS = 32
 RATE_LIMIT_BACKOFF_SEC = 30.0
@@ -159,6 +160,184 @@ class GeminiFlashTranslator:
             name=f"gemini-translate-{my_epoch}",
         )
 
+    def _candidate_models(self) -> list[str]:
+        """Return deduplicated `[primary_model, *FALLBACK_TRANSLATOR_MODELS]` chain."""
+        models: list[str] = []
+        for candidate in (self._model, *FALLBACK_TRANSLATOR_MODELS):
+            cleaned = (candidate or "").strip()
+            if cleaned and cleaned not in models:
+                models.append(cleaned)
+        return models
+
+    @staticmethod
+    def _should_fallback_http(status_code: int) -> bool:
+        """Fallback on 5xx server errors or 404 (unavailable model); never bypass 429 backoff."""
+        return status_code >= 500 or status_code == 404
+
+    def _emit_gemini_call(
+        self,
+        *,
+        call_id: str,
+        purpose: str,
+        model: str,
+        url: str,
+        latency_ms: float,
+        http_status: int | None,
+        finish_reason: str | None,
+        usage_metadata: dict[str, Any],
+        rate_limited_backoff_s: float,
+        error: str | None,
+        request_prompt: str,
+        raw_response_text: str,
+        turn_id: int | None,
+    ) -> None:
+        if self._event_bus is None:
+            return
+        self._event_bus.emit(
+            "gemini.call",
+            {
+                "call_id": call_id,
+                "purpose": purpose,
+                "model": model,
+                "url": url,
+                "latency_ms": latency_ms,
+                "http_status": http_status,
+                "finish_reason": finish_reason,
+                "usage_metadata": usage_metadata,
+                "rate_limited_backoff_s": rate_limited_backoff_s,
+                "error": error,
+                "request_prompt": request_prompt,
+                "raw_response_text": raw_response_text,
+            },
+            turn_id=turn_id,
+        )
+
+    async def _post_with_fallback(
+        self,
+        *,
+        api_key: str,
+        body: dict[str, Any],
+        purpose: str,
+        call_prefix: str,
+        full_prompt_text: str,
+        turn_id: int | None,
+    ) -> tuple[dict[str, Any], str, str, float, str] | None:
+        """POST to Gemini `generateContent` across `[primary, *FALLBACK_TRANSLATOR_MODELS]`.
+
+        Automatically falls back on HTTP 5xx / 404 / timeout / network errors while respecting
+        HTTP 429 rate-limit backoff and emitting `gemini.call` telemetry on every failed attempt.
+        """
+        candidates = self._candidate_models()
+        for idx, model_name in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            url = f"{GEMINI_REST_BASE}/{model_name}:generateContent"
+            call_id = f"{call_prefix}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+            t0 = time.perf_counter()
+            try:
+                resp = await self._client.post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=body,
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if resp.status_code == 429:
+                    self._backoff_until = time.monotonic() + RATE_LIMIT_BACKOFF_SEC
+                    log_event(
+                        "STREAM/TRANS",
+                        "Gemini Flash rate limited (429) — backing off 30s",
+                        model=model_name,
+                        purpose=purpose,
+                    )
+                    self._emit_gemini_call(
+                        call_id=call_id,
+                        purpose=purpose,
+                        model=model_name,
+                        url=url,
+                        latency_ms=latency_ms,
+                        http_status=429,
+                        finish_reason=None,
+                        usage_metadata={},
+                        rate_limited_backoff_s=RATE_LIMIT_BACKOFF_SEC,
+                        error="HTTP 429 rate limited",
+                        request_prompt=full_prompt_text,
+                        raw_response_text="",
+                        turn_id=turn_id,
+                    )
+                    return None
+                if resp.status_code != 200:
+                    self._emit_gemini_call(
+                        call_id=call_id,
+                        purpose=purpose,
+                        model=model_name,
+                        url=url,
+                        latency_ms=latency_ms,
+                        http_status=resp.status_code,
+                        finish_reason=None,
+                        usage_metadata={},
+                        rate_limited_backoff_s=0.0,
+                        error=f"HTTP {resp.status_code}",
+                        request_prompt=full_prompt_text,
+                        raw_response_text="",
+                        turn_id=turn_id,
+                    )
+                    if has_next and self._should_fallback_http(resp.status_code):
+                        log_event(
+                            "STREAM/TRANS",
+                            "translation HTTP error — trying fallback model",
+                            status=resp.status_code,
+                            model=model_name,
+                            next_model=candidates[idx + 1],
+                            purpose=purpose,
+                        )
+                        continue
+                    log_event(
+                        "STREAM/TRANS",
+                        "translation HTTP error",
+                        status=resp.status_code,
+                        model=model_name,
+                        purpose=purpose,
+                    )
+                    return None
+                return resp.json(), model_name, url, latency_ms, call_id
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._emit_gemini_call(
+                    call_id=call_id,
+                    purpose=purpose,
+                    model=model_name,
+                    url=url,
+                    latency_ms=latency_ms,
+                    http_status=None,
+                    finish_reason=None,
+                    usage_metadata={},
+                    rate_limited_backoff_s=0.0,
+                    error=f"{type(exc).__name__}: {str(exc)[:180]}",
+                    request_prompt=full_prompt_text,
+                    raw_response_text="",
+                    turn_id=turn_id,
+                )
+                if has_next:
+                    log_event(
+                        "STREAM/TRANS",
+                        "translation request failed — trying fallback model",
+                        err=type(exc).__name__,
+                        model=model_name,
+                        next_model=candidates[idx + 1],
+                        purpose=purpose,
+                    )
+                    continue
+                log_event(
+                    "STREAM/TRANS",
+                    "translation skipped",
+                    err=type(exc).__name__,
+                    model=model_name,
+                    purpose=purpose,
+                )
+                return None
+        return None
+
     async def translate_once(
         self, text_en: str, *, turn_id: int | None = None
     ) -> TranslationResult | None:
@@ -192,13 +371,13 @@ class GeminiFlashTranslator:
                 )
             return res
 
+        if time.monotonic() < self._backoff_until:
+            return None
+
         api_key = self._api_key_provider()
         if not api_key:
             return None
 
-        t0 = time.perf_counter()
-        url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
-        call_id = f"trans-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
         context_hint = (
             f" Meeting/product context (use for accurate domain meaning, do not summarize): {self._summary}."
             if self._summary
@@ -225,148 +404,71 @@ class GeminiFlashTranslator:
             },
         }
 
-        try:
-            resp = await self._client.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=body,
-            )
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            if resp.status_code == 429:
-                self._backoff_until = time.monotonic() + RATE_LIMIT_BACKOFF_SEC
-                log_event("STREAM/TRANS", "Gemini Flash rate limited (429) — backing off 30s")
-                if self._event_bus is not None:
-                    self._event_bus.emit(
-                        "gemini.call",
-                        {
-                            "call_id": call_id,
-                            "purpose": "translate",
-                            "model": self._model,
-                            "url": url,
-                            "latency_ms": latency_ms,
-                            "http_status": 429,
-                            "finish_reason": None,
-                            "usage_metadata": {},
-                            "rate_limited_backoff_s": RATE_LIMIT_BACKOFF_SEC,
-                            "error": "HTTP 429 rate limited",
-                            "request_prompt": full_prompt_text,
-                            "raw_response_text": "",
-                        },
-                        turn_id=turn_id,
-                    )
-                return None
-            if resp.status_code != 200:
-                if self._event_bus is not None:
-                    self._event_bus.emit(
-                        "gemini.call",
-                        {
-                            "call_id": call_id,
-                            "purpose": "translate",
-                            "model": self._model,
-                            "url": url,
-                            "latency_ms": latency_ms,
-                            "http_status": resp.status_code,
-                            "finish_reason": None,
-                            "usage_metadata": {},
-                            "rate_limited_backoff_s": 0.0,
-                            "error": f"HTTP {resp.status_code}",
-                            "request_prompt": full_prompt_text,
-                            "raw_response_text": "",
-                        },
-                        turn_id=turn_id,
-                    )
-                resp.raise_for_status()
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            usage_metadata = (
-                data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
-            )
-            finish_reason = (
-                candidates[0].get("finishReason")
-                if candidates and isinstance(candidates[0], dict)
-                else None
-            )
-            parts = (((candidates[0].get("content") or {}).get("parts")) or []) if candidates else []
-            raw_vi = "".join(str(p.get("text") or "") for p in parts)
-            vi = _clean_translation(raw_vi)
-            if self._event_bus is not None:
-                self._event_bus.emit(
-                    "gemini.call",
-                    {
-                        "call_id": call_id,
-                        "purpose": "translate",
-                        "model": self._model,
-                        "url": url,
-                        "latency_ms": latency_ms,
-                        "http_status": resp.status_code,
-                        "finish_reason": finish_reason,
-                        "usage_metadata": usage_metadata,
-                        "rate_limited_backoff_s": 0.0,
-                        "error": None if vi else "empty_or_rejected_translation",
-                        "request_prompt": full_prompt_text,
-                        "raw_response_text": raw_vi,
-                    },
-                    turn_id=turn_id,
-                )
-            if not vi:
-                return None
+        response_bundle = await self._post_with_fallback(
+            api_key=api_key,
+            body=body,
+            purpose="translate",
+            call_prefix="trans",
+            full_prompt_text=full_prompt_text,
+            turn_id=turn_id,
+        )
+        if response_bundle is None:
+            return None
 
-            self._cache[cache_key] = vi
-            if len(self._cache) > CACHE_MAX_ITEMS:
-                self._cache.popitem(last=False)
-            self._diagnostics.record("TRANSLATION_OK", ttft_ms=latency_ms)
-            if self._event_bus is not None:
-                self._event_bus.emit(
-                    "stt.translation",
-                    {
-                        "turn_id": turn_id,
-                        "engine": "gemini",
-                        "text_en": cleaned,
-                        "text_vi": vi,
-                        "latency_ms": latency_ms,
-                        "cached": False,
-                    },
-                    turn_id=turn_id,
-                )
-            return TranslationResult(
-                source_en=cleaned,
-                text_vi=vi,
-                latency_ms=latency_ms,
-                cached=False,
-            )
-        except asyncio.CancelledError:
-            raise
-        except httpx.HTTPStatusError as exc:
-            log_event(
-                "STREAM/TRANS",
-                "translation HTTP error",
-                status=exc.response.status_code,
-                model=self._model,
-            )
+        data, model_used, url_used, latency_ms, call_id = response_bundle
+        candidates = data.get("candidates") or []
+        usage_metadata = (
+            data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        )
+        finish_reason = (
+            candidates[0].get("finishReason")
+            if candidates and isinstance(candidates[0], dict)
+            else None
+        )
+        parts = (((candidates[0].get("content") or {}).get("parts")) or []) if candidates else []
+        raw_vi = "".join(str(p.get("text") or "") for p in parts)
+        vi = _clean_translation(raw_vi)
+        self._emit_gemini_call(
+            call_id=call_id,
+            purpose="translate",
+            model=model_used,
+            url=url_used,
+            latency_ms=latency_ms,
+            http_status=200,
+            finish_reason=finish_reason,
+            usage_metadata=usage_metadata,
+            rate_limited_backoff_s=0.0,
+            error=None if vi else "empty_or_rejected_translation",
+            request_prompt=full_prompt_text,
+            raw_response_text=raw_vi,
+            turn_id=turn_id,
+        )
+        if not vi:
             return None
-        except Exception as exc:
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            log_event("STREAM/TRANS", "translation skipped", err=type(exc).__name__)
-            if self._event_bus is not None:
-                self._event_bus.emit(
-                    "gemini.call",
-                    {
-                        "call_id": call_id,
-                        "purpose": "translate",
-                        "model": self._model,
-                        "url": url,
-                        "latency_ms": latency_ms,
-                        "http_status": None,
-                        "finish_reason": None,
-                        "usage_metadata": {},
-                        "rate_limited_backoff_s": 0.0,
-                        "error": f"{type(exc).__name__}: {str(exc)[:180]}",
-                        "request_prompt": full_prompt_text,
-                        "raw_response_text": "",
-                    },
-                    turn_id=turn_id,
-                )
-            return None
+
+        self._cache[cache_key] = vi
+        if len(self._cache) > CACHE_MAX_ITEMS:
+            self._cache.popitem(last=False)
+        self._diagnostics.record("TRANSLATION_OK", ttft_ms=latency_ms)
+        if self._event_bus is not None:
+            self._event_bus.emit(
+                "stt.translation",
+                {
+                    "turn_id": turn_id,
+                    "engine": "gemini",
+                    "text_en": cleaned,
+                    "text_vi": vi,
+                    "latency_ms": latency_ms,
+                    "cached": False,
+                },
+                turn_id=turn_id,
+            )
+        return TranslationResult(
+            source_en=cleaned,
+            text_vi=vi,
+            latency_ms=latency_ms,
+            cached=False,
+        )
 
     async def translate_branches(
         self,
@@ -401,9 +503,6 @@ class GeminiFlashTranslator:
         if not api_key:
             return results
 
-        t0 = time.perf_counter()
-        url = f"{GEMINI_REST_BASE}/{self._model}:generateContent"
-        call_id = f"btrans-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
         vocab_hint = (
             f" Keep these product/technical terms in English: {', '.join(self._vocabulary[:25])}."
             if self._vocabulary
@@ -425,75 +524,66 @@ class GeminiFlashTranslator:
                 "thinkingConfig": {"thinkingBudget": 0},
             },
         }
-        try:
-            resp = await self._client.post(
-                url,
-                headers={
-                    "x-goog-api-key": api_key,
-                    "Content-Type": "application/json",
-                },
-                json=body,
-            )
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            if resp.status_code == 429:
-                self._backoff_until = time.monotonic() + RATE_LIMIT_BACKOFF_SEC
-                return results
-            resp.raise_for_status()
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            usage_metadata = (
-                data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
-            )
-            finish_reason = (
-                candidates[0].get("finishReason")
-                if candidates and isinstance(candidates[0], dict)
-                else None
-            )
-            parts = (((candidates[0].get("content") or {}).get("parts")) or []) if candidates else []
-            raw_vi = "".join(str(p.get("text") or "") for p in parts)
 
-            missing_by_id = {bid: text for bid, text in missing}
-            for line in raw_vi.splitlines():
-                m = re.match(r"^\s*(\d+)\s*[:.)-]\s*(.+)$", line)
-                if not m:
-                    continue
-                bid = int(m.group(1))
-                if bid not in missing_by_id:
-                    continue
-                vi = _clean_translation(m.group(2))
-                if not vi:
-                    continue
-                results[bid] = vi
-                ck = missing_by_id[bid].lower()
-                self._cache[ck] = vi
-                if len(self._cache) > CACHE_MAX_ITEMS:
-                    self._cache.popitem(last=False)
+        response_bundle = await self._post_with_fallback(
+            api_key=api_key,
+            body=body,
+            purpose="branch_translate",
+            call_prefix="btrans",
+            full_prompt_text=full_prompt_text,
+            turn_id=turn_id,
+        )
+        if response_bundle is None:
+            return results
 
-            if self._event_bus is not None:
-                self._event_bus.emit(
-                    "gemini.call",
-                    {
-                        "call_id": call_id,
-                        "purpose": "branch_translate",
-                        "model": self._model,
-                        "url": url,
-                        "latency_ms": latency_ms,
-                        "http_status": resp.status_code,
-                        "finish_reason": finish_reason,
-                        "usage_metadata": usage_metadata,
-                        "rate_limited_backoff_s": 0.0,
-                        "error": None if results else "empty_branch_translation",
-                        "request_prompt": full_prompt_text,
-                        "raw_response_text": raw_vi,
-                    },
-                    turn_id=turn_id,
-                )
-            return results
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log_event("STREAM/TRANS", "branch subtitle translation skipped", err=type(exc).__name__)
-            return results
+        data, model_used, url_used, latency_ms, call_id = response_bundle
+        candidates = data.get("candidates") or []
+        usage_metadata = (
+            data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        )
+        finish_reason = (
+            candidates[0].get("finishReason")
+            if candidates and isinstance(candidates[0], dict)
+            else None
+        )
+        parts = (((candidates[0].get("content") or {}).get("parts")) or []) if candidates else []
+        raw_vi = "".join(str(p.get("text") or "") for p in parts)
+
+        missing_by_id = {bid: text for bid, text in missing}
+        translated_new = 0
+        for line in raw_vi.splitlines():
+            m = re.match(r"^\s*(\d+)\s*[:.)-]\s*(.+)$", line)
+            if not m:
+                continue
+            bid = int(m.group(1))
+            if bid not in missing_by_id:
+                continue
+            vi = _clean_translation(m.group(2))
+            if not vi:
+                continue
+            results[bid] = vi
+            translated_new += 1
+            ck = missing_by_id[bid].lower()
+            self._cache[ck] = vi
+            if len(self._cache) > CACHE_MAX_ITEMS:
+                self._cache.popitem(last=False)
+
+        self._emit_gemini_call(
+            call_id=call_id,
+            purpose="branch_translate",
+            model=model_used,
+            url=url_used,
+            latency_ms=latency_ms,
+            http_status=200,
+            finish_reason=finish_reason,
+            usage_metadata=usage_metadata,
+            rate_limited_backoff_s=0.0,
+            error=None if translated_new > 0 else "empty_branch_translation",
+            request_prompt=full_prompt_text,
+            raw_response_text=raw_vi,
+            turn_id=turn_id,
+        )
+        return results
 
     async def _run_translate(
         self, text_en: str, expected_epoch: int, *, turn_id: int | None = None

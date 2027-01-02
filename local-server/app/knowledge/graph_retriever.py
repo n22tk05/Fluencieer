@@ -117,8 +117,11 @@ _STOP_WORDS = frozenset(
         "here", "does", "done", "make", "need", "want", "please", "thanks", "hello",
         "okay", "yeah", "yes", "well", "like", "know", "think", "talk", "let", "lets",
         "our", "are", "was", "not", "can", "you", "all", "but", "how", "why", "who",
-        "now", "basically", "actually", "really", "going", "gonna", "want", "said",
+        "now", "basically", "actually", "really", "going", "gonna", "said",
         "introduce", "explain", "tell", "show", "look", "start", "next", "first",
+        # Common 2-char English stopwords (prevents Pure Silence Gate BM25 false passes)
+        "is", "in", "of", "to", "on", "at", "by", "as", "or", "an", "be", "do",
+        "go", "it", "my", "no", "so", "up", "us", "we", "he", "me", "am", "if",
     }
 )
 
@@ -812,12 +815,12 @@ class GraphRetriever:
         return scores
 
     _QUERY_TYPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-        ("subject", re.compile(r"\b(?:introduce|introducing|overview|what\s+is|tell\s+me\s+about|about)\b", re.I)),
-        ("mechanism", re.compile(r"\b(?:how\s+does|how\s+it\s+works?|mechanism|architecture|workflow|pipeline|integrat\w*)\b", re.I)),
-        ("problem", re.compile(r"\b(?:problem|pain\s*point|issue|bug|challenge|bottleneck|risk|fail\w*)\b", re.I)),
-        ("evidence", re.compile(r"\b(?:roi|benchmark|metric|result|latency|accuracy|performance|speed|before\s+and\s+after)\b", re.I)),
         ("boundary", re.compile(r"\b(?:price|pricing|cost|budget|discount|tier|plan|limit|sla|policy|security|privacy)\b", re.I)),
+        ("evidence", re.compile(r"\b(?:roi|benchmark|metric|result|latency|accuracy|performance|speed|before\s+and\s+after)\b", re.I)),
+        ("problem", re.compile(r"\b(?:problem|pain\s*point|issue|bug|challenge|bottleneck|risk|fail\w*)\b", re.I)),
         ("action", re.compile(r"\b(?:next\s+step|timeline|onboard\w*|deploy\w*|rollout|schedule|roadmap)\b", re.I)),
+        ("mechanism", re.compile(r"\b(?:how\s+does|how\s+it\s+works?|mechanism|architecture|workflow|pipeline|integrat\w*)\b", re.I)),
+        ("subject", re.compile(r"\b(?:introduce|introducing|overview|what\s+is|tell\s+me\s+about|about)\b", re.I)),
     )
 
     @classmethod
@@ -1116,29 +1119,39 @@ class GraphRetriever:
                 break
 
         # 2. Sub-Graph traversal: outgoing links from `_last_covered_fact_id` -> unsaid FactItems
+        # Only traverse when `_last_covered_fact_id` belongs to the active seed or an included
+        # 1-hop neighbor so topic switches never pull stale facts from an unrelated prior seed.
         if self._last_covered_fact_id and self._last_covered_fact_id in self._fact_by_id:
             src_node, src_fact = self._fact_by_id[self._last_covered_fact_id]
-            rel_order = {"leads_to": 0, "elaborates": 1, "proves": 2, "contrasts_with": 3}
-            ordered_links = sorted(
-                src_fact.links,
-                key=lambda lk: rel_order.get(lk.rel, 9),
-            )
-            for link in ordered_links:
-                if len(anchors) >= 3:
-                    break
-                target_entry = self._fact_by_id.get(link.target_id)
-                if target_entry is None:
-                    continue
-                tgt_node, tgt_fact = target_entry
-                if tgt_fact.covered or tgt_fact.superseded:
-                    continue
-                nat = _clean_spoken_line(tgt_fact.format_natural())
-                if not nat:
-                    continue
-                if tgt_node.id != src_node.id and tgt_node.title:
-                    _push(f"{tgt_node.title}: {nat}", linked_fact_id=tgt_fact.id)
-                else:
-                    _push(nat, linked_fact_id=tgt_fact.id)
+            active_node_ids = {seed.id} | {nbr.id for _edge, nbr in included_neighbors}
+            if src_node.id in active_node_ids:
+                rel_order = {"leads_to": 0, "elaborates": 1, "proves": 2, "contrasts_with": 3}
+                ordered_links = sorted(
+                    src_fact.links,
+                    key=lambda lk: rel_order.get(lk.rel, 9),
+                )
+                for link in ordered_links:
+                    if len(anchors) >= 3:
+                        break
+                    target_entry = self._fact_by_id.get(link.target_id)
+                    if target_entry is None:
+                        continue
+                    tgt_node, tgt_fact = target_entry
+                    if tgt_fact.covered or tgt_fact.superseded:
+                        continue
+                    if (
+                        demote_boundary
+                        and tgt_node.node_type == "boundary"
+                        and not tgt_node.has_active_gap()
+                    ):
+                        continue
+                    nat = _clean_spoken_line(tgt_fact.format_natural())
+                    if not nat:
+                        continue
+                    if tgt_node.id != src_node.id and tgt_node.title:
+                        _push(f"{tgt_node.title}: {nat}", linked_fact_id=tgt_fact.id)
+                    else:
+                        _push(nat, linked_fact_id=tgt_fact.id)
 
         # 3. Fallback: core definition (`summary`) on first mention, then sequential unsaid facts
         if seed.mention_count == 0 and seed.summary.strip():

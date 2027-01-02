@@ -161,6 +161,12 @@ _VIETNAMESE_DIACRITIC_RE = re.compile(
 )
 _ISSUE_BANNER_RE = re.compile(r"^GitHub (?:Issues|Pull Requests)\b", re.IGNORECASE)
 _ISSUE_ITEM_HEADING_RE = re.compile(r"^#{1,6}\s+#\d+\b", re.IGNORECASE)
+_EXPLICIT_HEADING_TYPE_RE = re.compile(
+    r"\(\s*(subject|problem|mechanism|evidence|boundary|action)\s*\)",
+    re.IGNORECASE,
+)
+_ARCH_N_TIER_RE = re.compile(r"\b\d+[\s\-]+tier\b", re.IGNORECASE)
+_MD_UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\w)(_{1,2})(?!\s)(.+?)(?<!\s)\1(?!\w)")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _NORM_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -387,7 +393,8 @@ def _clean_fact_text(raw: str) -> str:
     )
     text = _SLIDE_LABEL_PREFIX_RE.sub("", text).strip()
     text = re.sub(r"\s*\(@[A-Za-z0-9_-]+\)\s*$", "", text).strip()
-    text = re.sub(r"[`*_]+", "", text).strip()
+    text = re.sub(r"[`*]+", "", text)
+    text = _MD_UNDERSCORE_EMPHASIS_RE.sub(r"\2", text).strip()
     if _is_standalone_date_fact(text) or _is_standalone_section_title(text):
         return ""
     return text[:220]
@@ -1266,11 +1273,24 @@ def _infer_node_type_and_ref(heading: str, lines: list[str] | None = None) -> tu
     h_low = heading.lower()
     body_preview = " ".join((lines or [])[:3]).lower()
 
+    # Respect explicit parenthetical node-type labels (e.g. `(Mechanism)`, `(Evidence)`) FIRST.
+    m_explicit = _EXPLICIT_HEADING_TYPE_RE.search(heading)
+    if m_explicit:
+        explicit_type = m_explicit.group(1).lower()
+        is_ordered = explicit_type == "action" and (
+            any(_ORDERED_STEP_RE.match(ln.strip()) for ln in (lines or []))
+            or any(kw in h_low for kw in ("onboarding", "rollout", "step", "triển khai", "bước"))
+        )
+        return explicit_type, heading[:36], is_ordered
+
     if "project overview" in h_low or "readme" in h_low or "tổng quan" in h_low or "giới thiệu" in h_low:
         return "subject", "Overview" if "readme" not in h_low else "README", False
 
+    # Exclude architectural N-tier phrases (e.g. "5-Tier KV-Cache", "3-Tier Architecture")
+    # from matching the commercial pricing `tier` boundary keyword.
+    h_boundary_check = _ARCH_N_TIER_RE.sub("", h_low)
     if any(
-        kw in h_low
+        kw in h_boundary_check
         for kw in (
             "pricing", "price", "plan", "tier", "discount", "sla", "policy", "limit",
             "budget", "terms", "boundary", "giá", "bảng giá", "chiết khấu", "điều khoản",
@@ -1323,7 +1343,8 @@ def _infer_node_type_and_ref(heading: str, lines: list[str] | None = None) -> tu
         kw in h_low
         for kw in (
             "feature", "mechanism", "workflow", "how it works", "architecture", "integration",
-            "solution", "cơ chế", "tính năng", "tích hợp", "cách hoạt động", "giải pháp",
+            "solution", "kv-cache", "cache", "pipeline",
+            "cơ chế", "tính năng", "tích hợp", "cách hoạt động", "giải pháp",
         )
     ):
         return "mechanism", heading[:36], False

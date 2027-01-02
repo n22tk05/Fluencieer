@@ -108,12 +108,13 @@ _QUERY_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _HEADER_SECRET_RE = re.compile(
-    r"((?:x-goog-api-key|authorization|proxy-authorization)\s*[:=]\s*)(?:(?:Bearer|Token|Basic)\s+)?([^\s,;\"'\r\n]+)",
+    r"(?<![A-Za-z0-9_\-])((?:x-goog-api-key|authorization|proxy-authorization|api_key|apikey|access_token|refresh_token|auth_token|session_token|bearer_token|github_token|client_secret|api_secret)\s*[:=]\s*|token\s*=\s*)(?:(?:Bearer|Token|Basic)\s+)?([^\s,;\"'\r\n]+)",
     re.IGNORECASE,
 )
 _AUTH_SCHEME_RE = re.compile(
-    r"\b((?:Bearer|Token)\s+)([A-Za-z0-9._\-~+/]{10,}=*)",
-    re.IGNORECASE,
+    r"(?<![A-Za-z0-9_\-])"
+    r"((?i:Bearer)\s+|(?i:Token)\s+(?=[A-Za-z0-9._\-~+/]*(?:[0-9_+/=]|[A-Z]{2}|[a-z][A-Z])))"
+    r"([A-Za-z0-9._\-~+/]{10,}=*)"
 )
 _CLI_API_KEY_RE = re.compile(
     r"(--api-key(?:\s+|=))([^\s\"']+)",

@@ -626,10 +626,12 @@ class BranchEngine:
             else:
                 ref_source = "none"
                 overlap_ratio = 0.0
+            anti_repeat_threshold = SPOKEN_OVERLAP_REJECT_THRESHOLD
             anti_repeat_dropped = overlap_ratio > SPOKEN_OVERLAP_REJECT_THRESHOLD
             if not anti_repeat_dropped and ov_recent_offered > RECENT_OFFERED_OVERLAP_REJECT_THRESHOLD:
                 ref_source = "recently_offered"
                 overlap_ratio = ov_recent_offered
+                anti_repeat_threshold = RECENT_OFFERED_OVERLAP_REJECT_THRESHOLD
                 anti_repeat_dropped = True
 
             drop_reason: str | None = None
@@ -710,7 +712,7 @@ class BranchEngine:
                     "drop_reason": drop_reason,
                     "anti_repeat": {
                         "overlap_ratio": round(overlap_ratio, 4),
-                        "threshold": SPOKEN_OVERLAP_REJECT_THRESHOLD,
+                        "threshold": anti_repeat_threshold,
                         "dropped": anti_repeat_dropped,
                         "reference_source": ref_source,
                     },
