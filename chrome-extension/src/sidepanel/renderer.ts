@@ -137,9 +137,15 @@ export class SidePanelRenderer {
 
     // 2. Header: multi-tab rebind + sticky Mic pill
     this.btnRebind.classList.toggle("hidden", state.meetTabCount <= 1);
-    const micLive = state.micGranted && !state.micMuted && state.inMeeting;
+    const micLive = state.micGranted && !state.micMuted;
     this.btnMicPill.dataset["state"] = micLive ? "live" : "off";
-    this.micPillLabel.textContent = micLive ? "Đang nghe" : "Mic tắt";
+    this.btnMicPill.setAttribute("aria-pressed", String(micLive));
+    this.btnMicPill.title = !state.micGranted
+      ? "Cấp quyền Mic"
+      : micLive
+        ? "Nhấn để tắt Mic"
+        : "Nhấn để bật Mic";
+    this.micPillLabel.textContent = micLive ? "Mic bật" : "Mic tắt";
 
     // 3. Banners (Degraded Mode for WS / Sidecar / Gemini STT)
     const isDegraded = state.wsStatus === "degraded" || state.sttDegraded;
@@ -243,9 +249,14 @@ export class SidePanelRenderer {
       const subViText = state.showViTranslation ? (branch.sub_vi ?? "").trim() : "";
       rowEls.subVi.classList.toggle("hidden", subViText.length === 0);
       rowEls.subVi.textContent = subViText;
-      const hasGloss = subViText.length === 0 && branch.gloss.trim().length > 0;
+      const glossText = branch.gloss.trim();
+      const hasGloss =
+        state.showViTranslation &&
+        subViText.length === 0 &&
+        glossText.length > 0 &&
+        glossText !== "...";
       rowEls.gloss.classList.toggle("hidden", !hasGloss);
-      rowEls.gloss.textContent = hasGloss ? branch.gloss : "";
+      rowEls.gloss.textContent = hasGloss ? glossText : "";
     }
 
     // Look-ahead preview panel: appears below the locked branch so user can glance at the next 3 options
@@ -266,8 +277,9 @@ export class SidePanelRenderer {
         const tag = (nb.intent_label ?? "").trim();
         nextEls.tagBadge.classList.toggle("hidden", tag.length === 0);
         nextEls.tagBadge.textContent = tag;
+        const nbGloss = nb.gloss.trim();
         const nbSub = state.showViTranslation
-          ? (nb.sub_vi ?? "").trim() || nb.gloss.trim()
+          ? (nb.sub_vi ?? "").trim() || (nbGloss !== "..." ? nbGloss : "")
           : "";
         nextEls.subVi.classList.toggle("hidden", nbSub.length === 0);
         nextEls.subVi.textContent = nbSub;
@@ -391,12 +403,14 @@ export class SidePanelRenderer {
   }
 
   private renderVocabChips(terms: readonly string[], onRemove?: (term: string) => void): void {
-    const sig = terms.join("\u001f");
+    const visibleTerms = terms.slice(0, 12);
+    this.vocabChips.classList.toggle("hidden", visibleTerms.length === 0);
+    const sig = visibleTerms.join("\u001f");
     if (sig === this.lastVocabSignature) return;
     this.lastVocabSignature = sig;
 
     this.vocabChips.replaceChildren();
-    for (const term of terms.slice(0, 80)) {
+    for (const term of visibleTerms) {
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "vocab-chip";

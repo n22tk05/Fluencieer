@@ -43,6 +43,20 @@ let sttDegradedGraceTimer: number | null = null;
 let lockedCanonicalScript = "";
 let endingLockScript = "";
 let lastSttDeltaText = "";
+let lastBranchesRequestId: string | null = null;
+let lastPromotedRequestId: string | null = null;
+const cachedTranslationsByReqId = new Map<string, Record<string, string>>();
+
+function applyTranslationsMap(
+  list: BranchOption[],
+  map: Record<string, string> | undefined
+): BranchOption[] {
+  if (!map) return list;
+  return list.map((b) => {
+    const vi = map[String(b.id)];
+    return typeof vi === "string" && vi.trim() ? { ...b, sub_vi: vi.trim() } : b;
+  });
+}
 
 const OFF_SCRIPT_DEBOUNCE_MS = 240; // FR-12: 200-300ms UI stabilizer before soft-dim
 const BRANCH_HOLD_MS = 12000; // Keep continuous monologue script & branches steady for 12s of silence
@@ -140,6 +154,9 @@ function finalizeTurnToListening(): void {
   clearBranchHoldTimer();
   clearSttPauseFallbackTimer();
   lastSttDeltaText = "";
+  lastBranchesRequestId = null;
+  lastPromotedRequestId = null;
+  cachedTranslationsByReqId.clear();
   tier2Revealed = false;
   bufferedBranches = [];
   bufferedMode = "";
@@ -181,12 +198,16 @@ function finalizeTurnToListening(): void {
 function promoteNextBranchesIfReady(): boolean {
   const s = store.snapshot;
   if (s.nextBranches.length === 0) return false;
-  const promoted = s.nextBranches;
-  const promotedMode = s.nextBranchMode || "INTENT-RAG";
   const promotedReqId = s.nextRequestId;
+  const promoted = promotedReqId
+    ? applyTranslationsMap(s.nextBranches, cachedTranslationsByReqId.get(promotedReqId))
+    : s.nextBranches;
+  const promotedMode = s.nextBranchMode || "INTENT-RAG";
   const isFactLocked = promotedMode.startsWith("FACT-LOCKED");
   bufferedBranches = promoted;
   bufferedMode = promotedMode;
+  lastPromotedRequestId = promotedReqId;
+  lastBranchesRequestId = promotedReqId;
   tier2Revealed = true;
   store.patch({
     branchMode: promotedMode,
@@ -470,6 +491,7 @@ function handleServerMessage(msg: WsServerMsg): void {
     store.patch({ turnEpoch: 0 });
     const notes = store.snapshot.notesText.trim();
     if (notes) {
+      prepControls.notifyReplayingContext();
       wsClient.sendJson({
         type: "context.set",
         seq: wsClient.nextSeq(),
@@ -482,11 +504,31 @@ function handleServerMessage(msg: WsServerMsg): void {
         payload: { vocab: store.snapshot.vocabTerms },
       });
     }
+    wsClient.sendJson({
+      type: "translation.toggle",
+      seq: wsClient.nextSeq(),
+      payload: { enabled: store.snapshot.showViTranslation },
+    });
+    if (store.snapshot.view === "live") {
+      wsClient.sendJson({
+        type: "stt.prewarm",
+        seq: wsClient.nextSeq(),
+        payload: { start_loopback: store.snapshot.loopbackEnabled },
+      });
+    }
     return;
   }
 
-  if (msg.type === "context.ack" || msg.type === "vocab.ack") {
+  if (msg.type === "context.ack") {
     // Authoritative server TF-IDF vocab list prevents client regex wipe (D-05)
+    if (Array.isArray(msg.payload.vocab)) {
+      store.patch({ vocabTerms: msg.payload.vocab });
+    }
+    prepControls.handleContextReady();
+    return;
+  }
+
+  if (msg.type === "vocab.ack") {
     if (Array.isArray(msg.payload.vocab)) {
       store.patch({ vocabTerms: msg.payload.vocab });
     }
@@ -777,21 +819,47 @@ function handleServerMessage(msg: WsServerMsg): void {
     const reqId = msg.payload.request_id;
     const map = msg.payload.translations;
     if (!map || typeof map !== "object") return;
-    const applySub = (list: BranchOption[]): BranchOption[] =>
-      list.map((b) => {
-        const vi = map[String(b.id)];
-        return typeof vi === "string" && vi.trim() ? { ...b, sub_vi: vi.trim() } : b;
-      });
-    const snap = store.snapshot;
-    if (reqId === snap.nextRequestId && snap.nextBranches.length > 0) {
-      store.patch({ nextBranches: applySub(snap.nextBranches) });
+
+    cachedTranslationsByReqId.set(reqId, map);
+    if (cachedTranslationsByReqId.size > 8) {
+      const oldestKey = cachedTranslationsByReqId.keys().next().value;
+      if (oldestKey !== undefined) {
+        cachedTranslationsByReqId.delete(oldestKey);
+      }
     }
-    if (reqId === snap.activeRequestId) {
+
+    const snap = store.snapshot;
+    const matchesNext = reqId === snap.nextRequestId;
+    const matchesActive =
+      reqId === snap.activeRequestId ||
+      reqId === lastBranchesRequestId ||
+      reqId === lastPromotedRequestId;
+
+    if (matchesNext && snap.nextBranches.length > 0) {
+      store.patch({ nextBranches: applyTranslationsMap(snap.nextBranches, map) });
+    }
+    if (matchesActive) {
       if (bufferedBranches.length > 0) {
-        bufferedBranches = applySub(bufferedBranches);
+        bufferedBranches = applyTranslationsMap(bufferedBranches, map);
       }
       if (snap.branches.length > 0) {
-        store.patch({ branches: applySub(snap.branches) });
+        store.patch({ branches: applyTranslationsMap(snap.branches, map) });
+      }
+    } else if (
+      !matchesNext &&
+      snap.branches.length > 0 &&
+      snap.branches.every((b) => !b.sub_vi) &&
+      (snap.activeRequestId === null || reqId === lastPromotedRequestId)
+    ) {
+      const hasMatchingId = snap.branches.some((b) => {
+        const vi = map[String(b.id)];
+        return typeof vi === "string" && vi.trim().length > 0;
+      });
+      if (hasMatchingId) {
+        if (bufferedBranches.length > 0) {
+          bufferedBranches = applyTranslationsMap(bufferedBranches, map);
+        }
+        store.patch({ branches: applyTranslationsMap(snap.branches, map) });
       }
     }
     return;
@@ -801,21 +869,26 @@ function handleServerMessage(msg: WsServerMsg): void {
     const isProactive = Boolean(msg.payload.proactive);
     if (!isProactive && msg.payload.request_id !== store.snapshot.activeRequestId) return;
     if (msg.payload.cancelled) return;
+    const resolvedBranches = applyTranslationsMap(
+      msg.payload.branches,
+      cachedTranslationsByReqId.get(msg.payload.request_id)
+    );
     if (isProactive) {
       // Only show proactive opening branches if user is not already mid-sentence
       if (audioPipeline.isActivelySpeaking || store.snapshot.scriptPrefix.trim().length > 0) {
         return;
       }
-      if (msg.payload.branches.length === 0) return;
+      if (resolvedBranches.length === 0) return;
       const isFactLocked = msg.payload.mode.startsWith("FACT-LOCKED");
       bufferedMode = msg.payload.mode;
-      bufferedBranches = msg.payload.branches;
+      bufferedBranches = resolvedBranches;
+      lastBranchesRequestId = msg.payload.request_id;
       tier2Revealed = true;
       store.patch({
         livePhase: isFactLocked ? "speaking_pause_fact_locked" : "speaking_pause_divergent",
         activeRequestId: msg.payload.request_id,
         branchMode: msg.payload.mode,
-        branches: msg.payload.branches,
+        branches: resolvedBranches,
         branchesVisible: true,
         branchesDimmed: false,
         proactiveReady: true,
@@ -823,7 +896,7 @@ function handleServerMessage(msg: WsServerMsg): void {
       });
       return;
     }
-    if (msg.payload.turn_complete && msg.payload.branches.length === 0) {
+    if (msg.payload.turn_complete && resolvedBranches.length === 0) {
       bufferedBranches = [];
       bufferedMode = msg.payload.mode;
       store.patch({
@@ -835,9 +908,10 @@ function handleServerMessage(msg: WsServerMsg): void {
       });
       return;
     }
-    if (msg.payload.branches.length === 0) return;
+    if (resolvedBranches.length === 0) return;
     bufferedMode = msg.payload.mode;
-    bufferedBranches = msg.payload.branches;
+    bufferedBranches = resolvedBranches;
+    lastBranchesRequestId = msg.payload.request_id;
     store.patch({ turnComplete: false });
 
     if (msg.payload.chained) {
@@ -851,7 +925,7 @@ function handleServerMessage(msg: WsServerMsg): void {
       if (store.snapshot.livePhase === "branch_locked" && store.snapshot.lockedText.length > 0) {
         store.patch({
           branchMode: msg.payload.mode,
-          branches: msg.payload.branches,
+          branches: resolvedBranches,
           branchesVisible: true,
           branchesDimmed: false,
           nextBranchMode: "",
@@ -903,19 +977,6 @@ function handleServerMessage(msg: WsServerMsg): void {
 
   if (msg.type === "opponent.translation") {
     store.patch({ opponentVi: msg.payload.text_vi });
-    return;
-  }
-
-  if (msg.type === "session.exported") {
-    const blob = new Blob([msg.payload.content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = msg.payload.filename || "fluencieer-session.txt";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return;
   }
 
@@ -997,7 +1058,6 @@ const btnRefreshGates = document.getElementById("btn-refresh-gates") as HTMLButt
 const btnGrantMic = document.getElementById("btn-grant-mic") as HTMLButtonElement;
 const btnStartLive = document.getElementById("btn-start-live") as HTMLButtonElement;
 const btnBackSetup = document.getElementById("btn-back-setup") as HTMLButtonElement;
-const btnExportTxt = document.getElementById("btn-export-txt") as HTMLButtonElement;
 const btnResetSession = document.getElementById("btn-reset-session") as HTMLButtonElement;
 const btnToggleLoopback = document.getElementById("btn-toggle-loopback") as HTMLButtonElement;
 const btnToggleVi = document.getElementById("btn-toggle-vi") as HTMLButtonElement;
@@ -1011,6 +1071,9 @@ function resetConversationView(notifyServer: boolean): void {
   clearSttPauseFallbackTimer();
   clearSttDegradedGraceTimer();
   lastSttDeltaText = "";
+  lastBranchesRequestId = null;
+  lastPromotedRequestId = null;
+  cachedTranslationsByReqId.clear();
   tier2Revealed = false;
   bufferedBranches = [];
   bufferedMode = "";
@@ -1066,6 +1129,35 @@ btnGrantMic.addEventListener("click", () => {
 btnMicPill.addEventListener("click", () => {
   if (!store.snapshot.micGranted) {
     void ensureMicAccess();
+    return;
+  }
+  const nextMuted = !store.snapshot.micMuted;
+  if (nextMuted) {
+    audioPipeline.setMeetMuted(true);
+    const snap = store.snapshot;
+    if (snap.livePhase !== "listening" || snap.scriptPrefix.length > 0 || snap.lockedText.length > 0) {
+      finalizeTurnToListening();
+    } else {
+      clearOffScriptTimer();
+      clearBranchHoldTimer();
+      clearSttPauseFallbackTimer();
+      tier2Revealed = false;
+      bufferedBranches = [];
+      bufferedMode = "";
+      lastTriggeredPrefix = null;
+      emptyPrefixTriggeredForTurn = false;
+    }
+    store.patch({ micMuted: true });
+    return;
+  }
+
+  store.patch({ micMuted: false });
+  if (!audioPipeline.isRunning) {
+    void audioPipeline.start(false).then((ok) => {
+      store.patch({ micGranted: ok, ...(ok ? {} : { micMuted: true }) });
+    });
+  } else {
+    audioPipeline.setMeetMuted(false);
   }
 });
 
@@ -1090,12 +1182,6 @@ btnBackSetup.addEventListener("click", () => {
   store.patch({ view: "setup" });
 });
 
-btnExportTxt.addEventListener("click", () => {
-  if (wsClient.isConnected) {
-    wsClient.sendJson({ type: "session.export", seq: wsClient.nextSeq(), payload: {} });
-  }
-});
-
 btnResetSession.addEventListener("click", () => {
   resetConversationView(true);
 });
@@ -1114,10 +1200,7 @@ btnToggleLoopback.addEventListener("click", () => {
 
 btnToggleVi.addEventListener("click", () => {
   const next = !store.snapshot.showViTranslation;
-  store.patch({
-    showViTranslation: next,
-    ...(!next ? { opponentVi: "" } : {}),
-  });
+  store.patch({ showViTranslation: next });
   if (wsClient.isConnected) {
     wsClient.sendJson({
       type: "translation.toggle",
@@ -1216,6 +1299,10 @@ chrome.runtime.onMessage.addListener((rawMsg: ExtensionMsg, sender) => {
     // D-17: Full FR-15 zero-retention teardown on Meet tab close
     clearOffScriptTimer();
     clearBranchHoldTimer();
+    clearSttPauseFallbackTimer();
+    lastBranchesRequestId = null;
+    lastPromotedRequestId = null;
+    cachedTranslationsByReqId.clear();
     tier2Revealed = false;
     bufferedBranches = [];
     bufferedMode = "";

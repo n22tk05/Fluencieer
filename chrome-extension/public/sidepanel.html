@@ -18,7 +18,7 @@
         <button id="btn-rebind" class="btn-chip hidden" type="button" title="Gắn sang tab Google Meet đang mở">
           Đổi tab Meet
         </button>
-        <button id="btn-mic-pill" class="mic-pill" type="button" data-state="off" aria-live="polite">
+        <button id="btn-mic-pill" class="mic-pill" type="button" data-state="off" aria-pressed="false" title="Bật/tắt Mic" aria-live="polite">
           <span class="mic-dot" aria-hidden="true"></span>
           <span id="mic-pill-label">Mic tắt</span>
         </button>
@@ -59,16 +59,16 @@
           />
           <button id="btn-fetch-github" class="btn-secondary" type="button">Tải GitHub</button>
         </div>
-        <div id="github-status-row" class="github-status hidden" data-tone="info" role="status" aria-live="polite">
-          <span id="github-status-text"></span>
-          <button id="btn-github-paste-fallback" class="btn-inline hidden" type="button">Dán thủ công</button>
-        </div>
         <div class="row-actions">
           <label class="btn-secondary file-label">
             Tải file .txt/.md
             <input id="input-notes-file" type="file" accept=".txt,.md,text/plain,text/markdown" hidden />
           </label>
           <button id="btn-apply-notes" class="btn-secondary" type="button">Áp dụng ngữ cảnh</button>
+        </div>
+        <div id="topic-status-row" class="topic-status hidden" data-tone="info" role="status" aria-live="polite">
+          <span id="topic-status-text"></span>
+          <button id="btn-github-paste-fallback" class="btn-inline hidden" type="button">Dán thủ công</button>
         </div>
         <textarea
           id="input-notes-text"
@@ -86,7 +86,6 @@
       <div class="live-topbar">
         <button id="btn-back-setup" class="btn-text" type="button">← Ngữ cảnh</button>
         <div class="header-actions">
-          <button id="btn-export-txt" class="btn-chip" type="button" title="Tải file .txt ghi lại lời đối phương, các nhánh gợi ý và lời bạn nói">Lưu .txt</button>
           <button id="btn-reset-session" class="btn-chip" type="button" title="Xóa lịch sử hội thoại, giữ nguyên tài liệu &amp; từ vựng">Reset</button>
           <button id="btn-toggle-loopback" class="btn-chip" type="button" aria-pressed="true" title="Bật/tắt nghe âm thanh đối phương (WASAPI Loopback)">Nghe: Bật</button>
           <button id="btn-toggle-vi" class="btn-chip" type="button" aria-pressed="true">Dịch VI: Bật</button>
